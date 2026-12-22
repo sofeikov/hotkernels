@@ -16897,13 +16897,16 @@ def ix_cases() -> Iterator[Case]:
 
 
 # Fewest elements for which `rng.standard_normal`, `rng.normal`, `rng.uniform`,
-# and `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
+# `rng.standard_exponential`, `rng.exponential`, and `rng.random` take their fused
+# 4-way PCG64 loops (hook_random.c).
 STANDARD_NORMAL_MIN_N = 256
 NORMAL_MIN_N = 256
 UNIFORM_MIN_N = 256
+STANDARD_EXPONENTIAL_MIN_N = 256
+EXPONENTIAL_MIN_N = 256
 RANDOM_MIN_N = 256
-# Sizes checked for `rng.standard_normal`, `rng.normal`, `rng.uniform`, and
-# `rng.random`, straddling the minimum thresholds and vector/tail boundaries.
+# Sizes checked for each hooked `Generator` method, straddling the minimum
+# thresholds and vector/tail boundaries.
 _RANDOM_SIZES = (1, 16, 255, 256, 257, 258, 259, 511, 512, 513, 1024, 10_000, 100_000)
 # FMA-sensitive `(loc, scale)` pair for checking `Generator.normal` rounding parity.
 _NORMAL_FMA_LOC = 3.141592653589793
@@ -16911,6 +16914,8 @@ _NORMAL_FMA_SCALE = 2.718281828459045
 # FMA-sensitive `(low, high)` pair for checking `Generator.uniform` rounding parity.
 _UNIFORM_FMA_LOW = -2.718281828459045
 _UNIFORM_FMA_HIGH = 3.141592653589793
+# Scale for checking `Generator.exponential`: its products round.
+_EXPONENTIAL_SCALE = 2.718281828459045
 
 
 class _GeneratorSubclass(np.random.Generator):
@@ -17452,6 +17457,183 @@ def uniform_cases() -> Iterator[Case]:
                    lambda: (None,), lambda _, cls=cls: np.random.Generator(cls(SEED)).uniform(0.0, 1.0, size=500), None)
 
 
+def standard_exponential_cases() -> Iterator[Case]:
+    """Yield stream-equality and decline cases for `Generator.standard_exponential`."""
+    op = "standard_exponential"
+    for dtype in (np.float64, np.float32):
+        name = np.dtype(dtype).name
+        kernel = "standard_exponential_f64" if dtype is np.float64 else "standard_exponential_f32"
+        for n in _RANDOM_SIZES:
+            taken = kernel if n >= STANDARD_EXPONENTIAL_MIN_N else None
+            for prefix, note in ((False, ""), (True, " with prefix uint32")):
+                yield Case(op, f"rng.standard_exponential({n}, {name}){note}",
+                           lambda: (None,),
+                           lambda _, n=n, t=dtype, p=prefix: _random_with_state(
+                               SEED + 600 + n, lambda r: r.standard_exponential(n, dtype=t), prefix_uint32=p),
+                           taken)
+        for label, shape in (("2D (100, 4)", (100, 4)), ("3D odd (7, 9, 11)", (7, 9, 11))):
+            yield Case(op, f"rng.standard_exponential({label}, {name})",
+                       lambda: (None,),
+                       lambda _, s=shape, t=dtype: _random_with_state(
+                           SEED + 600 + sum(s), lambda r: r.standard_exponential(s, t)),
+                       kernel)
+        for order in ("C", "F"):
+            yield Case(op, f"rng.standard_exponential({name}, out={order.lower()}_buf)",
+                       lambda: (None,),
+                       lambda _, o=order, t=dtype: _random_with_state(
+                           SEED + 613, lambda r: r.standard_exponential(dtype=t, out=np.empty((17, 19), dtype=t, order=o))),
+                       kernel)
+        yield Case(op, f"size and out, positional method, {name}",
+                   lambda: (None,),
+                   lambda _, t=dtype: _random_with_state(
+                       SEED + 615, lambda r: r.standard_exponential((20, 20), t, "zig", np.empty((20, 20), dtype=t))),
+                   kernel)
+        yield Case(op, f"unbound Generator.standard_exponential(rng, 500, {name})",
+                   lambda: (None,),
+                   lambda _, t=dtype: _random_with_state(
+                       SEED + 617, lambda r: np.random.Generator.standard_exponential(r, 500, t)),
+                   kernel)
+        yield Case(op, f"functools.partial, {name}",
+                   lambda: (None,),
+                   lambda _, t=dtype: _random_with_state(
+                       SEED + 623, lambda r: partial(r.standard_exponential, dtype=t, method="zig")(500)),
+                   kernel)
+        yield Case(op, f"chained odd and even sizes, {name}",
+                   lambda: (None,),
+                   lambda _, t=dtype: tuple(
+                       _random_with_state(s, lambda r: [r.standard_exponential(k, dtype=t)
+                                                        for k in (257, 3, 512, 1, 259, 256, 2049)],
+                                          prefix_uint32=(s % 2 == 1))
+                       for s in (0, 1, 2, 42)
+                   ),
+                   kernel)
+        # Declined cases of either element type.
+        for label, call in (
+            ("no size", lambda r, t: r.standard_exponential(dtype=t)),
+            ("size=()", lambda r, t: r.standard_exponential((), t)),
+            ("size=0", lambda r, t: r.standard_exponential(0, t)),
+            ("size=[20, 20]", lambda r, t: r.standard_exponential([20, 20], t)),
+            ("method='inv'", lambda r, t: r.standard_exponential(500, t, method="inv")),
+            ("method='ZIG'", lambda r, t: r.standard_exponential(500, t, method="ZIG")),
+            ("method=None", lambda r, t: r.standard_exponential(500, t, method=None)),
+            ("method is a str subclass", lambda r, t: r.standard_exponential(500, t, method=np.str_("zig"))),
+            ("out=non-contiguous", lambda r, t: r.standard_exponential(dtype=t, out=np.empty(2000, dtype=t)[::2])),
+            ("out=0D", lambda r, t: r.standard_exponential(dtype=t, out=np.empty((), dtype=t))),
+        ):
+            yield Case(op, f"{label}, {name}",
+                       lambda: (None,),
+                       lambda _, c=call, t=dtype: _random_with_state(SEED, lambda r: c(r, t)), None)
+        for label, call in (
+            ("size=-1", lambda r, t: r.standard_exponential(-1, t)),
+            ("out=readonly", lambda r, t: r.standard_exponential(dtype=t, out=_readonly(np.empty(500, dtype=t)))),
+            ("out=other dtype", lambda r, t: r.standard_exponential(
+                dtype=t, out=np.empty(500, dtype=np.float32 if t is np.float64 else np.float64))),
+            ("out=other shape", lambda r, t: r.standard_exponential((10, 40), t, out=np.empty((40, 10), dtype=t))),
+        ):
+            yield Case(op, f"{label}, {name}",
+                       lambda: (None,),
+                       lambda _, c=call, t=dtype: c(np.random.default_rng(SEED), t), None)
+    for label, dt in (("'float64'", "float64"), ("float", float), ("np.dtype('<f8')", np.dtype("<f8"))):
+        yield Case(op, f"rng.standard_exponential(500, dtype={label})",
+                   lambda: (None,),
+                   lambda _, dt=dt: _random_with_state(SEED + 607, lambda r: r.standard_exponential(500, dtype=dt)),
+                   "standard_exponential_f64")
+    for label, dt in (("'float32'", "float32"), ("'f'", "f"), ("np.dtype('<f4')", np.dtype("<f4"))):
+        yield Case(op, f"rng.standard_exponential(500, dtype={label})",
+                   lambda: (None,),
+                   lambda _, dt=dt: _random_with_state(SEED + 607, lambda r: r.standard_exponential(500, dtype=dt)),
+                   "standard_exponential_f32")
+    for label, dt in (("np.float16", np.float16), ("'>f8'", ">f8"), ("'>f4'", ">f4"), ("np.int64", np.int64)):
+        yield Case(op, f"dtype={label}",
+                   lambda: (None,), lambda _, dt=dt: np.random.default_rng(SEED).standard_exponential(500, dtype=dt), None)
+    yield Case(op, "Generator subclass",
+               lambda: (None,), lambda _: _GeneratorSubclass(np.random.PCG64(SEED)).standard_exponential(500), None)
+    yield Case(op, "PCG64 subclass",
+               lambda: (None,), lambda _: np.random.Generator(_PCG64Subclass(SEED)).standard_exponential(500), None)
+    for name, cls in (("PCG64DXSM", np.random.PCG64DXSM), ("MT19937", np.random.MT19937),
+                      ("SFC64", np.random.SFC64), ("Philox", np.random.Philox)):
+        yield Case(op, f"BitGenerator {name}",
+                   lambda: (None,), lambda _, cls=cls: np.random.Generator(cls(SEED)).standard_exponential(500), None)
+
+
+def exponential_cases() -> Iterator[Case]:
+    """Yield stream-equality and decline cases for `Generator.exponential`."""
+    op, kernel = "exponential", "exponential_f64"
+    for n in _RANDOM_SIZES:
+        yield Case(op, f"rng.exponential({_EXPONENTIAL_SCALE}, size={n})",
+                   lambda: (None,),
+                   lambda _, n=n: _random_with_state(SEED + 700 + n, lambda r: r.exponential(_EXPONENTIAL_SCALE, size=n)),
+                   kernel if n >= EXPONENTIAL_MIN_N else None)
+    yield Case(op, "rng.exponential(size=512) default",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 701, lambda r: r.exponential(size=512)),
+               kernel)
+    for label, scale in (
+        ("0.0", 0.0), ("1.0", 1.0), ("5e-324 subnormal", 5e-324), ("1.7e308 overflows", 1.7e308), ("int", 3),
+        ("2**53 + 1", 2**53 + 1), ("np.float64", np.float64(0.1)), ("np.float32", np.float32(0.1)),
+        ("np.int64", np.int64(2**62 + 1)), ("np.int32", np.int32(3)),
+    ):
+        yield Case(op, f"scale={label}, size=500",
+                   lambda: (None,),
+                   lambda _, s=scale: _random_with_state(SEED + 703, lambda r: r.exponential(s, size=500)),
+                   kernel)
+    for label, shape in (("2D (100, 4)", (100, 4)), ("3D (8, 9, 10)", (8, 9, 10))):
+        yield Case(op, f"rng.exponential(2.5, {label})",
+                   lambda: (None,),
+                   lambda _, s=shape: _random_with_state(SEED + 704 + sum(s), lambda r: r.exponential(2.5, s)),
+                   kernel)
+    yield Case(op, "with cached uint32 preserved",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 729, lambda r: r.exponential(2.0, size=512), prefix_uint32=True),
+               kernel)
+    yield Case(op, "unbound Generator.exponential(rng, 2.0, 500)",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 717, lambda r: np.random.Generator.exponential(r, 2.0, 500)),
+               kernel)
+    yield Case(op, "functools.partial",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 723, lambda r: partial(r.exponential, scale=2.0)(size=500)),
+               kernel)
+    yield Case(op, "chained mixed sizes",
+               lambda: (None,),
+               lambda _: tuple(
+                   _random_with_state(s, lambda r: [r.exponential(_EXPONENTIAL_SCALE, size=k)
+                                                    for k in (256, 3, 513, 1, 2048)])
+                   for s in (0, 1, 2, 42)
+               ),
+               kernel)
+    # Declined cases.
+    for label, call in (
+        ("scalar rng.exponential()", lambda r: r.exponential()),
+        ("scalar rng.exponential(2.0)", lambda r: r.exponential(2.0)),
+        ("size=()", lambda r: r.exponential(size=())),
+        ("size=0", lambda r: r.exponential(size=0)),
+        ("size=[20, 20]", lambda r: r.exponential(size=[20, 20])),
+    ):
+        yield Case(op, label, lambda: (None,), lambda _, c=call: _random_with_state(SEED, c), None)
+    yield Case(op, "size=-1",
+               lambda: (None,), lambda _: np.random.default_rng(SEED).exponential(size=-1), None)
+    yield Case(op, "unknown keyword out=",
+               lambda: (None,), lambda _: np.random.default_rng(SEED).exponential(size=500, out=np.empty(500)), None)
+    for label, scale in (
+        ("negative", -1.0), ("-0.0", -0.0), ("nan", float("nan")), ("inf", float("inf")), ("-inf", float("-inf")),
+        ("bool", True), ("np.float16", np.float16(0.1)), ("np.uint64", np.uint64(3)), ("10**400", 10**400),
+        ("str", "1"), ("None", None), ("complex", 1 + 0j), ("0D array", np.array(0.5)), ("array", np.ones(500)),
+        ("list", [1.0] * 500),
+    ):
+        yield Case(op, f"declined scale={label}",
+                   lambda: (None,), lambda _, s=scale: _random_with_state(SEED, lambda r: r.exponential(s, size=500)),
+                   None)
+    yield Case(op, "Generator subclass",
+               lambda: (None,), lambda _: _GeneratorSubclass(np.random.PCG64(SEED)).exponential(2.0, size=500), None)
+    yield Case(op, "PCG64 subclass",
+               lambda: (None,), lambda _: np.random.Generator(_PCG64Subclass(SEED)).exponential(2.0, size=500), None)
+    for name, cls in (("PCG64DXSM", np.random.PCG64DXSM), ("MT19937", np.random.MT19937),
+                      ("SFC64", np.random.SFC64), ("Philox", np.random.Philox)):
+        yield Case(op, f"BitGenerator {name}",
+                   lambda: (None,), lambda _, cls=cls: np.random.Generator(cls(SEED)).exponential(2.0, size=500), None)
+
+
 # Every operation that has a hook, with its exact cases.
 OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "argmax": partial(argext_cases, "argmax"),
@@ -17503,6 +17685,8 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "normal": normal_cases,
     "random": random_cases,
     "uniform": uniform_cases,
+    "standard_exponential": standard_exponential_cases,
+    "exponential": exponential_cases,
 }
 
 # Operations that have kernels which are not bit-identical to NumPy, with the

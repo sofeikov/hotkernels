@@ -1,5 +1,6 @@
 // Random hooks: the vectorcall pointers inside Generator.standard_normal,
-// Generator.normal, Generator.uniform, and Generator.random.
+// Generator.normal, Generator.uniform, Generator.random,
+// Generator.standard_exponential, and Generator.exponential.
 //
 // `numpy.random.Generator` is a Cython extension type whose methods are
 // `cython_function_or_method` objects. Like NumPy's built-in functions,
@@ -10,7 +11,8 @@
 //
 // When called on an exact `Generator` backed by an exact `PCG64` BitGenerator
 // for at least `STANDARD_NORMAL_MIN_N` / `NORMAL_MIN_N` / `UNIFORM_MIN_N` /
-// `RANDOM_MIN_N` elements, each wrapper acquires `bit_generator.lock`, releases
+// `RANDOM_MIN_N` / `STANDARD_EXPONENTIAL_MIN_N` / `EXPONENTIAL_MIN_N` elements,
+// each wrapper acquires `bit_generator.lock`, releases
 // the GIL, and runs a fused 4-way jump-ahead PCG64 loop that matches NumPy's
 // exact bit stream and post-call PCG64 state (including `-0.0`,
 // `has_uint32`/`uinteger` cache state, FMA/SSE2 rounding parity, and NumPy's
@@ -39,6 +41,8 @@
 #define STANDARD_NORMAL_MIN_N 256
 #define NORMAL_MIN_N 256
 #define UNIFORM_MIN_N 256
+#define STANDARD_EXPONENTIAL_MIN_N 256
+#define EXPONENTIAL_MIN_N 256
 #define RANDOM_MIN_N 256
 
 // Parameter indices for Generator.standard_normal and Generator.random:
@@ -54,13 +58,24 @@ static const char *const NORM_PARAMS[NORM_PARAM_COUNT] = {"loc", "scale", "size"
 enum { UNI_LOW, UNI_HIGH, UNI_SIZE, UNI_PARAM_COUNT };
 static const char *const UNI_PARAMS[UNI_PARAM_COUNT] = {"low", "high", "size"};
 
+// Parameter indices for Generator.standard_exponential(size=None, dtype=float64,
+// method='zig', out=None).
+enum { SE_SIZE, SE_DTYPE, SE_METHOD, SE_OUT, SE_PARAM_COUNT };
+static const char *const SE_PARAMS[SE_PARAM_COUNT] = {"size", "dtype", "method", "out"};
+
+// Parameter indices for Generator.exponential(scale=1.0, size=None).
+enum { EXPO_SCALE, EXPO_SIZE, EXPO_PARAM_COUNT };
+static const char *const EXPO_PARAMS[EXPO_PARAM_COUNT] = {"scale", "size"};
+
 // Hook table indices for the Generator methods.
 enum {
     HK_RAND_SLOT_STANDARD_NORMAL = 0,
     HK_RAND_SLOT_NORMAL = 1,
     HK_RAND_SLOT_RANDOM = 2,
     HK_RAND_SLOT_UNIFORM = 3,
-    HK_RAND_SLOT_COUNT = 4,
+    HK_RAND_SLOT_STANDARD_EXPONENTIAL = 4,
+    HK_RAND_SLOT_EXPONENTIAL = 5,
+    HK_RAND_SLOT_COUNT = 6,
 };
 
 // The 128-bit integer type used by PCG64 on 64-bit ARM64 and x86-64.
@@ -98,6 +113,12 @@ typedef struct {
 
 // PCG64 LCG multiplier (Melissa O'Neill, 2014).
 static const hk_u128 HK_PCG_MULT = (((hk_u128)0x2360ed051fc65da4ULL) << 64) | 0x4385df649fccf645ULL;
+// 2- and 3-step jump-ahead multipliers M^2 and M^3 mod 2^128.
+static const hk_u128 HK_PCG_A2 = (((hk_u128)0x17bce35bdf69743cULL) << 64) | 0x529ed9eb20e0ae99ULL;
+static const hk_u128 HK_PCG_A3 = (((hk_u128)0x25f041404bd80e82ULL) << 64) | 0xeb5ae837ed42153dULL;
+// 2- and 3-step jump-ahead increment factors 1 + M and 1 + M + M^2 mod 2^128.
+static const hk_u128 HK_PCG_MINC2 = (((hk_u128)0x2360ed051fc65da4ULL) << 64) | 0x4385df649fccf646ULL;
+static const hk_u128 HK_PCG_MINC3 = (((hk_u128)0x3b1dd060ff2fd1e0ULL) << 64) | 0x9624b94fc0ada4dfULL;
 // 4-step jump-ahead multiplier A_4 = M^4 mod 2^128.
 static const hk_u128 HK_PCG_A4 = (((hk_u128)0xf4dd417327db7a9bULL) << 64) | 0xd194dfbe42d45771ULL;
 // 4-step jump-ahead increment factor sum_{j=0}^{3} M^j mod 2^128.
@@ -126,12 +147,17 @@ static PyObject *call_standard_normal(PyObject *callable, PyObject *const *args,
 static PyObject *call_normal(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
 static PyObject *call_random(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
 static PyObject *call_uniform(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
+static PyObject *call_standard_exponential(PyObject *callable, PyObject *const *args, size_t nargsf,
+                                           PyObject *kwnames);
+static PyObject *call_exponential(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
 
 static hk_random_slot random_slots[HK_RAND_SLOT_COUNT] = {
     {"standard_normal", call_standard_normal, NULL, 0, NULL},
     {"normal", call_normal, NULL, 0, NULL},
     {"random", call_random, NULL, 0, NULL},
     {"uniform", call_uniform, NULL, 0, NULL},
+    {"standard_exponential", call_standard_exponential, NULL, 0, NULL},
+    {"exponential", call_exponential, NULL, 0, NULL},
 };
 
 // ------------------------------------------------------------ PCG64 helpers
@@ -435,7 +461,7 @@ static void random_pcg64_f32(hk_pcg64_state *st, float *out, size_t n) {
 
 // ------------------------------------------------ standard_normal / normal (f64)
 
-// Exact scalar Ziggurat slow path (wedge and tail rejections, ~1.1% of draws).
+// Exact scalar Ziggurat slow path (wedge and tail rejections, 1.5% of draws).
 static double hk_ziggurat_slow(uint64_t u, double x, hk_u128 *s, hk_u128 inc) {
     for (;;) {
         const uint64_t idx = u & 0xffULL;
@@ -783,7 +809,7 @@ static float hk_ziggurat_slow_f(uint32_t u, float x, hk_u128 *s, hk_u128 inc, in
     }
 }
 
-// Scalar float32 Ziggurat draw for cache-alignment drain and trailing < 8 items.
+// Scalar float32 Ziggurat draws, for a rejected cached half and the last few items.
 static void hk_ziggurat_scalar_tail_f(hk_u128 *s, hk_u128 inc, int *has_u32, uint32_t *u32_cache,
                                       float *out, size_t count) {
     for (size_t i = 0; i < count; i++) {
@@ -800,147 +826,420 @@ static void hk_ziggurat_scalar_tail_f(hk_u128 *s, hk_u128 inc, int *has_u32, uin
     }
 }
 
-// Fused 4-way jump-ahead PCG64 (8 uint32 words/iter) + SIMD float32 Ziggurat.
-// Preserves exact bit stream (including `-0.0f`) and exact `state`,
-// `has_uint32`, and `uinteger` cache fields.
-static HK_RANDOM_TARGET void standard_normal_pcg64_f32(hk_pcg64_state *st, float *out, size_t n) {
-    hk_u128 s = st->pcg_state->state;
-    const hk_u128 inc = st->pcg_state->inc;
-    int has_u32 = st->has_uint32;
-    uint32_t u32_cache = st->uinteger;
-    const hk_u128 c4 = hk_mul128(inc, HK_PCG_MINC4);
-    size_t out_i = 0;
+// ------------------------------------------------ Ziggurat draws with cheap rejections
+//
+// The loops of standard_exponential (f64, f32), exponential (f64) and
+// standard_normal (f32). A batch is one step of the four PCG64 lanes. Every lane
+// of it is stored, and the output then moves on by the accepted lanes in front
+// of the first rejection.
+//
+// A wedge uses exactly one more word, whether it keeps the value or not, and the
+// exponential tail does too. So the state after a rejection is known before the
+// wedge is decided, and the decision only says whether the output moves on by
+// one. Neither the next batch nor the branch predictor waits for `exp`. Only the
+// normal tail, which can use any number of words, runs NumPy's loop.
+// docs/random-design.md has the timings.
 
-    while (out_i < n) {
-        while (has_u32 && out_i < n) {
-            hk_ziggurat_scalar_tail_f(&s, inc, &has_u32, &u32_cache, out + out_i, 1);
-            out_i++;
-        }
-        if (out_i + 8 > n) break;
+// One layer of a Ziggurat table: the acceptance threshold and the step width,
+// side by side so that one load fetches both.
+typedef struct {
+    uint64_t k;
+    double w;
+} hk_zig_pair;
 
-        hk_u128 s0 = hk_mul128(s, HK_PCG_MULT) + inc;
-        hk_u128 s1 = hk_mul128(s0, HK_PCG_MULT) + inc;
-        hk_u128 s2 = hk_mul128(s1, HK_PCG_MULT) + inc;
-        hk_u128 s3 = hk_mul128(s2, HK_PCG_MULT) + inc;
+typedef struct {
+    uint32_t k;
+    float w;
+} hk_zig_pair_f;
 
-        for (;;) {
-            const uint64_t w0 = hk_pcg_output(s0);
-            const uint64_t w1 = hk_pcg_output(s1);
-            const uint64_t w2 = hk_pcg_output(s2);
-            const uint64_t w3 = hk_pcg_output(s3);
+// Copies of the frozen tables in pairs, written once by prepare_zig_pairs().
+static hk_zig_pair exponential_pairs[256];
+static hk_zig_pair_f exponential_pairs_f[256];
+static hk_zig_pair_f normal_pairs_f[256];
 
-            const uint32_t u0 = (uint32_t)(w0 & 0xffffffffULL);
-            const uint32_t u1 = (uint32_t)(w0 >> 32);
-            const uint32_t u2 = (uint32_t)(w1 & 0xffffffffULL);
-            const uint32_t u3 = (uint32_t)(w1 >> 32);
-            const uint32_t u4 = (uint32_t)(w2 & 0xffffffffULL);
-            const uint32_t u5 = (uint32_t)(w2 >> 32);
-            const uint32_t u6 = (uint32_t)(w3 & 0xffffffffULL);
-            const uint32_t u7 = (uint32_t)(w3 >> 32);
+// Fill the pair tables from ziggurat_tables.h.
+static void prepare_zig_pairs(void) {
+    for (int i = 0; i < 256; i++) {
+        exponential_pairs[i] = (hk_zig_pair){hk_zig_ke[i], hk_zig_we[i]};
+        exponential_pairs_f[i] = (hk_zig_pair_f){hk_zig_ke_f[i], hk_zig_we_f[i]};
+        normal_pairs_f[i] = (hk_zig_pair_f){hk_zig_ki_f[i], hk_zig_wi_f[i]};
+    }
+}
 
+// The increments of jumps by one to four steps, for one stream.
+typedef struct {
+    hk_u128 c1, c2, c3, c4;
+} hk_pcg_jumps;
+
+static inline hk_pcg_jumps hk_jumps_of(hk_u128 inc) {
+    hk_pcg_jumps j;
+    j.c1 = inc;
+    j.c2 = hk_mul128(inc, HK_PCG_MINC2);
+    j.c3 = hk_mul128(inc, HK_PCG_MINC3);
+    j.c4 = hk_mul128(inc, HK_PCG_MINC4);
+    return j;
+}
+
+// The four states that follow `s`, as `hk_lanes_after` gives them, but each made
+// from `s` itself, so that none waits for the one before it.
+static inline hk_pcg_lanes hk_lanes_jump(hk_u128 s, const hk_pcg_jumps *j) {
+    hk_pcg_lanes l;
+    l.s0 = hk_mul128(s, HK_PCG_MULT) + j->c1;
+    l.s1 = hk_mul128(s, HK_PCG_A2) + j->c2;
+    l.s2 = hk_mul128(s, HK_PCG_A3) + j->c3;
+    l.s3 = hk_mul128(s, HK_PCG_A4) + j->c4;
+    return l;
+}
+
+// Whether the wedge of layer `idx` > 0 keeps `x`, given the uniform `v`.
+static inline bool hk_exponential_wedge(uint64_t idx, double x, double v) {
+    const double f0 = hk_zig_fe[idx];
+    return hk_wedge_y(hk_zig_fe[idx - 1] - f0, v, f0) < exp(-x);
+}
+
+static inline bool hk_exponential_wedge_f(uint32_t idx, float x, float v) {
+    const float f0 = hk_zig_fe_f[idx];
+    return hk_wedge_y_f(hk_zig_fe_f[idx - 1] - f0, v, f0) < expf(-x);
+}
+
+static inline bool hk_normal_wedge_f(uint32_t idx, float x, float v) {
+    const float f0 = hk_zig_fi_f[idx];
+    const double xd = (double)x;
+    return (double)hk_wedge_y_f(hk_zig_fi_f[idx - 1] - f0, v, f0) < exp(-0.5 * xd * xd);
+}
+
+// One exponential draw, NumPy's `random_standard_exponential`.
+static double hk_exponential_draw(hk_u128 *s, hk_u128 inc) {
+    for (;;) {
+        const uint64_t u = hk_pcg_next_u64(s, inc);
+        const uint64_t idx = (u >> 3) & 0xffULL;
+        const uint64_t r = u >> 11;
+        const double x = (double)r * hk_zig_we[idx];
+        if (r < hk_zig_ke[idx]) return x;
+        const double v = hk_u64_to_double(hk_pcg_next_u64(s, inc));
+        if (idx == 0) return HK_ZIG_EXP_R - log1p(-v);
+        if (hk_exponential_wedge(idx, x, v)) return x;
+    }
+}
+
+// One float32 exponential draw, NumPy's `random_standard_exponential_f`.
+static float hk_exponential_draw_f(hk_u128 *s, hk_u128 inc, int *has_u32, uint32_t *u32_cache) {
+    for (;;) {
+        const uint32_t u = hk_pcg_next_u32(s, inc, has_u32, u32_cache);
+        const uint32_t idx = (u >> 1) & 0xffU;
+        const uint32_t r = u >> 9;
+        const float x = (float)r * hk_zig_we_f[idx];
+        if (r < hk_zig_ke_f[idx]) return x;
+        const float v = hk_u32_to_float(hk_pcg_next_u32(s, inc, has_u32, u32_cache));
+        if (idx == 0) return HK_ZIG_EXP_R_F - log1pf(-v);
+        if (hk_exponential_wedge_f(idx, x, v)) return x;
+    }
+}
+
+// Convert the words `u0` to `u3` to exponential values, times `scale` when
+// `scaled`, and store all four at `out`. Returns how many come before the first
+// rejection, 4 when there is none.
+static inline __attribute__((always_inline)) HK_RANDOM_TARGET unsigned hk_exponential_batch(
+    uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, double *out, bool scaled, double scale
+) {
+    const hk_zig_pair *const p0 = &exponential_pairs[(u0 >> 3) & 0xffULL];
+    const hk_zig_pair *const p1 = &exponential_pairs[(u1 >> 3) & 0xffULL];
+    const hk_zig_pair *const p2 = &exponential_pairs[(u2 >> 3) & 0xffULL];
+    const hk_zig_pair *const p3 = &exponential_pairs[(u3 >> 3) & 0xffULL];
 #if defined(__aarch64__)
-            const uint32x4_t u03 = vreinterpretq_u32_u64((uint64x2_t){w0, w1});
-            const uint32x4_t u47 = vreinterpretq_u32_u64((uint64x2_t){w2, w3});
-            const uint32x4_t r03 = vshrq_n_u32(u03, 9);
-            const uint32x4_t r47 = vshrq_n_u32(u47, 9);
-            const uint32x4_t k03 = {
-                hk_zig_ki_f[u0 & 0xffU], hk_zig_ki_f[u1 & 0xffU],
-                hk_zig_ki_f[u2 & 0xffU], hk_zig_ki_f[u3 & 0xffU],
-            };
-            const uint32x4_t k47 = {
-                hk_zig_ki_f[u4 & 0xffU], hk_zig_ki_f[u5 & 0xffU],
-                hk_zig_ki_f[u6 & 0xffU], hk_zig_ki_f[u7 & 0xffU],
-            };
-            const uint32x4_t pall = vandq_u32(vcltq_u32(r03, k03), vcltq_u32(r47, k47));
-            if (__builtin_expect(vminvq_u32(pall) != 0, 1)) {
-                const float32x4_t w03 = {
-                    hk_zig_wi_f[u0 & 0xffU], hk_zig_wi_f[u1 & 0xffU],
-                    hk_zig_wi_f[u2 & 0xffU], hk_zig_wi_f[u3 & 0xffU],
-                };
-                const float32x4_t w47 = {
-                    hk_zig_wi_f[u4 & 0xffU], hk_zig_wi_f[u5 & 0xffU],
-                    hk_zig_wi_f[u6 & 0xffU], hk_zig_wi_f[u7 & 0xffU],
-                };
-                const uint32x4_t mask_sign = vdupq_n_u32(0x100U);
-                const uint32x4_t sb03 = vshlq_n_u32(vandq_u32(u03, mask_sign), 23);
-                const uint32x4_t sb47 = vshlq_n_u32(vandq_u32(u47, mask_sign), 23);
-                const float32x4_t x03 = vmulq_f32(vcvtq_f32_u32(r03), w03);
-                const float32x4_t x47 = vmulq_f32(vcvtq_f32_u32(r47), w47);
-                vst1q_u32((uint32_t *)&out[out_i], veorq_u32(vreinterpretq_u32_f32(x03), sb03));
-                vst1q_u32((uint32_t *)&out[out_i + 4], veorq_u32(vreinterpretq_u32_f32(x47), sb47));
-                out_i += 8;
-                s = s3;
-                u32_cache = u7;
-                if (out_i + 8 > n) break;
-                s0 = hk_mul128(s0, HK_PCG_A4) + c4;
-                s1 = hk_mul128(s1, HK_PCG_A4) + c4;
-                s2 = hk_mul128(s2, HK_PCG_A4) + c4;
-                s3 = hk_mul128(s3, HK_PCG_A4) + c4;
-                continue;
-            }
+    const uint64x2_t t0 = vld1q_u64((const uint64_t *)p0);
+    const uint64x2_t t1 = vld1q_u64((const uint64_t *)p1);
+    const uint64x2_t t2 = vld1q_u64((const uint64_t *)p2);
+    const uint64x2_t t3 = vld1q_u64((const uint64_t *)p3);
+    const float64x2_t w01 = vreinterpretq_f64_u64(vzip2q_u64(t0, t1));
+    const float64x2_t w23 = vreinterpretq_f64_u64(vzip2q_u64(t2, t3));
+    const uint64x2_t u01 = {u0, u1};
+    const uint64x2_t u23 = {u2, u3};
+    const uint64x2_t r01 = vshrq_n_u64(u01, 11);
+    const uint64x2_t r23 = vshrq_n_u64(u23, 11);
+    float64x2_t x01 = vmulq_f64(vcvtq_f64_u64(r01), w01);
+    float64x2_t x23 = vmulq_f64(vcvtq_f64_u64(r23), w23);
+    if (scaled) {
+        x01 = vmulq_f64(x01, vdupq_n_f64(scale));
+        x23 = vmulq_f64(x23, vdupq_n_f64(scale));
+    }
+    vst1q_f64(out, x01);
+    vst1q_f64(out + 2, x23);
+    const uint64x2_t bad01 = vcgeq_u64(r01, vzip1q_u64(t0, t1));
+    const uint64x2_t bad23 = vcgeq_u64(r23, vzip1q_u64(t2, t3));
+    const uint32x4_t bad = vuzp1q_u32(vreinterpretq_u32_u64(bad01), vreinterpretq_u32_u64(bad23));
+    // Sixteen bits for each lane, the first lane lowest.
+    const uint64_t bits = vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(bad)), 0);
+    return bits == 0 ? 4U : (unsigned)__builtin_ctzll(bits) >> 4;
 #elif defined(__x86_64__)
-            const __m256i u = _mm256_set_epi64x((long long)w3, (long long)w2, (long long)w1, (long long)w0);
-            const __m256i rabs = _mm256_srli_epi32(u, 9);
-            const __m256i ki = _mm256_set_epi32(
-                (int)hk_zig_ki_f[u7 & 0xffU], (int)hk_zig_ki_f[u6 & 0xffU],
-                (int)hk_zig_ki_f[u5 & 0xffU], (int)hk_zig_ki_f[u4 & 0xffU],
-                (int)hk_zig_ki_f[u3 & 0xffU], (int)hk_zig_ki_f[u2 & 0xffU],
-                (int)hk_zig_ki_f[u1 & 0xffU], (int)hk_zig_ki_f[u0 & 0xffU]
-            );
-            // Both ki and rabs are strictly below 2^23, so signed 32-bit compare is exact.
-            const int mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(ki, rabs)));
-            if (__builtin_expect(mask == 0xFF, 1)) {
-                const __m256 wi = _mm256_set_ps(
-                    hk_zig_wi_f[u7 & 0xffU], hk_zig_wi_f[u6 & 0xffU],
-                    hk_zig_wi_f[u5 & 0xffU], hk_zig_wi_f[u4 & 0xffU],
-                    hk_zig_wi_f[u3 & 0xffU], hk_zig_wi_f[u2 & 0xffU],
-                    hk_zig_wi_f[u1 & 0xffU], hk_zig_wi_f[u0 & 0xffU]
-                );
-                const __m256i sb = _mm256_slli_epi32(_mm256_and_si256(u, _mm256_set1_epi32(0x100)), 23);
-                const __m256 rf = _mm256_cvtepi32_ps(rabs);
-                const __m256 x = _mm256_xor_ps(_mm256_mul_ps(rf, wi), _mm256_castsi256_ps(sb));
-                _mm256_storeu_ps(&out[out_i], x);
-                out_i += 8;
-                s = s3;
-                u32_cache = u7;
-                if (out_i + 8 > n) break;
-                s0 = hk_mul128(s0, HK_PCG_A4) + c4;
-                s1 = hk_mul128(s1, HK_PCG_A4) + c4;
-                s2 = hk_mul128(s2, HK_PCG_A4) + c4;
-                s3 = hk_mul128(s3, HK_PCG_A4) + c4;
-                continue;
-            }
+    const __m256i u = _mm256_set_epi64x((long long)u3, (long long)u2, (long long)u1, (long long)u0);
+    const __m256i t02 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)p0)), _mm_loadu_si128((const __m128i *)p2), 1);
+    const __m256i t13 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)p1)), _mm_loadu_si128((const __m128i *)p3), 1);
+    const __m256i k = _mm256_unpacklo_epi64(t02, t13);
+    const __m256d w = _mm256_castsi256_pd(_mm256_unpackhi_epi64(t02, t13));
+    const __m256i r = _mm256_srli_epi64(u, 11);
+    // Exact conversion of the 53-bit r: its low 52 bits placed in [2^52, 2^53),
+    // less 2^52 when bit 52 of r, which is bit 63 of u, is clear.
+    const __m256i low = _mm256_and_si256(r, _mm256_set1_epi64x(0x000fffffffffffffLL));
+    const __m256d up = _mm256_castsi256_pd(_mm256_or_si256(low, _mm256_set1_epi64x(0x4330000000000000LL)));
+    const __m256d less = _mm256_blendv_pd(_mm256_set1_pd(4503599627370496.0), _mm256_setzero_pd(),
+                                          _mm256_castsi256_pd(u));
+    __m256d x = _mm256_mul_pd(_mm256_sub_pd(up, less), w);
+    if (scaled) x = _mm256_mul_pd(x, _mm256_set1_pd(scale));
+    _mm256_storeu_pd(out, x);
+    // Both sides are below 2^53, so the signed compare is exact.
+    const unsigned good = (unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(k, r)));
+    return good == 0xFU ? 4U : (unsigned)__builtin_ctz(~good);
+#else
+    const uint64_t us[4] = {u0, u1, u2, u3};
+    const hk_zig_pair *const ps[4] = {p0, p1, p2, p3};
+    unsigned good = 4;
+    for (unsigned k = 4; k-- > 0;) {
+        const double x = (double)(us[k] >> 11) * ps[k]->w;
+        out[k] = scaled ? scale * x : x;
+        if ((us[k] >> 11) >= ps[k]->k) good = k;
+    }
+    return good;
 #endif
+}
 
-            const uint32_t us[8] = {u0, u1, u2, u3, u4, u5, u6, u7};
-            const uint64_t ws[4] = {w0, w1, w2, w3};
-            const hk_u128 ss[4] = {s0, s1, s2, s3};
-            for (int k = 0; k < 8; k++) {
-                const uint32_t uk = us[k];
-                const uint32_t ik = uk & 0xffU;
-                const uint32_t rk = uk >> 9;
-                const float xk = (float)rk * hk_zig_wi_f[ik];
-                if (rk < hk_zig_ki_f[ik]) {
-                    const uint32_t sbit = (uk & 0x100U) << 23;
-                    out[out_i++] = hk_bits_to_float(hk_float_to_bits(xk) | sbit);
-                } else {
-                    s = ss[k >> 1];
-                    u32_cache = (uint32_t)(ws[k >> 1] >> 32);
-                    has_u32 = ((k & 1) == 0) ? 1 : 0;
-                    out[out_i++] = hk_ziggurat_slow_f(uk, xk, &s, inc, &has_u32, &u32_cache);
+// Convert the eight uint32 values of the words `w0` to `w3`, low halves first, to
+// float32 exponential or normal values and store all eight at `out`. Returns how
+// many come before the first rejection, 8 when there is none.
+static inline __attribute__((always_inline)) HK_RANDOM_TARGET unsigned hk_zig_batch_f(
+    uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3, float *out, bool exponential
+) {
+    const hk_zig_pair_f *const pairs = exponential ? exponential_pairs_f : normal_pairs_f;
+    const unsigned shift = exponential ? 1 : 0;
+    const hk_zig_pair_f *const p0 = &pairs[(w0 >> shift) & 0xffULL];
+    const hk_zig_pair_f *const p1 = &pairs[(w0 >> (32 + shift)) & 0xffULL];
+    const hk_zig_pair_f *const p2 = &pairs[(w1 >> shift) & 0xffULL];
+    const hk_zig_pair_f *const p3 = &pairs[(w1 >> (32 + shift)) & 0xffULL];
+    const hk_zig_pair_f *const p4 = &pairs[(w2 >> shift) & 0xffULL];
+    const hk_zig_pair_f *const p5 = &pairs[(w2 >> (32 + shift)) & 0xffULL];
+    const hk_zig_pair_f *const p6 = &pairs[(w3 >> shift) & 0xffULL];
+    const hk_zig_pair_f *const p7 = &pairs[(w3 >> (32 + shift)) & 0xffULL];
+#if defined(__aarch64__)
+    const uint32x4_t t01 = vcombine_u32(vld1_u32((const uint32_t *)p0), vld1_u32((const uint32_t *)p1));
+    const uint32x4_t t23 = vcombine_u32(vld1_u32((const uint32_t *)p2), vld1_u32((const uint32_t *)p3));
+    const uint32x4_t t45 = vcombine_u32(vld1_u32((const uint32_t *)p4), vld1_u32((const uint32_t *)p5));
+    const uint32x4_t t67 = vcombine_u32(vld1_u32((const uint32_t *)p6), vld1_u32((const uint32_t *)p7));
+    const float32x4_t wlo = vreinterpretq_f32_u32(vuzp2q_u32(t01, t23));
+    const float32x4_t whi = vreinterpretq_f32_u32(vuzp2q_u32(t45, t67));
+    const uint32x4_t ulo = vreinterpretq_u32_u64((uint64x2_t){w0, w1});
+    const uint32x4_t uhi = vreinterpretq_u32_u64((uint64x2_t){w2, w3});
+    const uint32x4_t rlo = vshrq_n_u32(ulo, 9);
+    const uint32x4_t rhi = vshrq_n_u32(uhi, 9);
+    uint32x4_t xlo = vreinterpretq_u32_f32(vmulq_f32(vcvtq_f32_u32(rlo), wlo));
+    uint32x4_t xhi = vreinterpretq_u32_f32(vmulq_f32(vcvtq_f32_u32(rhi), whi));
+    if (!exponential) {
+        const uint32x4_t mask_sign = vdupq_n_u32(0x100U);
+        xlo = veorq_u32(xlo, vshlq_n_u32(vandq_u32(ulo, mask_sign), 23));
+        xhi = veorq_u32(xhi, vshlq_n_u32(vandq_u32(uhi, mask_sign), 23));
+    }
+    vst1q_u32((uint32_t *)out, xlo);
+    vst1q_u32((uint32_t *)out + 4, xhi);
+    const uint16x4_t badlo = vmovn_u32(vcgeq_u32(rlo, vuzp1q_u32(t01, t23)));
+    const uint16x4_t badhi = vmovn_u32(vcgeq_u32(rhi, vuzp1q_u32(t45, t67)));
+    // Eight bits for each lane, the first lane lowest.
+    const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(vcombine_u16(badlo, badhi))), 0);
+    return bits == 0 ? 8U : (unsigned)__builtin_ctzll(bits) >> 3;
+#elif defined(__x86_64__)
+    const __m128i t01 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)p0), _mm_loadl_epi64((const __m128i *)p1));
+    const __m128i t23 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)p2), _mm_loadl_epi64((const __m128i *)p3));
+    const __m128i t45 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)p4), _mm_loadl_epi64((const __m128i *)p5));
+    const __m128i t67 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)p6), _mm_loadl_epi64((const __m128i *)p7));
+    const __m256 t0145 = _mm256_castsi256_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(t01), t45, 1));
+    const __m256 t2367 = _mm256_castsi256_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(t23), t67, 1));
+    const __m256i k = _mm256_castps_si256(_mm256_shuffle_ps(t0145, t2367, _MM_SHUFFLE(2, 0, 2, 0)));
+    const __m256 w = _mm256_shuffle_ps(t0145, t2367, _MM_SHUFFLE(3, 1, 3, 1));
+    const __m256i u = _mm256_set_epi64x((long long)w3, (long long)w2, (long long)w1, (long long)w0);
+    const __m256i r = _mm256_srli_epi32(u, 9);
+    __m256 x = _mm256_mul_ps(_mm256_cvtepi32_ps(r), w);
+    if (!exponential) {
+        const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(u, _mm256_set1_epi32(0x100)), 23);
+        x = _mm256_xor_ps(x, _mm256_castsi256_ps(sign));
+    }
+    _mm256_storeu_ps(out, x);
+    // Both sides are below 2^23, so the signed compare is exact.
+    const unsigned good = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(k, r)));
+    return good == 0xFFU ? 8U : (unsigned)__builtin_ctz(~good);
+#else
+    const uint64_t ws[4] = {w0, w1, w2, w3};
+    const hk_zig_pair_f *const ps[8] = {p0, p1, p2, p3, p4, p5, p6, p7};
+    unsigned good = 8;
+    for (unsigned k = 8; k-- > 0;) {
+        const uint32_t u = (uint32_t)(ws[k >> 1] >> (32 * (k & 1)));
+        const float x = (float)(u >> 9) * ps[k]->w;
+        out[k] = exponential ? x : hk_bits_to_float(hk_float_to_bits(x) | ((u & 0x100U) << 23));
+        if ((u >> 9) >= ps[k]->k) good = k;
+    }
+    return good;
+#endif
+}
+
+// The loop of `standard_exponential` and `exponential` on float64. `scaled` is a
+// constant at both calls, so each gets a loop without the test.
+static inline __attribute__((always_inline)) HK_RANDOM_TARGET void hk_fill_exponential(
+    hk_pcg128_state *pcg, double *out, size_t n, bool scaled, double scale
+) {
+    hk_u128 s = pcg->state;
+    const hk_u128 inc = pcg->inc;
+    const hk_pcg_jumps jumps = hk_jumps_of(inc);
+    size_t i = 0;
+    while (i + 4 <= n) {
+        hk_pcg_lanes l = hk_lanes_jump(s, &jumps);
+        for (;;) {
+            const uint64_t u0 = hk_pcg_output(l.s0);
+            const uint64_t u1 = hk_pcg_output(l.s1);
+            const uint64_t u2 = hk_pcg_output(l.s2);
+            const uint64_t u3 = hk_pcg_output(l.s3);
+            const unsigned good = hk_exponential_batch(u0, u1, u2, u3, out + i, scaled, scale);
+            if (__builtin_expect(good == 4, 1)) {
+                i += 4;
+                if (i + 4 > n) {
+                    s = l.s3;
                     break;
                 }
+                hk_lanes_step(&l, jumps.c4);
+                continue;
+            }
+            // Lane `good` is rejected and takes the word after its own, which
+            // for the last lane is the first of the next batch.
+            const hk_u128 s4 = hk_mul128(l.s0, HK_PCG_A4) + jumps.c4;
+            const hk_u128 states[5] = {l.s0, l.s1, l.s2, l.s3, s4};
+            const uint64_t words[5] = {u0, u1, u2, u3, hk_pcg_output(s4)};
+            const uint64_t u = words[good];
+            const uint64_t idx = (u >> 3) & 0xffULL;
+            const double v = hk_u64_to_double(words[good + 1]);
+            s = states[good + 1];
+            i += good;
+            if (__builtin_expect(idx == 0, 0)) {
+                const double x = HK_ZIG_EXP_R - log1p(-v);
+                out[i++] = scaled ? scale * x : x;
+            } else {
+                // out[i] holds the value already, scaled. The wedge needs it unscaled.
+                i += hk_exponential_wedge(idx, (double)(u >> 11) * hk_zig_we[idx], v);
             }
             break;
         }
     }
-
-    if (out_i < n) {
-        hk_ziggurat_scalar_tail_f(&s, inc, &has_u32, &u32_cache, out + out_i, n - out_i);
+    for (; i < n; i++) {
+        const double x = hk_exponential_draw(&s, inc);
+        out[i] = scaled ? scale * x : x;
     }
+    pcg->state = s;
+}
+
+// `Generator.standard_exponential` on float64. Uses whole words only, so the
+// cached half word of the generator stays as it is.
+static HK_RANDOM_TARGET void standard_exponential_pcg64_f64(hk_pcg128_state *pcg, double *out, size_t n) {
+    hk_fill_exponential(pcg, out, n, false, 1.0);
+}
+
+// `Generator.exponential`: `scale * x`, as NumPy's `random_exponential`.
+static HK_RANDOM_TARGET void exponential_pcg64_f64(hk_pcg128_state *pcg, double *out, size_t n, double scale) {
+    hk_fill_exponential(pcg, out, n, true, scale);
+}
+
+// One float32 draw of either kind, from the cached half word when there is one.
+static inline float hk_zig_draw_f(hk_u128 *s, hk_u128 inc, int *has_u32, uint32_t *u32_cache, bool exponential) {
+    if (exponential) return hk_exponential_draw_f(s, inc, has_u32, u32_cache);
+    float x;
+    hk_ziggurat_scalar_tail_f(s, inc, has_u32, u32_cache, &x, 1);
+    return x;
+}
+
+// The loop of `standard_normal` and `standard_exponential` on float32. Leaves
+// `state`, `has_uint32` and `uinteger` as NumPy does. `exponential` is a constant
+// at both calls, so each gets a loop without the test.
+static inline __attribute__((always_inline)) HK_RANDOM_TARGET void hk_fill_zig_f(
+    hk_pcg64_state *st, float *out, size_t n, bool exponential
+) {
+    hk_u128 s = st->pcg_state->state;
+    const hk_u128 inc = st->pcg_state->inc;
+    int has_u32 = st->has_uint32;
+    uint32_t u32_cache = st->uinteger;
+    const hk_pcg_jumps jumps = hk_jumps_of(inc);
+    const hk_zig_pair_f *const pairs = exponential ? exponential_pairs_f : normal_pairs_f;
+    const unsigned shift = exponential ? 1 : 0;
+    size_t i = 0;
+    // One element for a cached half and eight for the batch.
+    while (i + 9 <= n) {
+        // A rejection leaves a cached half as often as not. Its value is made in
+        // any case and only kept, by moving the output on, if there is a half.
+        const hk_zig_pair_f cached = pairs[(u32_cache >> shift) & 0xffU];
+        if (__builtin_expect((has_u32 != 0) & ((u32_cache >> 9) >= cached.k), 0)) {
+            out[i++] = hk_zig_draw_f(&s, inc, &has_u32, &u32_cache, exponential);
+            continue;
+        }
+        const float half = (float)(u32_cache >> 9) * cached.w;
+        out[i] = exponential ? half : hk_bits_to_float(hk_float_to_bits(half) | ((u32_cache & 0x100U) << 23));
+        i += has_u32 != 0;
+        has_u32 = 0;
+
+        hk_pcg_lanes l = hk_lanes_jump(s, &jumps);
+        for (;;) {
+            const uint64_t w0 = hk_pcg_output(l.s0);
+            const uint64_t w1 = hk_pcg_output(l.s1);
+            const uint64_t w2 = hk_pcg_output(l.s2);
+            const uint64_t w3 = hk_pcg_output(l.s3);
+            const unsigned good = hk_zig_batch_f(w0, w1, w2, w3, out + i, exponential);
+            if (__builtin_expect(good == 8, 1)) {
+                i += 8;
+                if (i + 8 > n) {
+                    s = l.s3;
+                    u32_cache = (uint32_t)(w3 >> 32);
+                    break;
+                }
+                hk_lanes_step(&l, jumps.c4);
+                continue;
+            }
+            // Value `good` is rejected and takes the one after its own, which for
+            // the last is the first of the next batch.
+            const hk_u128 s4 = hk_mul128(l.s0, HK_PCG_A4) + jumps.c4;
+            const hk_u128 states[5] = {l.s0, l.s1, l.s2, l.s3, s4};
+            const uint64_t words[5] = {w0, w1, w2, w3, hk_pcg_output(s4)};
+            const uint32_t u = (uint32_t)(words[good >> 1] >> (32 * (good & 1)));
+            const uint32_t idx = (u >> shift) & 0xffU;
+            i += good;
+            const bool normal_tail = !exponential && idx == 0;
+            // The last value used: the rejected one itself before a normal tail,
+            // which goes on drawing from there, and the next one otherwise.
+            const unsigned last = normal_tail ? good : good + 1;
+            s = states[last >> 1];
+            u32_cache = (uint32_t)(words[last >> 1] >> 32);
+            has_u32 = (last & 1) == 0;
+            if (__builtin_expect(normal_tail, 0)) {
+                out[i] = hk_ziggurat_slow_f(u, fabsf(out[i]), &s, inc, &has_u32, &u32_cache);
+                i++;
+                break;
+            }
+            const float v = hk_u32_to_float((uint32_t)(words[last >> 1] >> (32 * (last & 1))));
+            if (exponential && __builtin_expect(idx == 0, 0)) {
+                out[i++] = HK_ZIG_EXP_R_F - log1pf(-v);
+            } else {
+                i += exponential ? hk_exponential_wedge_f(idx, out[i], v) : hk_normal_wedge_f(idx, out[i], v);
+            }
+            break;
+        }
+    }
+    for (; i < n; i++) out[i] = hk_zig_draw_f(&s, inc, &has_u32, &u32_cache, exponential);
     st->pcg_state->state = s;
     st->has_uint32 = has_u32;
     st->uinteger = u32_cache;
+}
+
+// `Generator.standard_normal` on float32, signed zeros included.
+static HK_RANDOM_TARGET void standard_normal_pcg64_f32(hk_pcg64_state *st, float *out, size_t n) {
+    hk_fill_zig_f(st, out, n, false);
+}
+
+// `Generator.standard_exponential` on float32.
+static HK_RANDOM_TARGET void standard_exponential_pcg64_f32(hk_pcg64_state *st, float *out, size_t n) {
+    hk_fill_zig_f(st, out, n, true);
 }
 
 // ------------------------------------------------------------ argument parsing
@@ -980,8 +1279,8 @@ static bool is_native_float32(PyObject *dtype) {
     HK_DECLINE(false);
 }
 
-// Parse a scalar bound: `loc` and `scale` of `Generator.normal`, `low` and
-// `high` of `Generator.uniform`.
+// Parse a scalar parameter: `loc` and `scale` of `Generator.normal`, `low` and
+// `high` of `Generator.uniform`, `scale` of `Generator.exponential`.
 static bool parse_float_scalar(PyObject *obj, double *out) {
     if (PyFloat_CheckExact(obj)) {
         *out = PyFloat_AS_DOUBLE(obj);
@@ -1272,26 +1571,81 @@ static void fill_uniform_f64(hk_pcg64_state *st, void *data, size_t n, const voi
     uniform_pcg64_f64(st, (double *)data, n, p->offset, p->factor);
 }
 
-// Try to serve `method(size, dtype, out)`, which `standard_normal` and `random`
-// share: `f64` or `f32` is run by the element type. Returns NULL to decline.
-static PyObject *try_typed_draw(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, npy_intp min_n,
-                                hk_draw_fill fill_f64, hk_kernel kernel_f64,
-                                hk_draw_fill fill_f32, hk_kernel kernel_f32) {
-    PyObject *bound[SN_PARAM_COUNT];
-    if (!bind_method(args, nargs, kwnames, SN_PARAMS, SN_PARAM_COUNT, bound)) HK_DECLINE(NULL);
+static void fill_standard_exponential_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    (void)params;
+    standard_exponential_pcg64_f64(st->pcg_state, (double *)data, n);
+}
+
+static void fill_standard_exponential_f32(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    (void)params;
+    standard_exponential_pcg64_f32(st, (float *)data, n);
+}
+
+// `params` is the scale, a double.
+static void fill_exponential_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    exponential_pcg64_f64(st->pcg_state, (double *)data, n, *(const double *)params);
+}
+
+// Serve a method that has `size`, `dtype` and `out`: the fill of float64 or of
+// float32 is run by the element type. The three objects are bound arguments,
+// NULL when absent. Returns NULL to decline.
+static PyObject *serve_typed_draw(PyObject *self, PyObject *size, PyObject *dtype, PyObject *out, npy_intp min_n,
+                                  hk_draw_fill fill_f64, hk_kernel kernel_f64,
+                                  hk_draw_fill fill_f32, hk_kernel kernel_f32) {
     bool is_f64;
-    if (is_native_float64(bound[SN_DTYPE])) {
+    if (is_native_float64(dtype)) {
         is_f64 = true;
-    } else if (is_native_float32(bound[SN_DTYPE])) {
+    } else if (is_native_float32(dtype)) {
         is_f64 = false;
     } else {
         HK_DECLINE(NULL);
     }
     const int type_num = is_f64 ? NPY_DOUBLE : NPY_FLOAT;
     hk_draw_target target;
-    if (!parse_output_target(bound[SN_SIZE], bound[SN_OUT], type_num, min_n, &target)) HK_DECLINE(NULL);
-    return serve_draw(args[0], &target, type_num, is_f64 ? fill_f64 : fill_f32, NULL,
+    if (!parse_output_target(size, out, type_num, min_n, &target)) HK_DECLINE(NULL);
+    return serve_draw(self, &target, type_num, is_f64 ? fill_f64 : fill_f32, NULL,
                       is_f64 ? kernel_f64 : kernel_f32);
+}
+
+// Try to serve `method(size, dtype, out)`, the signature `standard_normal` and
+// `random` share. Returns NULL to decline.
+static PyObject *try_typed_draw(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, npy_intp min_n,
+                                hk_draw_fill fill_f64, hk_kernel kernel_f64,
+                                hk_draw_fill fill_f32, hk_kernel kernel_f32) {
+    PyObject *bound[SN_PARAM_COUNT];
+    if (!bind_method(args, nargs, kwnames, SN_PARAMS, SN_PARAM_COUNT, bound)) HK_DECLINE(NULL);
+    return serve_typed_draw(args[0], bound[SN_SIZE], bound[SN_DTYPE], bound[SN_OUT], min_n,
+                            fill_f64, kernel_f64, fill_f32, kernel_f32);
+}
+
+// Try to serve a `Generator.standard_exponential` call. Returns NULL to decline.
+static PyObject *try_standard_exponential(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    PyObject *bound[SE_PARAM_COUNT];
+    if (!bind_method(args, nargs, kwnames, SE_PARAMS, SE_PARAM_COUNT, bound)) HK_DECLINE(NULL);
+    // NumPy draws with the Ziggurat only when `method == 'zig'`, and by inverting
+    // the distribution function for anything else.
+    PyObject *method = bound[SE_METHOD];
+    if (method != NULL
+        && (!PyUnicode_CheckExact(method) || PyUnicode_CompareWithASCIIString(method, "zig") != 0)) {
+        HK_DECLINE(NULL);
+    }
+    return serve_typed_draw(args[0], bound[SE_SIZE], bound[SE_DTYPE], bound[SE_OUT], STANDARD_EXPONENTIAL_MIN_N,
+                            fill_standard_exponential_f64, HK_STANDARD_EXPONENTIAL_F64,
+                            fill_standard_exponential_f32, HK_STANDARD_EXPONENTIAL_F32);
+}
+
+// Try to serve a `Generator.exponential` call. Returns NULL to decline.
+static PyObject *try_exponential(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    PyObject *bound[EXPO_PARAM_COUNT];
+    if (!bind_method(args, nargs, kwnames, EXPO_PARAMS, EXPO_PARAM_COUNT, bound)) HK_DECLINE(NULL);
+    double scale = 1.0;
+    if (bound[EXPO_SCALE] != NULL && !parse_float_scalar(bound[EXPO_SCALE], &scale)) HK_DECLINE(NULL);
+    // As for `normal`, NumPy raises ValueError when the sign bit of scale is set,
+    // -0.0 included, and an infinite or NaN scale is left to it.
+    if (!isfinite(scale) || signbit(scale)) HK_DECLINE(NULL);
+    hk_draw_target target;
+    if (!parse_new_target(bound[EXPO_SIZE], EXPONENTIAL_MIN_N, &target)) HK_DECLINE(NULL);
+    return serve_draw(args[0], &target, NPY_DOUBLE, fill_exponential_f64, &scale, HK_EXPONENTIAL_F64);
 }
 
 // Try to serve a `Generator.normal` call. Returns NULL to decline.
@@ -1364,6 +1718,23 @@ static PyObject *call_uniform(PyObject *callable, PyObject *const *args, size_t 
     if (result != NULL || PyErr_Occurred()) return result;
     hk_pass(HK_OP_UNIFORM);
     return random_slots[HK_RAND_SLOT_UNIFORM].orig_vcall(callable, args, nargsf, kwnames);
+}
+
+// Vectorcall wrapper installed on Generator.standard_exponential.
+static PyObject *call_standard_exponential(PyObject *callable, PyObject *const *args, size_t nargsf,
+                                           PyObject *kwnames) {
+    PyObject *result = try_standard_exponential(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL || PyErr_Occurred()) return result;
+    hk_pass(HK_OP_STANDARD_EXPONENTIAL);
+    return random_slots[HK_RAND_SLOT_STANDARD_EXPONENTIAL].orig_vcall(callable, args, nargsf, kwnames);
+}
+
+// Vectorcall wrapper installed on Generator.exponential.
+static PyObject *call_exponential(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
+    PyObject *result = try_exponential(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL || PyErr_Occurred()) return result;
+    hk_pass(HK_OP_EXPONENTIAL);
+    return random_slots[HK_RAND_SLOT_EXPONENTIAL].orig_vcall(callable, args, nargsf, kwnames);
 }
 
 // ------------------------------------------------------------ apply and remove
@@ -1511,7 +1882,8 @@ static int find_generator_bitgen(PyObject *gen_cls, PyObject *pcg_cls) {
     return 0;
 }
 
-// Intern attribute names, cache NumPy types, and verify the C layouts once.
+// Intern attribute names, cache NumPy types, build the table pairs, and verify
+// the C layouts once.
 static int prepare_random(void) {
     if (random_prepared) return 0;
     if (str_bit_generator == NULL) str_bit_generator = PyUnicode_InternFromString("bit_generator");
@@ -1547,6 +1919,7 @@ static int prepare_random(void) {
         return -1;
     }
 
+    prepare_zig_pairs();
     Py_XSETREF(generator_type, (PyTypeObject *)gen_cls);
     Py_XSETREF(pcg64_type, (PyTypeObject *)pcg_cls);
     random_prepared = true;
@@ -1600,5 +1973,7 @@ hk_hook hk_random_hooks[] = {
     {"random.normal", random_apply, random_remove, HK_RAND_SLOT_NORMAL, false},
     {"random.random", random_apply, random_remove, HK_RAND_SLOT_RANDOM, false},
     {"random.uniform", random_apply, random_remove, HK_RAND_SLOT_UNIFORM, false},
+    {"random.standard_exponential", random_apply, random_remove, HK_RAND_SLOT_STANDARD_EXPONENTIAL, false},
+    {"random.exponential", random_apply, random_remove, HK_RAND_SLOT_EXPONENTIAL, false},
     {NULL, NULL, NULL, 0, false},
 };

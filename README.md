@@ -131,7 +131,7 @@ On x86-64, NumPy already ships AVX2 loops for `argmax`, `clip`, and `astype`, so
 | **Selection & masking** | `x[mask]`, `np.compress`, `np.extract`, `x[mask] = v`, `np.putmask`, `np.copyto`, `x[idx]`, `x[idx] = v`, `np.take`, `np.put`, `np.nonzero`, `np.flatnonzero`, `np.argwhere`, `np.where` |
 | **Reductions & scans** | `np.sum`, `np.mean`, `np.count_nonzero`, `m.any`, `np.cumsum`, `np.cumprod` (`axis=0`), `np.maximum.accumulate`, `np.fmax.accumulate`, `np.fmax.reduceat` / `np.maximum.reduceat` |
 | **Sorting, search & stats** | `np.sort`, `np.argsort`, `np.lexsort`, `np.argmax`, `np.argmin`, `np.nanargmax`, `np.median`, `np.quantile`, `np.percentile`, `np.histogram`, `np.bincount`, `np.unique`, `np.isin`, `np.searchsorted`, `np.digitize`, `np.interp` |
-| **Random draws** | `Generator.random`, `uniform`, `normal`, `standard_normal` on `PCG64`, which `np.random.default_rng()` makes: NumPy's exact stream and state, from loops in the binding |
+| **Random draws** | `Generator.random`, `uniform`, `normal`, `standard_normal`, `exponential`, `standard_exponential` on `PCG64`, which `np.random.default_rng()` makes: NumPy's exact stream and state, from loops in the binding |
 | **Math & FFT (`inexact=True`)** | `np.arctan2`, `np.cos`, `np.sin`, `np.exp`, `np.cbrt`, `np.tanh`, `np.log`, `np.log1p`, `np.tan`, `np.hypot`, `np.power` / `**` (float64), `np.cos`, `np.sin`, `np.exp`, `np.log`, `np.tanh`, `np.arctan2` (float32, ≤ 1 ULP), `scipy.special.erf`, `erfc`, `expit` (float64/float32, lazy-hooked), `np.fft.fft`, `ifft`, `rfft`, `irfft` (complex128/float64/complex64/float32), float `np.cumsum` |
 | **Small arrays & bottleneck** | Fast C loops and ufunc dispatch bypassing NumPy wrapper overhead on small arrays; `bottleneck.nanmean`, `nanstd`, `nanmin`, `nanmax`, `nanmedian` |
 
@@ -142,7 +142,7 @@ Full dtype, shape, and fallback rules are in [What gets faster](https://sofeikov
 | Check | Evidence |
 |---|---|
 | **Bit-identical by default** | 76 of 106 kernels match NumPy (64) or `bottleneck` (12) bit for bit, including NaN, infinities, signed zeros, ties, and denormals; the 30 inexact kernels require `install(inexact=True)`. |
-| **Checked from Python** | **779,860** calls on ARM64 and **780,007** on x86-64 match NumPy outputs, exceptions, and warnings; all **47,234** tests in NumPy's own test suite give the same outcome with `hotkernels` installed. |
+| **Checked from Python** | **780,030** calls on ARM64 and **780,177** on x86-64 match NumPy outputs, exceptions, and warnings; all **47,234** tests in NumPy's own test suite give the same outcome with `hotkernels` installed. |
 | **Memory-safe by test** | Every kernel runs in CI with input/output buffers against inaccessible guard pages, plus AddressSanitizer and UBSan builds (`uv run delivery sanitize`). |
 | **Assembly only where it wins** | Kernels are generated and tuned by coding agents against an automated judge; plain C ships wherever hand-written assembly does not beat `clang -O3`. |
 

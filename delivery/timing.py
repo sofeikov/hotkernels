@@ -1239,10 +1239,13 @@ def _ix_lists(n: int) -> tuple:
 
 
 # Fewest elements for which `rng.standard_normal`, `rng.normal`, `rng.uniform`,
-# and `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
+# `rng.standard_exponential`, `rng.exponential`, and `rng.random` take their fused
+# 4-way PCG64 loops (hook_random.c).
 STANDARD_NORMAL_MIN_N = 256
 NORMAL_MIN_N = 256
 UNIFORM_MIN_N = 256
+STANDARD_EXPONENTIAL_MIN_N = 256
+EXPONENTIAL_MIN_N = 256
 RANDOM_MIN_N = 256
 
 
@@ -1420,6 +1423,23 @@ TAKEN: tuple[Timed, ...] = (
           _rng_size, lambda rng, size: rng.uniform(-1.5, 2.5, size=size), "uniform_f64", min_n=UNIFORM_MIN_N),
     Timed("uniform", "rng.uniform(-1.5, 2.5, size=(n // 4, 4))", "float64, PCG64",
           _rng_matrix, lambda rng, shape: rng.uniform(-1.5, 2.5, size=shape), "uniform_f64", min_n=UNIFORM_MIN_N),
+    Timed("standard_exponential", "rng.standard_exponential(n)", "float64, PCG64",
+          _rng_size, lambda rng, size: rng.standard_exponential(size), "standard_exponential_f64",
+          min_n=STANDARD_EXPONENTIAL_MIN_N),
+    Timed("standard_exponential", "rng.standard_exponential((n // 4, 4))", "float64, PCG64",
+          _rng_matrix, lambda rng, shape: rng.standard_exponential(shape), "standard_exponential_f64",
+          min_n=STANDARD_EXPONENTIAL_MIN_N),
+    Timed("standard_exponential", "rng.standard_exponential(n, dtype=float32)", "float32, PCG64",
+          _rng_size, lambda rng, size: rng.standard_exponential(size, dtype=np.float32), "standard_exponential_f32",
+          min_n=STANDARD_EXPONENTIAL_MIN_N),
+    Timed("standard_exponential", "rng.standard_exponential((n // 4, 4), dtype=float32)", "float32, PCG64",
+          _rng_matrix, lambda rng, shape: rng.standard_exponential(shape, dtype=np.float32),
+          "standard_exponential_f32", min_n=STANDARD_EXPONENTIAL_MIN_N),
+    Timed("exponential", "rng.exponential(2.5, size=n)", "float64, PCG64",
+          _rng_size, lambda rng, size: rng.exponential(2.5, size=size), "exponential_f64", min_n=EXPONENTIAL_MIN_N),
+    Timed("exponential", "rng.exponential(2.5, size=(n // 4, 4))", "float64, PCG64",
+          _rng_matrix, lambda rng, shape: rng.exponential(2.5, size=shape), "exponential_f64",
+          min_n=EXPONENTIAL_MIN_N),
     Timed("nanmean", "np.nanmean(x)", "float64, 10% NaN", _floats_with_nans, np.nanmean, "nanmean_f64"),
     Timed("nanvar", "np.nanvar(x)", "float64, 10% NaN", _floats_with_nans, np.nanvar, "nanvar_f64"),
     Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),
