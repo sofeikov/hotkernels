@@ -1238,20 +1238,21 @@ def _ix_lists(n: int) -> tuple:
     return (list(range(n)), list(range(IX_COLUMNS)))
 
 
-# Fewest elements for which `rng.standard_normal`, `rng.normal`, and
-# `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
+# Fewest elements for which `rng.standard_normal`, `rng.normal`, `rng.uniform`,
+# and `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
 STANDARD_NORMAL_MIN_N = 256
 NORMAL_MIN_N = 256
+UNIFORM_MIN_N = 256
 RANDOM_MIN_N = 256
 
 
 def _rng_size(n: int) -> tuple[np.random.Generator, int]:
-    """Return a seeded PCG64 Generator and 1D element count for timing `rng.standard_normal`."""
+    """Return a seeded PCG64 Generator and 1D element count for timing a `Generator` method."""
     return (np.random.default_rng(SEED), n)
 
 
 def _rng_matrix(n: int) -> tuple[np.random.Generator, tuple[int, int]]:
-    """Return a seeded PCG64 Generator and `(n // 4, 4)` shape for timing `rng.standard_normal`."""
+    """Return a seeded PCG64 Generator and `(n // 4, 4)` shape for timing a `Generator` method."""
     return (np.random.default_rng(SEED), (max(1, n // 4), 4))
 
 
@@ -1411,6 +1412,14 @@ TAKEN: tuple[Timed, ...] = (
           _rng_size, lambda rng, size: rng.random(size), "random_f64", min_n=RANDOM_MIN_N),
     Timed("random", "rng.random((n // 4, 4))", "float64, PCG64",
           _rng_matrix, lambda rng, shape: rng.random(shape), "random_f64", min_n=RANDOM_MIN_N),
+    Timed("random", "rng.random(n, dtype=float32)", "float32, PCG64",
+          _rng_size, lambda rng, size: rng.random(size, dtype=np.float32), "random_f32", min_n=RANDOM_MIN_N),
+    Timed("random", "rng.random((n // 4, 4), dtype=float32)", "float32, PCG64",
+          _rng_matrix, lambda rng, shape: rng.random(shape, dtype=np.float32), "random_f32", min_n=RANDOM_MIN_N),
+    Timed("uniform", "rng.uniform(-1.5, 2.5, size=n)", "float64, PCG64",
+          _rng_size, lambda rng, size: rng.uniform(-1.5, 2.5, size=size), "uniform_f64", min_n=UNIFORM_MIN_N),
+    Timed("uniform", "rng.uniform(-1.5, 2.5, size=(n // 4, 4))", "float64, PCG64",
+          _rng_matrix, lambda rng, shape: rng.uniform(-1.5, 2.5, size=shape), "uniform_f64", min_n=UNIFORM_MIN_N),
     Timed("nanmean", "np.nanmean(x)", "float64, 10% NaN", _floats_with_nans, np.nanmean, "nanmean_f64"),
     Timed("nanvar", "np.nanvar(x)", "float64, 10% NaN", _floats_with_nans, np.nanvar, "nanvar_f64"),
     Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),

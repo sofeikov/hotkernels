@@ -249,12 +249,14 @@ PROBE_ATAN2_SPECIALS = (
     0xFFF8000000001234, 0x7FF8000000000000, 0x3FF0000000000000, 0xBFF8000000000000,
 )
 
-# Fewest elements for which `rng.standard_normal`, `rng.normal`, and
-# `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
+# Fewest elements for which `rng.standard_normal`, `rng.normal`, `rng.uniform`,
+# and `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
 STANDARD_NORMAL_MIN_N = 256
 NORMAL_MIN_N = 256
+UNIFORM_MIN_N = 256
 RANDOM_MIN_N = 256
-# Seed, sizes, and FMA-sensitive normal parameters for the random probes.
+# Seed, sizes, and FMA-sensitive normal and uniform parameters for the random
+# probes.
 PROBE_RANDOM_SEED = 584
 PROBE_RANDOM_N = 1024
 PROBE_RANDOM_F32_N = 2048
@@ -262,6 +264,8 @@ PROBE_RANDOM_SHAPE = (16, 20)
 PROBE_RANDOM_TAIL = 16
 PROBE_NORMAL_LOC = 3.141592653589793
 PROBE_NORMAL_SCALE = 2.718281828459045
+PROBE_UNIFORM_LOW = -2.718281828459045
+PROBE_UNIFORM_HIGH = 3.141592653589793
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -2913,6 +2917,41 @@ def _random_random() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     return a, b, out, tail
 
 
+def _random_random_f32() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe `random.random` on float32 from both `has_uint32` states.
+
+    The odd draw leaves half a word cached, so the draw into `out=` starts from
+    `has_uint32 == 1`. The trailing draws are below RANDOM_MIN_N or not hooked,
+    so NumPy serves them and any drift in the cached half word fails the probe.
+
+    Returns:
+        2D draw, odd 1D draw, `out=` buffer drawn from a cached half word,
+        trailing float32 draw, and trailing uint32 draw.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 4)
+    a = rng.random(PROBE_RANDOM_SHAPE, dtype=np.float32)
+    b = rng.random(PROBE_RANDOM_N + 1, dtype=np.float32)
+    out = np.empty(PROBE_RANDOM_SHAPE, dtype=np.float32)
+    rng.random(dtype=np.float32, out=out)
+    tail_f32 = rng.random(PROBE_RANDOM_TAIL, dtype=np.float32)
+    tail_u32 = rng.integers(0, 1000, size=PROBE_RANDOM_TAIL, dtype=np.uint32)
+    return a, b, out, tail_f32, tail_u32
+
+
+def _random_uniform() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the `random.uniform` hook with FMA-sensitive bounds and an empty range.
+
+    Returns:
+        1D draw, 2D draw, `low == high == -0.0` draw, and trailing NumPy draw.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 5)
+    a = rng.uniform(PROBE_UNIFORM_LOW, PROBE_UNIFORM_HIGH, size=PROBE_RANDOM_N)
+    b = rng.uniform(-2.0, 0.5, size=PROBE_RANDOM_SHAPE)
+    c = rng.uniform(-0.0, -0.0, size=PROBE_RANDOM_N)
+    tail = rng.uniform(1.0, 2.0, size=PROBE_RANDOM_TAIL)
+    return a, b, c, tail
+
+
 # Every hook, in the order install() applies them: the deepest first.
 HOOKS: tuple[Hook, ...] = (
     Hook("slot.argmax.f32", TYPE_SLOT, (Probe("argmax_f32", partial(_argext_method, np.float32, "argmax", 1.0)),)),
@@ -3373,7 +3412,11 @@ HOOKS: tuple[Hook, ...] = (
         Probe("standard_normal_f32", _random_standard_normal_f32),
     )),
     Hook("random.normal", FUNCTION, (Probe("normal_f64", _random_normal),)),
-    Hook("random.random", FUNCTION, (Probe("random_f64", _random_random),)),
+    Hook("random.random", FUNCTION, (
+        Probe("random_f64", _random_random),
+        Probe("random_f32", _random_random_f32),
+    )),
+    Hook("random.uniform", FUNCTION, (Probe("uniform_f64", _random_uniform),)),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -3767,4 +3810,8 @@ KERNELS: tuple[KernelInfo, ...] = (
                ("random.normal",), builtin=True),
     KernelInfo("random_f64", "rng.random", "float64", "random",
                ("random.random",), builtin=True),
+    KernelInfo("random_f32", "rng.random", "float32", "random",
+               ("random.random",), builtin=True),
+    KernelInfo("uniform_f64", "rng.uniform", "float64", "uniform",
+               ("random.uniform",), builtin=True),
 )

@@ -1,7 +1,12 @@
 """Stream-exactness, state-parity, and thread-safety tests for random hooks."""
 from __future__ import annotations
 
+import signal
+import threading
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -13,6 +18,9 @@ STREAM_N = 10_000_000
 # FMA-sensitive affine parameters for Generator.normal.
 NORMAL_LOC = 3.141592653589793
 NORMAL_SCALE = 2.718281828459045
+# FMA-sensitive bounds for Generator.uniform.
+UNIFORM_LOW = -2.718281828459045
+UNIFORM_HIGH = 3.141592653589793
 # Seeds used across stream and chained tests.
 STREAM_SEED = 631
 MIXED_SEEDS = (0, 1, 42, 631)
@@ -20,6 +28,14 @@ MIXED_SEEDS = (0, 1, 42, 631)
 THREAD_COUNT = 4
 THREAD_REPS = 16
 THREAD_DRAW_SIZE = 512
+# Fewest elements the hooks take (UNIFORM_MIN_N and RANDOM_MIN_N in hook_random.c).
+MIN_N = 256
+# Seconds a test gives a thread to reach the generator's lock and wait there.
+LOCK_WAIT = 0.2
+# Longest time in seconds that a test lets a draw take before it fails.
+LOCK_LIMIT = 30.0
+# Element counts around the threshold and around the loops' four words per step.
+EDGE_SIZES = (*range(MIN_N - 2, MIN_N + 18), 511, 512, 513, 1023, 4099)
 
 
 def _bits(array: np.ndarray) -> np.ndarray:
@@ -40,7 +56,8 @@ def _draw_stream(seed: int, kind: str) -> tuple[np.ndarray, dict, np.ndarray, np
 
     Args:
         seed: Seed passed to `np.random.default_rng`.
-        kind: One of `"random"`, `"normal"`, or `"standard_normal_f32"`.
+        kind: One of `"random"`, `"random_f32"`, `"uniform"`, `"normal"`, or
+            `"standard_normal_f32"`.
 
     Returns:
         Tuple of (main array, post-call `bit_generator.state`, trailing float32
@@ -49,6 +66,12 @@ def _draw_stream(seed: int, kind: str) -> tuple[np.ndarray, dict, np.ndarray, np
     rng = np.random.default_rng(seed)
     if kind == "random":
         out = rng.random(STREAM_N)
+    elif kind == "random_f32":
+        # After half a word, so the draw starts and ends inside a word.
+        rng.integers(0, 1000, size=1, dtype=np.uint32)
+        out = rng.random(STREAM_N, dtype=np.float32)
+    elif kind == "uniform":
+        out = rng.uniform(UNIFORM_LOW, UNIFORM_HIGH, size=STREAM_N)
     elif kind == "normal":
         out = rng.normal(NORMAL_LOC, NORMAL_SCALE, size=STREAM_N)
     elif kind == "standard_normal_f32":
@@ -61,7 +84,7 @@ def _draw_stream(seed: int, kind: str) -> tuple[np.ndarray, dict, np.ndarray, np
     return out, state, tail_f32, tail_u32
 
 
-@pytest.mark.parametrize("kind", ("random", "normal", "standard_normal_f32"))
+@pytest.mark.parametrize("kind", ("random", "random_f32", "uniform", "normal", "standard_normal_f32"))
 def test_stream_exact_10m(kind: str) -> None:
     """Verify 10M-draw bit-exact stream parity and post-call PCG64 state.
 
@@ -109,6 +132,10 @@ def _run_mixed_sequence(seed: int) -> tuple[list[np.ndarray], list[dict]]:
     record(rng.standard_normal(513, dtype=np.float32))
     record(rng.normal(NORMAL_LOC, NORMAL_SCALE, size=300))
     record(rng.standard_normal(256))
+    record(rng.uniform(UNIFORM_LOW, UNIFORM_HIGH, size=301))
+    record(rng.random(259, dtype=np.float32))
+    record(rng.uniform(size=(13, 21)))
+    record(rng.random(258, dtype=np.float32))
     record(rng.normal(-0.0, 0.0, size=259))
 
     out_c_f64 = np.empty((16, 20), dtype=np.float64, order="C")
@@ -118,6 +145,10 @@ def _run_mixed_sequence(seed: int) -> tuple[list[np.ndarray], list[dict]]:
     out_f_f64 = np.empty((16, 20), dtype=np.float64, order="F")
     rng.random(out=out_f_f64)
     record(out_f_f64)
+
+    out_odd_f32 = np.empty((17, 19), dtype=np.float32, order="F")
+    rng.random(dtype=np.float32, out=out_odd_f32)
+    record(out_odd_f32)
 
     record(rng.integers(0, 1000, size=1, dtype=np.uint32))
 
@@ -158,6 +189,145 @@ def test_mixed_chained_draws(seed: int) -> None:
         assert g_state == r_state
 
 
+def _run_call(call: Callable[[np.random.Generator], object], cached: bool) -> tuple[object, dict]:
+    """Run `call` on a fresh Generator and describe what it did to it.
+
+    Args:
+        call: Takes the Generator and returns the draw.
+        cached: Whether the Generator starts with half a word cached.
+
+    Returns:
+        The result as (type, dtype, shape, strides, bytes), or the exception as
+        (type, message), and the `bit_generator.state` afterwards.
+    """
+    rng = np.random.default_rng(STREAM_SEED)
+    if cached:
+        rng.integers(0, 1000, size=1, dtype=np.uint32)
+    try:
+        result = call(rng)
+    except Exception as error:  # NumPy's own error is the expected outcome of some calls.
+        return (type(error), str(error)), rng.bit_generator.state
+    array = np.asarray(result)
+    description = (type(result), array.dtype, array.shape, array.strides, array.tobytes("A"))
+    return description, rng.bit_generator.state
+
+
+# A call to check: its name, the call, and the counter of the loop that must
+# serve it, or None when it must be left to NumPy.
+Checked = tuple[str, Callable[[np.random.Generator], object], str | None]
+
+
+def _check_calls(checks: list[Checked]) -> None:
+    """Compare calls with and without hotkernels, from both `has_uint32` states.
+
+    All of them run under one `install()`, which takes longer than the calls.
+
+    Args:
+        checks: The calls, with what must serve each.
+    """
+    hotkernels.uninstall()
+    expected = {(name, cached): _run_call(call, cached) for name, call, _ in checks for cached in (False, True)}
+    with hotkernels.enabled():
+        for name, call, kernel in checks:
+            for cached in (False, True):
+                before = {row.name: row.calls for row in hotkernels.report().kernels}
+                got = _run_call(call, cached)
+                after = {row.name: row.calls for row in hotkernels.report().kernels}
+                assert got == expected[name, cached], (name, cached)
+                served = {name for name in ("random_f64", "random_f32", "uniform_f64") if after[name] > before[name]}
+                assert served == ({kernel} if kernel else set()), (name, cached)
+
+
+def test_sizes_around_the_threshold() -> None:
+    """Verify bits and state at every tail length, on both sides of the threshold."""
+    checks: list[Checked] = []
+    for n in EDGE_SIZES:
+        taken = n >= MIN_N
+        checks.append((f"random, {n}", lambda rng, n=n: rng.random(n, dtype=np.float32), "random_f32" if taken else None))
+        checks.append((f"uniform, {n}", lambda rng, n=n: rng.uniform(UNIFORM_LOW, UNIFORM_HIGH, n),
+                       "uniform_f64" if taken else None))
+    _check_calls(checks)
+
+
+def test_random_f32_out() -> None:
+    """Verify float32 `random` fills `out=` in memory order, in both orders, and returns it."""
+    checks: list[Checked] = []
+    for shape in ((16, 20), (17, 19), (5, 7, 11)):
+        for order in ("C", "F"):
+            checks.append((f"{shape} {order}, out only", lambda rng, s=shape, o=order: rng.random(
+                dtype=np.float32, out=np.empty(s, np.float32, order=o)), "random_f32"))
+            checks.append((f"{shape} {order}, size and out", lambda rng, s=shape, o=order: rng.random(
+                s, np.float32, np.empty(s, np.float32, order=o)), "random_f32"))
+    _check_calls(checks)
+    out = np.empty((17, 19), np.float32)
+    with hotkernels.enabled():
+        assert np.random.default_rng(0).random(dtype=np.float32, out=out) is out
+
+
+# Bounds `uniform` serves: equal ones, signed zeros, the scalar types the hook
+# reads, integers that round, and ranges at both ends of what a double holds.
+UNIFORM_TAKEN = (
+    (0.0, 1.0), (3.0, 3.0), (-0.0, 0.0), (-0.0, -0.0), (-3, 2), (2**53 + 1, 2**70),
+    (np.float64(-1.5), np.float32(0.1)), (np.int64(-(2**62) - 1), np.int32(3)),
+    (-8e307, 8e307), (5e-324, 1e-323), (1e16, 1e16 + 4),
+)
+
+# Bounds NumPy raises on, and bounds it accepts that the hook does not read.
+UNIFORM_LEFT = (
+    (1.0, 0.0), (0.0, -0.0), (float("nan"), 1.0), (0.0, float("nan")), (0.0, float("inf")),
+    (float("-inf"), 1.0), (float("inf"), float("inf")), (-1e308, 1e308), (0.0, 10**400),
+    ("0", 1.0), (None, 1.0), (0.0, 1 + 0j),
+    (True, 2.0), (0.0, np.bool_(True)), (np.float16(0.1), 1.0), (0.0, np.uint64(3)), (np.longdouble(0.5), 1.0),
+    (np.array(0.5), 1.0), (np.zeros(500), 1.0), (0.0, [1.0] * 500), (np.zeros(3), 1.0),
+)
+
+
+@pytest.mark.parametrize(("bounds", "kernel"), ((UNIFORM_TAKEN, "uniform_f64"), (UNIFORM_LEFT, None)),
+                         ids=("taken", "left"))
+def test_uniform_bounds(bounds: tuple[tuple[object, object], ...], kernel: str | None) -> None:
+    """Verify the bounds the hook reads, and that others give NumPy's result or error.
+
+    Args:
+        bounds: Pairs of `low` and `high`.
+        kernel: Counter of the loop that must serve them, or None.
+    """
+    _check_calls([(repr(pair), lambda rng, pair=pair: rng.uniform(*pair, 500), kernel) for pair in bounds])
+
+
+# Other calls the hooks leave to NumPy, by what makes them different.
+CALLS_LEFT: dict[str, Callable[[np.random.Generator], object]] = {
+    "uniform, no size": lambda rng: rng.uniform(1.0, 2.0),
+    "uniform, size=()": lambda rng: rng.uniform(size=()),
+    "uniform, size=0": lambda rng: rng.uniform(size=0),
+    "uniform, size=-1": lambda rng: rng.uniform(size=-1),
+    "uniform, size is a list": lambda rng: rng.uniform(size=[20, 20]),
+    "uniform, size is a NumPy integer": lambda rng: rng.uniform(size=np.int64(500)),
+    "uniform, size is a float": lambda rng: rng.uniform(size=500.0),
+    "uniform, out=": lambda rng: rng.uniform(size=500, out=np.empty(500)),
+    "uniform, too many arguments": lambda rng: rng.uniform(0.0, 1.0, 500, 1),
+    "uniform, argument given twice": lambda rng: rng.uniform(0.0, 1.0, 500, low=0.0),
+    "random, no size": lambda rng: rng.random(dtype=np.float32),
+    "random, size=()": lambda rng: rng.random((), np.float32),
+    "random, size=0": lambda rng: rng.random(0, np.float32),
+    "random, float16": lambda rng: rng.random(500, np.float16),
+    "random, other byte order": lambda rng: rng.random(500, ">f4"),
+    "random, out= of float64": lambda rng: rng.random(dtype=np.float32, out=np.empty(500)),
+    "random, out= of float32 without dtype": lambda rng: rng.random(out=np.empty(500, np.float32)),
+    "random, out= of another shape": lambda rng: rng.random((10, 40), np.float32, np.empty((40, 10), np.float32)),
+    "random, strided out=": lambda rng: rng.random(dtype=np.float32, out=np.empty(1000, np.float32)[::2]),
+    "random, misaligned out=": lambda rng: rng.random(
+        dtype=np.float32, out=np.zeros(2001, np.uint8)[1:].view(np.float32)),
+    "random, zero-dimensional out=": lambda rng: rng.random(dtype=np.float32, out=np.empty((), np.float32)),
+    "random, small out=": lambda rng: rng.random(dtype=np.float32, out=np.empty(MIN_N - 1, np.float32)),
+    "random, out= is a list": lambda rng: rng.random(dtype=np.float32, out=[0.0] * 500),
+}
+
+
+def test_calls_left_to_numpy() -> None:
+    """Verify every other declined form gives NumPy's own result or error, and its state."""
+    _check_calls([(name, call, None) for name, call in CALLS_LEFT.items()])
+
+
 def test_bound_methods_captured_before_install() -> None:
     """Verify bound methods captured before `install()` still route to hooks."""
     hotkernels.uninstall()
@@ -165,25 +335,156 @@ def test_bound_methods_captured_before_install() -> None:
     ref_r = rng_ref.random(512)
     ref_n = rng_ref.normal(NORMAL_LOC, NORMAL_SCALE, size=512)
     ref_s32 = rng_ref.standard_normal(512, dtype=np.float32)
+    ref_u = rng_ref.uniform(UNIFORM_LOW, UNIFORM_HIGH, 512)
 
     rng_hk = np.random.default_rng(STREAM_SEED)
     bound_r = rng_hk.random
     bound_n = rng_hk.normal
     bound_s32 = rng_hk.standard_normal
+    bound_u = rng_hk.uniform
 
     with hotkernels.enabled():
         got_r = bound_r(512)
         got_n = bound_n(NORMAL_LOC, NORMAL_SCALE, size=512)
         got_s32 = bound_s32(512, dtype=np.float32)
+        got_u = bound_u(UNIFORM_LOW, UNIFORM_HIGH, 512)
         rep = hotkernels.report()
 
     assert np.array_equal(_bits(got_r), _bits(ref_r))
     assert np.array_equal(_bits(got_n), _bits(ref_n))
     assert np.array_equal(_bits(got_s32), _bits(ref_s32))
+    assert np.array_equal(_bits(got_u), _bits(ref_u))
     counts = {row.name: row.calls for row in rep.kernels}
     assert counts["random_f64"] >= 1
     assert counts["normal_f64"] >= 1
     assert counts["standard_normal_f32"] >= 1
+    assert counts["uniform_f64"] >= 1
+
+
+# One draw of each hooked method that a loop serves.
+SERVED_DRAWS: dict[str, Callable[[np.random.Generator], object]] = {
+    "random": lambda rng: rng.random(MIN_N),
+    "random_f32": lambda rng: rng.random(MIN_N, dtype=np.float32),
+    "standard_normal": lambda rng: rng.standard_normal(MIN_N),
+    "standard_normal_f32": lambda rng: rng.standard_normal(MIN_N, dtype=np.float32),
+    "normal": lambda rng: rng.normal(NORMAL_LOC, NORMAL_SCALE, MIN_N),
+    "uniform": lambda rng: rng.uniform(UNIFORM_LOW, UNIFORM_HIGH, MIN_N),
+}
+
+
+class _Interrupted(Exception):
+    """What the signal handler of `test_signal_while_waiting_for_the_lock` raises."""
+
+
+@contextmanager
+def _lock_held(lock: object) -> Iterator[threading.Event]:
+    """Hold `lock` in another thread for as long as the block runs.
+
+    Args:
+        lock: A bit generator's lock.
+
+    Yields:
+        An event that makes the other thread release the lock when it is set.
+    """
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        """Take the lock, say so, and keep it until told to stop."""
+        with lock:
+            held.set()
+            release.wait(LOCK_LIMIT)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(LOCK_LIMIT)
+    try:
+        yield release
+    finally:
+        release.set()
+        thread.join()
+
+
+@pytest.mark.parametrize("name", SERVED_DRAWS)
+def test_signal_while_waiting_for_the_lock(name: str) -> None:
+    """Verify an exception from a signal handler ends a draw that waits for the lock, as in NumPy.
+
+    Args:
+        name: The draw, a key of `SERVED_DRAWS`.
+    """
+
+    def interrupt(signum: int, frame: object) -> None:
+        """Raise, as Python's own handler of Ctrl-C does."""
+        raise _Interrupted
+
+    rng = np.random.default_rng(STREAM_SEED)
+    before = rng.bit_generator.state
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        with hotkernels.enabled(), _lock_held(rng.bit_generator.lock) as release:
+            # If the exception is lost, the draw returns once the lock is free.
+            fallback = threading.Timer(5 * LOCK_WAIT, release.set)
+            fallback.start()
+            signal.setitimer(signal.ITIMER_REAL, LOCK_WAIT)
+            with pytest.raises(_Interrupted):
+                SERVED_DRAWS[name](rng)
+            fallback.cancel()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert rng.bit_generator.state == before
+
+
+@pytest.mark.parametrize("name", SERVED_DRAWS)
+def test_uninstall_while_a_draw_waits_for_the_lock(name: str) -> None:
+    """Verify a draw that declines after `uninstall()` still reaches NumPy.
+
+    The generator is made anew while the draw waits, so the hook declines once it
+    has the lock, and NumPy draws from the new bit generator.
+
+    Args:
+        name: The draw, a key of `SERVED_DRAWS`.
+    """
+    hotkernels.uninstall()
+    expected = np.asarray(SERVED_DRAWS[name](np.random.default_rng(STREAM_SEED)))
+    rng = np.random.default_rng(STREAM_SEED + 1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        hotkernels.install()
+        try:
+            with _lock_held(rng.bit_generator.lock):
+                draw = pool.submit(SERVED_DRAWS[name], rng)
+                time.sleep(LOCK_WAIT)
+                rng.__init__(np.random.PCG64(STREAM_SEED))
+                hotkernels.uninstall()
+        finally:
+            hotkernels.uninstall()
+        got = np.asarray(draw.result(LOCK_LIMIT))
+    assert got.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("name", SERVED_DRAWS)
+def test_replaced_bit_generator_attribute(name: str) -> None:
+    """Verify a Generator whose `_bit_generator` was replaced draws what NumPy draws.
+
+    NumPy goes on drawing from the bit generator the Generator was made with.
+
+    Args:
+        name: The draw, a key of `SERVED_DRAWS`.
+    """
+
+    def run() -> tuple[bytes, dict, dict]:
+        """Draw, and return the bytes and the states of the first and the second bit generator."""
+        first = np.random.PCG64(STREAM_SEED)
+        second = np.random.PCG64(STREAM_SEED + 1)
+        rng = np.random.Generator(first)
+        rng._bit_generator = second
+        drawn = np.asarray(SERVED_DRAWS[name](rng)).tobytes()
+        return drawn, first.state, second.state
+
+    hotkernels.uninstall()
+    expected = run()
+    with hotkernels.enabled():
+        assert run() == expected
 
 
 def test_multithreaded_shared_generator() -> None:
@@ -191,15 +492,19 @@ def test_multithreaded_shared_generator() -> None:
     rng = np.random.default_rng(STREAM_SEED)
 
     def worker(idx: int) -> bool:
-        """Issue interleaved draws of all three hooked methods."""
+        """Issue interleaved draws of every hooked method."""
         for step in range(THREAD_REPS):
-            choice = (idx + step) % 4
+            choice = (idx + step) % 6
             if choice == 0:
                 arr = rng.random(THREAD_DRAW_SIZE)
             elif choice == 1:
                 arr = rng.normal(1.0, 2.0, size=THREAD_DRAW_SIZE)
             elif choice == 2:
                 arr = rng.standard_normal(THREAD_DRAW_SIZE + 1, dtype=np.float32)
+            elif choice == 3:
+                arr = rng.random(THREAD_DRAW_SIZE + 1, dtype=np.float32)
+            elif choice == 4:
+                arr = rng.uniform(-1.0, 1.0, THREAD_DRAW_SIZE)
             else:
                 arr = rng.standard_normal(THREAD_DRAW_SIZE)
             if not np.all(np.isfinite(arr)):

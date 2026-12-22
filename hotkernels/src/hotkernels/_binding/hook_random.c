@@ -1,5 +1,5 @@
 // Random hooks: the vectorcall pointers inside Generator.standard_normal,
-// Generator.normal, and Generator.random.
+// Generator.normal, Generator.uniform, and Generator.random.
 //
 // `numpy.random.Generator` is a Cython extension type whose methods are
 // `cython_function_or_method` objects. Like NumPy's built-in functions,
@@ -9,12 +9,17 @@
 // unbound `Generator.<method>(rng, ...)`, while leaving the object unchanged.
 //
 // When called on an exact `Generator` backed by an exact `PCG64` BitGenerator
-// for at least `STANDARD_NORMAL_MIN_N` / `NORMAL_MIN_N` / `RANDOM_MIN_N`
-// elements, each wrapper acquires `bit_generator.lock`, releases the GIL, and
-// runs a fused 4-way jump-ahead PCG64 loop that matches NumPy's exact bit
-// stream and post-call PCG64 state (including `-0.0`, `has_uint32`/`uinteger`
-// cache state, FMA/SSE2 rounding parity, and NumPy's frozen bit-17 tail sign
-// contract). Every other call passes through to the original pointer.
+// for at least `STANDARD_NORMAL_MIN_N` / `NORMAL_MIN_N` / `UNIFORM_MIN_N` /
+// `RANDOM_MIN_N` elements, each wrapper acquires `bit_generator.lock`, releases
+// the GIL, and runs a fused 4-way jump-ahead PCG64 loop that matches NumPy's
+// exact bit stream and post-call PCG64 state (including `-0.0`,
+// `has_uint32`/`uinteger` cache state, FMA/SSE2 rounding parity, and NumPy's
+// frozen bit-17 tail sign contract). Every other call passes through to the
+// original pointer.
+//
+// Each `try_*` function parses one method's arguments and hands a fill to
+// `serve_draw`, which owns everything the methods share: the output array, the
+// PCG64 checks, the lock, the GIL and the count.
 //
 // See docs/random-design.md.
 #include "binding.h"
@@ -33,6 +38,7 @@
 // 4-way PCG64 path (docs/random-design.md).
 #define STANDARD_NORMAL_MIN_N 256
 #define NORMAL_MIN_N 256
+#define UNIFORM_MIN_N 256
 #define RANDOM_MIN_N 256
 
 // Parameter indices for Generator.standard_normal and Generator.random:
@@ -44,12 +50,17 @@ static const char *const SN_PARAMS[SN_PARAM_COUNT] = {"size", "dtype", "out"};
 enum { NORM_LOC, NORM_SCALE, NORM_SIZE, NORM_PARAM_COUNT };
 static const char *const NORM_PARAMS[NORM_PARAM_COUNT] = {"loc", "scale", "size"};
 
-// Hook table indices for the three Generator methods.
+// Parameter indices for Generator.uniform(low=0.0, high=1.0, size=None).
+enum { UNI_LOW, UNI_HIGH, UNI_SIZE, UNI_PARAM_COUNT };
+static const char *const UNI_PARAMS[UNI_PARAM_COUNT] = {"low", "high", "size"};
+
+// Hook table indices for the Generator methods.
 enum {
     HK_RAND_SLOT_STANDARD_NORMAL = 0,
     HK_RAND_SLOT_NORMAL = 1,
     HK_RAND_SLOT_RANDOM = 2,
-    HK_RAND_SLOT_COUNT = 3,
+    HK_RAND_SLOT_UNIFORM = 3,
+    HK_RAND_SLOT_COUNT = 4,
 };
 
 // The 128-bit integer type used by PCG64 on 64-bit ARM64 and x86-64.
@@ -96,6 +107,7 @@ static const hk_u128 HK_PCG_MINC4 = (((hk_u128)0x610e11a14b07e063ULL) << 64) | 0
 // once in prepare_random().
 static bool random_prepared;
 static PyTypeObject *generator_type;
+static Py_ssize_t generator_bitgen_offset; // of the private `_bitgen` in a Generator
 static PyTypeObject *pcg64_type;
 static PyObject *float64_type;
 static PyObject *float64_descr;
@@ -113,11 +125,13 @@ static double (*expected_next_double)(void *);
 static PyObject *call_standard_normal(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
 static PyObject *call_normal(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
 static PyObject *call_random(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
+static PyObject *call_uniform(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
 
 static hk_random_slot random_slots[HK_RAND_SLOT_COUNT] = {
     {"standard_normal", call_standard_normal, NULL, 0, NULL},
     {"normal", call_normal, NULL, 0, NULL},
     {"random", call_random, NULL, 0, NULL},
+    {"uniform", call_uniform, NULL, 0, NULL},
 };
 
 // ------------------------------------------------------------ PCG64 helpers
@@ -223,46 +237,83 @@ static inline float hk_wedge_y_f(float df, float u, float f0) {
 #endif
 }
 
-// Affine transform for Generator.normal(loc, scale), matching NumPy's
-// `_random_normal` FMA contraction per arch. Always evaluated (even when
-// loc == 0.0 && scale == 1.0) because `0.0 + 1.0 * (-0.0)` produces `+0.0`.
-static inline double hk_normal_affine(double scale, double z, double loc) {
+// `offset + factor * v` as NumPy's `random_normal` (loc, scale) and
+// `random_uniform` (low, high - low) compute it, matching the wheels' FMA
+// contraction per arch. `normal` always evaluates it (even when loc == 0.0 &&
+// scale == 1.0) because `0.0 + 1.0 * (-0.0)` produces `+0.0`.
+static inline double hk_affine(double factor, double v, double offset) {
 #if defined(__aarch64__)
-    return fma(scale, z, loc);
+    return fma(factor, v, offset);
 #else
-    return loc + scale * z;
+    return offset + factor * v;
 #endif
 }
 
-// ------------------------------------------------------------ random (f64)
+// ------------------------------------------------ random (f64, f32) / uniform (f64)
+//
+// These draws consume a fixed number of words per element: one uint64 for each
+// double, one for each pair of floats. The three `*_words_*` functions below
+// are therefore plain functions of a starting state: they fill from the word
+// after `s` and return the state of the last word they used, touching neither
+// the generator nor its uint32 cache. Element `i` of a draw is word `i` (or
+// `i / 2`) of the stream whatever came before it, so any piece of a draw can be
+// filled on its own from the state jumped ahead to its first word.
 
-// 4-way in-register jump-ahead PCG64 uniform [0, 1) float64 fill.
-static HK_RANDOM_TARGET void random_pcg64_f64(hk_pcg128_state *pcg, double *out, size_t n) {
-    hk_u128 s = pcg->state;
-    const hk_u128 inc = pcg->inc;
-    const hk_u128 c4 = hk_mul128(inc, HK_PCG_MINC4);
-    size_t out_i = 0;
+// Four consecutive PCG64 states.
+typedef struct {
+    hk_u128 s0, s1, s2, s3;
+} hk_pcg_lanes;
 
-    if (out_i + 4 <= n) {
-        hk_u128 s0 = hk_mul128(s, HK_PCG_MULT) + inc;
-        hk_u128 s1 = hk_mul128(s0, HK_PCG_MULT) + inc;
-        hk_u128 s2 = hk_mul128(s1, HK_PCG_MULT) + inc;
-        hk_u128 s3 = hk_mul128(s2, HK_PCG_MULT) + inc;
+// The four states that follow `s`.
+static inline hk_pcg_lanes hk_lanes_after(hk_u128 s, hk_u128 inc) {
+    hk_pcg_lanes l;
+    l.s0 = hk_mul128(s, HK_PCG_MULT) + inc;
+    l.s1 = hk_mul128(l.s0, HK_PCG_MULT) + inc;
+    l.s2 = hk_mul128(l.s1, HK_PCG_MULT) + inc;
+    l.s3 = hk_mul128(l.s2, HK_PCG_MULT) + inc;
+    return l;
+}
 
+// Move every lane four steps on. `c4` is `inc * HK_PCG_MINC4`.
+static inline void hk_lanes_step(hk_pcg_lanes *l, hk_u128 c4) {
+    l->s0 = hk_mul128(l->s0, HK_PCG_A4) + c4;
+    l->s1 = hk_mul128(l->s1, HK_PCG_A4) + c4;
+    l->s2 = hk_mul128(l->s2, HK_PCG_A4) + c4;
+    l->s3 = hk_mul128(l->s3, HK_PCG_A4) + c4;
+}
+
+// The double that one word gives: `u` in [0, 1), or `low + range * u`.
+static inline double hk_word_to_uniform(uint64_t word, bool affine, double low, double range) {
+    const double u = hk_u64_to_double(word);
+    return affine ? hk_affine(range, u, low) : u;
+}
+
+// The loop of `random` and `uniform` on float64, one word per element. `affine`
+// is a constant at both calls, so each gets a loop without the test.
+static inline __attribute__((always_inline)) HK_RANDOM_TARGET hk_u128 hk_fill_doubles(
+    hk_u128 s, hk_u128 inc, double *out, size_t n, bool affine, double low, double range
+) {
+    size_t i = 0;
+    if (n >= 4) {
+        const hk_u128 c4 = hk_mul128(inc, HK_PCG_MINC4);
+        hk_pcg_lanes l = hk_lanes_after(s, inc);
         for (;;) {
-            const uint64_t u0 = hk_pcg_output(s0);
-            const uint64_t u1 = hk_pcg_output(s1);
-            const uint64_t u2 = hk_pcg_output(s2);
-            const uint64_t u3 = hk_pcg_output(s3);
-
+            const uint64_t u0 = hk_pcg_output(l.s0);
+            const uint64_t u1 = hk_pcg_output(l.s1);
+            const uint64_t u2 = hk_pcg_output(l.s2);
+            const uint64_t u3 = hk_pcg_output(l.s3);
 #if defined(__aarch64__)
             const float64x2_t inv53 = vdupq_n_f64(1.0 / 9007199254740992.0);
             const uint64x2_t u01 = {u0, u1};
             const uint64x2_t u23 = {u2, u3};
-            const float64x2_t r01 = vmulq_f64(vcvtq_f64_u64(vshrq_n_u64(u01, 11)), inv53);
-            const float64x2_t r23 = vmulq_f64(vcvtq_f64_u64(vshrq_n_u64(u23, 11)), inv53);
-            vst1q_f64(&out[out_i], r01);
-            vst1q_f64(&out[out_i + 2], r23);
+            float64x2_t r01 = vmulq_f64(vcvtq_f64_u64(vshrq_n_u64(u01, 11)), inv53);
+            float64x2_t r23 = vmulq_f64(vcvtq_f64_u64(vshrq_n_u64(u23, 11)), inv53);
+            if (affine) {
+                r01 = vfmaq_f64(vdupq_n_f64(low), r01, vdupq_n_f64(range));
+                r23 = vfmaq_f64(vdupq_n_f64(low), r23, vdupq_n_f64(range));
+            }
+            vst1q_f64(&out[i], r01);
+            vst1q_f64(&out[i + 2], r23);
 #elif defined(__x86_64__)
             const __m256i u = _mm256_set_epi64x((long long)u3, (long long)u2, (long long)u1, (long long)u0);
             // Bit 52 of (u >> 11) is bit 63 of u. Map the low 52 bits into
@@ -270,28 +321,116 @@ static HK_RANDOM_TARGET void random_pcg64_f64(hk_pcg128_state *pcg, double *out,
             // Sterbenz's lemma for all 2^53 inputs).
             const __m256i q_lo = _mm256_and_si256(_mm256_srli_epi64(u, 11), _mm256_set1_epi64x(0x000fffffffffffffLL));
             const __m256d val = _mm256_castsi256_pd(_mm256_or_si256(q_lo, _mm256_set1_epi64x(0x3fe0000000000000LL)));
-            const __m256d sub = _mm256_blendv_pd(_mm256_set1_pd(0.5), _mm256_setzero_pd(), _mm256_castsi256_pd(u));
-            _mm256_storeu_pd(&out[out_i], _mm256_sub_pd(val, sub));
+            const __m256d half = _mm256_blendv_pd(_mm256_set1_pd(0.5), _mm256_setzero_pd(), _mm256_castsi256_pd(u));
+            __m256d r = _mm256_sub_pd(val, half);
+            // Unfused mul+add matches NumPy's x86-64 SSE2 `random_uniform`.
+            if (affine) r = _mm256_add_pd(_mm256_mul_pd(r, _mm256_set1_pd(range)), _mm256_set1_pd(low));
+            _mm256_storeu_pd(&out[i], r);
 #else
-            out[out_i] = hk_u64_to_double(u0);
-            out[out_i + 1] = hk_u64_to_double(u1);
-            out[out_i + 2] = hk_u64_to_double(u2);
-            out[out_i + 3] = hk_u64_to_double(u3);
+            out[i] = hk_word_to_uniform(u0, affine, low, range);
+            out[i + 1] = hk_word_to_uniform(u1, affine, low, range);
+            out[i + 2] = hk_word_to_uniform(u2, affine, low, range);
+            out[i + 3] = hk_word_to_uniform(u3, affine, low, range);
 #endif
-            out_i += 4;
-            s = s3;
-            if (out_i + 4 > n) break;
-            s0 = hk_mul128(s0, HK_PCG_A4) + c4;
-            s1 = hk_mul128(s1, HK_PCG_A4) + c4;
-            s2 = hk_mul128(s2, HK_PCG_A4) + c4;
-            s3 = hk_mul128(s3, HK_PCG_A4) + c4;
+            i += 4;
+            if (i + 4 > n) break;
+            hk_lanes_step(&l, c4);
         }
+        s = l.s3;
     }
+    for (; i < n; i++) out[i] = hk_word_to_uniform(hk_pcg_next_u64(&s, inc), affine, low, range);
+    return s;
+}
 
-    while (out_i < n) {
-        out[out_i++] = hk_u64_to_double(hk_pcg_next_u64(&s, inc));
+// `n` doubles in [0, 1) from the `n` words after `s`; returns the last state.
+static HK_RANDOM_TARGET hk_u128 random_words_f64(hk_u128 s, hk_u128 inc, double *out, size_t n) {
+    return hk_fill_doubles(s, inc, out, n, false, 0.0, 1.0);
+}
+
+// `n` doubles `low + range * u` from the `n` words after `s`; returns the last
+// state.
+static HK_RANDOM_TARGET hk_u128 uniform_words_f64(hk_u128 s, hk_u128 inc, double *out, size_t n,
+                                                  double low, double range) {
+    return hk_fill_doubles(s, inc, out, n, true, low, range);
+}
+
+// `2 * words` floats in [0, 1) from the `words` words after `s`, the low half
+// of each word first; returns the last state.
+static HK_RANDOM_TARGET hk_u128 random_words_f32(hk_u128 s, hk_u128 inc, float *out, size_t words) {
+    size_t i = 0;
+    if (words >= 4) {
+        const hk_u128 c4 = hk_mul128(inc, HK_PCG_MINC4);
+        hk_pcg_lanes l = hk_lanes_after(s, inc);
+        for (;;) {
+            const uint64_t w0 = hk_pcg_output(l.s0);
+            const uint64_t w1 = hk_pcg_output(l.s1);
+            const uint64_t w2 = hk_pcg_output(l.s2);
+            const uint64_t w3 = hk_pcg_output(l.s3);
+            float *const to = out + 2 * i;
+            // A 24-bit integer and its product with 2^-24 are both exact, so
+            // how the conversion is made cannot change a bit. A word's low half
+            // is the first of its two lanes on these little-endian machines.
+#if defined(__aarch64__)
+            const uint32x4_t u03 = vreinterpretq_u32_u64((uint64x2_t){w0, w1});
+            const uint32x4_t u47 = vreinterpretq_u32_u64((uint64x2_t){w2, w3});
+            vst1q_f32(to, vcvtq_n_f32_u32(vshrq_n_u32(u03, 8), 24));
+            vst1q_f32(to + 4, vcvtq_n_f32_u32(vshrq_n_u32(u47, 8), 24));
+#elif defined(__x86_64__)
+            const __m256i u = _mm256_set_epi64x((long long)w3, (long long)w2, (long long)w1, (long long)w0);
+            const __m256 f = _mm256_cvtepi32_ps(_mm256_srli_epi32(u, 8));
+            _mm256_storeu_ps(to, _mm256_mul_ps(f, _mm256_set1_ps(1.0f / 16777216.0f)));
+#else
+            const uint64_t ws[4] = {w0, w1, w2, w3};
+            for (int k = 0; k < 4; k++) {
+                to[2 * k] = hk_u32_to_float((uint32_t)ws[k]);
+                to[2 * k + 1] = hk_u32_to_float((uint32_t)(ws[k] >> 32));
+            }
+#endif
+            i += 4;
+            if (i + 4 > words) break;
+            hk_lanes_step(&l, c4);
+        }
+        s = l.s3;
     }
-    pcg->state = s;
+    for (; i < words; i++) {
+        const uint64_t w = hk_pcg_next_u64(&s, inc);
+        out[2 * i] = hk_u32_to_float((uint32_t)w);
+        out[2 * i + 1] = hk_u32_to_float((uint32_t)(w >> 32));
+    }
+    return s;
+}
+
+// `Generator.random` on float64.
+static void random_pcg64_f64(hk_pcg64_state *st, double *out, size_t n) {
+    st->pcg_state->state = random_words_f64(st->pcg_state->state, st->pcg_state->inc, out, n);
+}
+
+// `Generator.uniform`.
+static void uniform_pcg64_f64(hk_pcg64_state *st, double *out, size_t n, double low, double range) {
+    st->pcg_state->state = uniform_words_f64(st->pcg_state->state, st->pcg_state->inc, out, n, low, range);
+}
+
+// `Generator.random` on float32: the cached half of an earlier word first, then
+// whole words, then the low half of one more when an element is left over.
+// `uinteger` ends as the high half of the last word drawn whether or not it has
+// been used, which is what NumPy leaves there; a draw that needs no new word
+// leaves it alone.
+static void random_pcg64_f32(hk_pcg64_state *st, float *out, size_t n) {
+    hk_u128 s = st->pcg_state->state;
+    const hk_u128 inc = st->pcg_state->inc;
+    if (n > 0 && st->has_uint32) {
+        *out++ = hk_u32_to_float(hk_pcg_next_u32(&s, inc, &st->has_uint32, &st->uinteger));
+        n--;
+    }
+    const size_t words = n / 2;
+    if (words > 0) {
+        s = random_words_f32(s, inc, out, words);
+        st->uinteger = (uint32_t)(hk_pcg_output(s) >> 32);
+    }
+    if (n % 2 != 0) {
+        out[n - 1] = hk_u32_to_float(hk_pcg_next_u32(&s, inc, &st->has_uint32, &st->uinteger));
+    }
+    st->pcg_state->state = s;
 }
 
 // ------------------------------------------------ standard_normal / normal (f64)
@@ -362,7 +501,7 @@ static void hk_ziggurat_scalar_tail_affine(hk_u128 *s, hk_u128 inc, double *out,
         } else {
             z = hk_ziggurat_slow(u, x, s, inc);
         }
-        out[i] = hk_normal_affine(scale, z, loc);
+        out[i] = hk_affine(scale, z, loc);
     }
 }
 
@@ -585,11 +724,11 @@ static HK_RANDOM_TARGET void normal_pcg64_f64(hk_pcg128_state *pcg, double *out,
                 if (rk < hk_zig_ki[ik]) {
                     const uint64_t sbit = (uk & 0x100ULL) << 55;
                     zk = hk_bits_to_double(hk_double_to_bits(xk) | sbit);
-                    out[out_i++] = hk_normal_affine(scale, zk, loc);
+                    out[out_i++] = hk_affine(scale, zk, loc);
                 } else {
                     s = ss[k];
                     zk = hk_ziggurat_slow(uk, xk, &s, inc);
-                    out[out_i++] = hk_normal_affine(scale, zk, loc);
+                    out[out_i++] = hk_affine(scale, zk, loc);
                     break;
                 }
             }
@@ -841,8 +980,9 @@ static bool is_native_float32(PyObject *dtype) {
     HK_DECLINE(false);
 }
 
-// Parse a scalar `loc` or `scale` argument for `Generator.normal`.
-static bool parse_normal_scalar(PyObject *obj, double *out) {
+// Parse a scalar bound: `loc` and `scale` of `Generator.normal`, `low` and
+// `high` of `Generator.uniform`.
+static bool parse_float_scalar(PyObject *obj, double *out) {
     if (PyFloat_CheckExact(obj)) {
         *out = PyFloat_AS_DOUBLE(obj);
         return true;
@@ -911,39 +1051,61 @@ static bool parse_shape(PyObject *size_obj, npy_intp *dims, int *ndim, npy_intp 
     HK_DECLINE(false);
 }
 
-// Validate `size` and optional `out=` for `standard_normal` and `random`.
-static bool parse_output_target(PyObject *size_obj, PyObject *out_obj, int target_type, npy_intp min_n,
-                                npy_intp *dims, int *ndim, npy_intp *total, PyArrayObject **out_arr_ptr) {
-    PyArrayObject *out_arr = NULL;
-    if (out_obj != NULL) {
-        if (!PyArray_CheckExact(out_obj)) HK_DECLINE(false);
-        out_arr = (PyArrayObject *)out_obj;
-        if (PyArray_TYPE(out_arr) != target_type) HK_DECLINE(false);
-        if (!PyArray_ISWRITEABLE(out_arr) || !PyArray_ISALIGNED(out_arr) || !PyArray_ISNOTSWAPPED(out_arr)) {
-            HK_DECLINE(false);
-        }
-        // NumPy fills both C- and F-contiguous outputs sequentially in flat memory order.
-        if (!PyArray_IS_C_CONTIGUOUS(out_arr) && !PyArray_IS_F_CONTIGUOUS(out_arr)) HK_DECLINE(false);
-        if (PyArray_NDIM(out_arr) <= 0) HK_DECLINE(false);
-        *total = PyArray_SIZE(out_arr);
-        if (size_obj != NULL) {
-            if (!parse_shape(size_obj, dims, ndim, total)) HK_DECLINE(false);
-            if (*ndim != PyArray_NDIM(out_arr)) HK_DECLINE(false);
-            const npy_intp *od = PyArray_DIMS(out_arr);
-            for (int i = 0; i < *ndim; i++) {
-                if (dims[i] != od[i]) HK_DECLINE(false);
-            }
-        }
-    } else {
-        if (size_obj == NULL) HK_DECLINE(false);
-        if (!parse_shape(size_obj, dims, ndim, total)) HK_DECLINE(false);
-    }
-    if (*total < min_n) HK_DECLINE(false);
-    *out_arr_ptr = out_arr;
+// Where a draw goes: a new array of `ndim` and `dims`, or the caller's `out`.
+typedef struct {
+    int ndim;
+    npy_intp dims[NPY_MAXDIMS];
+    npy_intp total;
+    PyArrayObject *out;
+} hk_draw_target;
+
+// Read `size` into `target`, for a method without `out=`. `size` is the bound
+// argument, NULL when absent.
+static bool parse_new_target(PyObject *size, npy_intp min_n, hk_draw_target *target) {
+    target->out = NULL;
+    if (size == NULL || size == Py_None) HK_DECLINE(false);
+    if (!parse_shape(size, target->dims, &target->ndim, &target->total)) HK_DECLINE(false);
+    if (target->total < min_n) HK_DECLINE(false);
     return true;
 }
 
-// Verify exact PCG64 BitGenerator, capsule function pointers, and fetch lock.
+// Read `size` and `out` into `target`, for a method that has both.
+static bool parse_output_target(PyObject *size, PyObject *out, int target_type, npy_intp min_n,
+                                hk_draw_target *target) {
+    if (out == NULL || out == Py_None) return parse_new_target(size, min_n, target);
+    if (!PyArray_CheckExact(out)) HK_DECLINE(false);
+    PyArrayObject *out_arr = (PyArrayObject *)out;
+    if (PyArray_TYPE(out_arr) != target_type) HK_DECLINE(false);
+    if (!PyArray_ISWRITEABLE(out_arr) || !PyArray_ISALIGNED(out_arr) || !PyArray_ISNOTSWAPPED(out_arr)) {
+        HK_DECLINE(false);
+    }
+    // NumPy fills both C- and F-contiguous outputs sequentially in flat memory order.
+    if (!PyArray_IS_C_CONTIGUOUS(out_arr) && !PyArray_IS_F_CONTIGUOUS(out_arr)) HK_DECLINE(false);
+    if (PyArray_NDIM(out_arr) <= 0) HK_DECLINE(false);
+    target->total = PyArray_SIZE(out_arr);
+    if (size != NULL && size != Py_None) {
+        if (!parse_shape(size, target->dims, &target->ndim, &target->total)) HK_DECLINE(false);
+        if (target->ndim != PyArray_NDIM(out_arr)) HK_DECLINE(false);
+        const npy_intp *od = PyArray_DIMS(out_arr);
+        for (int i = 0; i < target->ndim; i++) {
+            if (target->dims[i] != od[i]) HK_DECLINE(false);
+        }
+    }
+    if (target->total < min_n) HK_DECLINE(false);
+    target->out = out_arr;
+    return true;
+}
+
+// The state that `self`, an exact Generator, draws from. NumPy copies the
+// `bitgen_t` of the bit generator into the Generator when it is made, and draws
+// from that copy. `_bit_generator` is a public attribute, so a program can
+// replace it, and NumPy then goes on drawing from the first one.
+static const void *generator_draws_from(PyObject *self) {
+    return ((const bitgen_t *)((const char *)self + generator_bitgen_offset))->state;
+}
+
+// Verify exact PCG64 BitGenerator, capsule function pointers, that `self` draws
+// from it, and fetch lock.
 static bool extract_pcg64_ctx(PyObject *self, hk_pcg64_ctx *ctx) {
     PyObject *bg = PyObject_GetAttr(self, str_bit_generator);
     if (bg == NULL) {
@@ -972,7 +1134,7 @@ static bool extract_pcg64_ctx(PyObject *self, hk_pcg64_ctx *ctx) {
         HK_DECLINE(false);
     }
     hk_pcg64_state *st = (hk_pcg64_state *)bt->state;
-    if (st->pcg_state == NULL) {
+    if (st->pcg_state == NULL || generator_draws_from(self) != st) {
         Py_DECREF(cap);
         Py_DECREF(bg);
         HK_DECLINE(false);
@@ -997,13 +1159,12 @@ static void release_pcg64_ctx(hk_pcg64_ctx *ctx) {
     Py_DECREF(ctx->bg);
 }
 
-// Acquire `bit_generator.lock`. Returns false (with error cleared) to decline.
+// Acquire `bit_generator.lock`. Returns false with an exception set on failure:
+// a signal handler can raise while this thread waits, KeyboardInterrupt for one,
+// and NumPy lets that reach the caller.
 static bool acquire_pcg64_lock(const hk_pcg64_ctx *ctx) {
     PyObject *acq = PyObject_CallMethodNoArgs(ctx->lock, str_acquire);
-    if (acq == NULL) {
-        PyErr_Clear();
-        return false;
-    }
+    if (acq == NULL) return false;
     Py_DECREF(acq);
     return true;
 }
@@ -1016,199 +1177,164 @@ static bool release_pcg64_lock(const hk_pcg64_ctx *ctx) {
     return true;
 }
 
-// Try to serve a `Generator.standard_normal` call. Returns NULL to decline.
-static PyObject *try_standard_normal(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    if (nargs < 1) HK_DECLINE(NULL);
-    PyObject *self = args[0];
-    if (Py_TYPE(self) != generator_type) HK_DECLINE(NULL);
+// Fills `n` elements at `data` from the stream of `st` and leaves `st` as NumPy
+// would. Runs with the generator's lock held and without the GIL. `params` is
+// what the method's `try_*` function passed to `serve_draw`.
+typedef void (*hk_draw_fill)(hk_pcg64_state *st, void *data, size_t n, const void *params);
 
-    PyObject *bound[SN_PARAM_COUNT];
-    if (!hk_bind_arguments(args + 1, nargs - 1, kwnames, SN_PARAMS, SN_PARAM_COUNT, SN_PARAM_COUNT, bound)) {
-        HK_DECLINE(NULL);
-    }
-    int target_type;
-    if (is_native_float64(bound[SN_DTYPE])) {
-        target_type = NPY_DOUBLE;
-    } else if (is_native_float32(bound[SN_DTYPE])) {
-        target_type = NPY_FLOAT;
-    } else {
-        HK_DECLINE(NULL);
-    }
-
-    PyObject *size_obj = bound[SN_SIZE] == Py_None ? NULL : bound[SN_SIZE];
-    PyObject *out_obj = bound[SN_OUT] == Py_None ? NULL : bound[SN_OUT];
-
-    npy_intp dims[NPY_MAXDIMS];
-    int ndim = 0;
-    npy_intp total = 0;
-    PyArrayObject *out_arr = NULL;
-    if (!parse_output_target(size_obj, out_obj, target_type, STANDARD_NORMAL_MIN_N,
-                             dims, &ndim, &total, &out_arr)) {
-        HK_DECLINE(NULL);
-    }
-
+// Serve a parsed draw of element type `type_num`: check that `self` draws from
+// PCG64, make the output, run `fill` under the lock and count it as `kernel`.
+// Returns NULL to decline, or with an exception set when acquiring or releasing
+// the lock raised one.
+static PyObject *serve_draw(PyObject *self, const hk_draw_target *target, int type_num,
+                            hk_draw_fill fill, const void *params, hk_kernel kernel) {
     hk_pcg64_ctx ctx;
     if (!extract_pcg64_ctx(self, &ctx)) HK_DECLINE(NULL);
 
-    PyObject *result = NULL;
-    if (out_arr != NULL) {
-        Py_INCREF(out_arr);
-        result = (PyObject *)out_arr;
-    } else {
-        result = PyArray_SimpleNew(ndim, dims, target_type);
-        if (result == NULL) {
-            release_pcg64_ctx(&ctx);
-            HK_DECLINE(NULL);
-        }
+    PyObject *result = target->out != NULL
+        ? Py_NewRef((PyObject *)target->out)
+        : PyArray_SimpleNew(target->ndim, target->dims, type_num);
+    if (result == NULL) {
+        release_pcg64_ctx(&ctx);
+        HK_DECLINE(NULL);
     }
-
     if (!acquire_pcg64_lock(&ctx)) {
         Py_DECREF(result);
+        release_pcg64_ctx(&ctx);
+        return NULL;
+    }
+    // Another thread may have given `self` another generator during the wait.
+    if (generator_draws_from(self) != ctx.state) {
+        Py_DECREF(result);
+        release_pcg64_lock(&ctx); // an exception is the caller's to see
         release_pcg64_ctx(&ctx);
         HK_DECLINE(NULL);
     }
 
     void *data = PyArray_DATA((PyArrayObject *)result);
-    if (target_type == NPY_DOUBLE) {
-        Py_BEGIN_ALLOW_THREADS
-        standard_normal_pcg64_f64(ctx.state->pcg_state, (double *)data, (size_t)total);
-        Py_END_ALLOW_THREADS
-    } else {
-        Py_BEGIN_ALLOW_THREADS
-        standard_normal_pcg64_f32(ctx.state, (float *)data, (size_t)total);
-        Py_END_ALLOW_THREADS
-    }
+    Py_BEGIN_ALLOW_THREADS
+    fill(ctx.state, data, (size_t)target->total, params);
+    Py_END_ALLOW_THREADS
 
-    if (!release_pcg64_lock(&ctx)) {
+    const bool released = release_pcg64_lock(&ctx);
+    release_pcg64_ctx(&ctx);
+    if (!released) {
         Py_DECREF(result);
-        release_pcg64_ctx(&ctx);
         return NULL;
     }
-    release_pcg64_ctx(&ctx);
-    hk_take(target_type == NPY_DOUBLE ? HK_STANDARD_NORMAL_F64 : HK_STANDARD_NORMAL_F32);
+    hk_take(kernel);
     return result;
+}
+
+// Check that the first positional argument is an exact Generator and bind the
+// rest to `names`; an absent argument is NULL in `bound`.
+static bool bind_method(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
+                        const char *const *names, int count, PyObject **bound) {
+    if (nargs < 1) HK_DECLINE(false);
+    if (Py_TYPE(args[0]) != generator_type) HK_DECLINE(false);
+    if (!hk_bind_arguments(args + 1, nargs - 1, kwnames, names, count, count, bound)) HK_DECLINE(false);
+    return true;
+}
+
+// `offset + factor * v`, the parameters of the affine fills.
+typedef struct {
+    double offset;
+    double factor;
+} hk_affine_params;
+
+static void fill_standard_normal_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    (void)params;
+    standard_normal_pcg64_f64(st->pcg_state, (double *)data, n);
+}
+
+static void fill_standard_normal_f32(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    (void)params;
+    standard_normal_pcg64_f32(st, (float *)data, n);
+}
+
+static void fill_normal_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    const hk_affine_params *p = (const hk_affine_params *)params;
+    normal_pcg64_f64(st->pcg_state, (double *)data, n, p->offset, p->factor);
+}
+
+static void fill_random_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    (void)params;
+    random_pcg64_f64(st, (double *)data, n);
+}
+
+static void fill_random_f32(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    (void)params;
+    random_pcg64_f32(st, (float *)data, n);
+}
+
+static void fill_uniform_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    const hk_affine_params *p = (const hk_affine_params *)params;
+    uniform_pcg64_f64(st, (double *)data, n, p->offset, p->factor);
+}
+
+// Try to serve `method(size, dtype, out)`, which `standard_normal` and `random`
+// share: `f64` or `f32` is run by the element type. Returns NULL to decline.
+static PyObject *try_typed_draw(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, npy_intp min_n,
+                                hk_draw_fill fill_f64, hk_kernel kernel_f64,
+                                hk_draw_fill fill_f32, hk_kernel kernel_f32) {
+    PyObject *bound[SN_PARAM_COUNT];
+    if (!bind_method(args, nargs, kwnames, SN_PARAMS, SN_PARAM_COUNT, bound)) HK_DECLINE(NULL);
+    bool is_f64;
+    if (is_native_float64(bound[SN_DTYPE])) {
+        is_f64 = true;
+    } else if (is_native_float32(bound[SN_DTYPE])) {
+        is_f64 = false;
+    } else {
+        HK_DECLINE(NULL);
+    }
+    const int type_num = is_f64 ? NPY_DOUBLE : NPY_FLOAT;
+    hk_draw_target target;
+    if (!parse_output_target(bound[SN_SIZE], bound[SN_OUT], type_num, min_n, &target)) HK_DECLINE(NULL);
+    return serve_draw(args[0], &target, type_num, is_f64 ? fill_f64 : fill_f32, NULL,
+                      is_f64 ? kernel_f64 : kernel_f32);
 }
 
 // Try to serve a `Generator.normal` call. Returns NULL to decline.
 static PyObject *try_normal(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    if (nargs < 1) HK_DECLINE(NULL);
-    PyObject *self = args[0];
-    if (Py_TYPE(self) != generator_type) HK_DECLINE(NULL);
-
     PyObject *bound[NORM_PARAM_COUNT];
-    if (!hk_bind_arguments(args + 1, nargs - 1, kwnames, NORM_PARAMS, NORM_PARAM_COUNT, NORM_PARAM_COUNT, bound)) {
-        HK_DECLINE(NULL);
-    }
+    if (!bind_method(args, nargs, kwnames, NORM_PARAMS, NORM_PARAM_COUNT, bound)) HK_DECLINE(NULL);
     double loc = 0.0;
     double scale = 1.0;
-    if (bound[NORM_LOC] != NULL && !parse_normal_scalar(bound[NORM_LOC], &loc)) HK_DECLINE(NULL);
-    if (bound[NORM_SCALE] != NULL && !parse_normal_scalar(bound[NORM_SCALE], &scale)) HK_DECLINE(NULL);
+    if (bound[NORM_LOC] != NULL && !parse_float_scalar(bound[NORM_LOC], &loc)) HK_DECLINE(NULL);
+    if (bound[NORM_SCALE] != NULL && !parse_float_scalar(bound[NORM_SCALE], &scale)) HK_DECLINE(NULL);
     // NumPy raises ValueError for scale < 0 AND scale == -0.0; decline both
     // and any non-finite loc/scale so NumPy handles errors and inf/NaN results.
     if (!isfinite(loc) || !isfinite(scale) || signbit(scale)) HK_DECLINE(NULL);
-
-    PyObject *size_obj = bound[NORM_SIZE] == Py_None ? NULL : bound[NORM_SIZE];
-    if (size_obj == NULL) HK_DECLINE(NULL);
-
-    npy_intp dims[NPY_MAXDIMS];
-    int ndim = 0;
-    npy_intp total = 0;
-    if (!parse_shape(size_obj, dims, &ndim, &total)) HK_DECLINE(NULL);
-    if (total < NORMAL_MIN_N) HK_DECLINE(NULL);
-
-    hk_pcg64_ctx ctx;
-    if (!extract_pcg64_ctx(self, &ctx)) HK_DECLINE(NULL);
-
-    PyObject *result = PyArray_SimpleNew(ndim, dims, NPY_DOUBLE);
-    if (result == NULL) {
-        release_pcg64_ctx(&ctx);
-        HK_DECLINE(NULL);
-    }
-
-    if (!acquire_pcg64_lock(&ctx)) {
-        Py_DECREF(result);
-        release_pcg64_ctx(&ctx);
-        HK_DECLINE(NULL);
-    }
-
-    double *data = (double *)PyArray_DATA((PyArrayObject *)result);
-    Py_BEGIN_ALLOW_THREADS
-    normal_pcg64_f64(ctx.state->pcg_state, data, (size_t)total, loc, scale);
-    Py_END_ALLOW_THREADS
-
-    if (!release_pcg64_lock(&ctx)) {
-        Py_DECREF(result);
-        release_pcg64_ctx(&ctx);
-        return NULL;
-    }
-    release_pcg64_ctx(&ctx);
-    hk_take(HK_NORMAL_F64);
-    return result;
+    hk_draw_target target;
+    if (!parse_new_target(bound[NORM_SIZE], NORMAL_MIN_N, &target)) HK_DECLINE(NULL);
+    const hk_affine_params params = {loc, scale};
+    return serve_draw(args[0], &target, NPY_DOUBLE, fill_normal_f64, &params, HK_NORMAL_F64);
 }
 
-// Try to serve a `Generator.random` call. Returns NULL to decline.
-static PyObject *try_random(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    if (nargs < 1) HK_DECLINE(NULL);
-    PyObject *self = args[0];
-    if (Py_TYPE(self) != generator_type) HK_DECLINE(NULL);
-
-    PyObject *bound[SN_PARAM_COUNT];
-    if (!hk_bind_arguments(args + 1, nargs - 1, kwnames, SN_PARAMS, SN_PARAM_COUNT, SN_PARAM_COUNT, bound)) {
-        HK_DECLINE(NULL);
-    }
-    if (!is_native_float64(bound[SN_DTYPE])) HK_DECLINE(NULL);
-
-    PyObject *size_obj = bound[SN_SIZE] == Py_None ? NULL : bound[SN_SIZE];
-    PyObject *out_obj = bound[SN_OUT] == Py_None ? NULL : bound[SN_OUT];
-
-    npy_intp dims[NPY_MAXDIMS];
-    int ndim = 0;
-    npy_intp total = 0;
-    PyArrayObject *out_arr = NULL;
-    if (!parse_output_target(size_obj, out_obj, NPY_DOUBLE, RANDOM_MIN_N,
-                             dims, &ndim, &total, &out_arr)) {
-        HK_DECLINE(NULL);
-    }
-
-    hk_pcg64_ctx ctx;
-    if (!extract_pcg64_ctx(self, &ctx)) HK_DECLINE(NULL);
-
-    PyObject *result = NULL;
-    if (out_arr != NULL) {
-        Py_INCREF(out_arr);
-        result = (PyObject *)out_arr;
-    } else {
-        result = PyArray_SimpleNew(ndim, dims, NPY_DOUBLE);
-        if (result == NULL) {
-            release_pcg64_ctx(&ctx);
-            HK_DECLINE(NULL);
-        }
-    }
-
-    if (!acquire_pcg64_lock(&ctx)) {
-        Py_DECREF(result);
-        release_pcg64_ctx(&ctx);
-        HK_DECLINE(NULL);
-    }
-
-    double *data = (double *)PyArray_DATA((PyArrayObject *)result);
-    Py_BEGIN_ALLOW_THREADS
-    random_pcg64_f64(ctx.state->pcg_state, data, (size_t)total);
-    Py_END_ALLOW_THREADS
-
-    if (!release_pcg64_lock(&ctx)) {
-        Py_DECREF(result);
-        release_pcg64_ctx(&ctx);
-        return NULL;
-    }
-    release_pcg64_ctx(&ctx);
-    hk_take(HK_RANDOM_F64);
-    return result;
+// Try to serve a `Generator.uniform` call. Returns NULL to decline.
+static PyObject *try_uniform(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    PyObject *bound[UNI_PARAM_COUNT];
+    if (!bind_method(args, nargs, kwnames, UNI_PARAMS, UNI_PARAM_COUNT, bound)) HK_DECLINE(NULL);
+    double low = 0.0;
+    double high = 1.0;
+    if (bound[UNI_LOW] != NULL && !parse_float_scalar(bound[UNI_LOW], &low)) HK_DECLINE(NULL);
+    if (bound[UNI_HIGH] != NULL && !parse_float_scalar(bound[UNI_HIGH], &high)) HK_DECLINE(NULL);
+    // NumPy draws from the rounded difference. It raises OverflowError when
+    // that is not finite, which covers a bound that is not, and ValueError when
+    // its sign bit is set, which `uniform(0.0, -0.0)` has: both are NumPy's.
+    const double range = high - low;
+    if (!isfinite(range) || signbit(range)) HK_DECLINE(NULL);
+    hk_draw_target target;
+    if (!parse_new_target(bound[UNI_SIZE], UNIFORM_MIN_N, &target)) HK_DECLINE(NULL);
+    const hk_affine_params params = {low, range};
+    return serve_draw(args[0], &target, NPY_DOUBLE, fill_uniform_f64, &params, HK_UNIFORM_F64);
 }
 
 // Vectorcall wrapper installed on Generator.standard_normal.
 static PyObject *call_standard_normal(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
-    PyObject *result = try_standard_normal(args, PyVectorcall_NARGS(nargsf), kwnames);
+    PyObject *result = try_typed_draw(args, PyVectorcall_NARGS(nargsf), kwnames, STANDARD_NORMAL_MIN_N,
+                                      fill_standard_normal_f64, HK_STANDARD_NORMAL_F64,
+                                      fill_standard_normal_f32, HK_STANDARD_NORMAL_F32);
     if (result != NULL || PyErr_Occurred()) return result;
     hk_pass(HK_OP_STANDARD_NORMAL);
     return random_slots[HK_RAND_SLOT_STANDARD_NORMAL].orig_vcall(callable, args, nargsf, kwnames);
@@ -1224,10 +1350,20 @@ static PyObject *call_normal(PyObject *callable, PyObject *const *args, size_t n
 
 // Vectorcall wrapper installed on Generator.random.
 static PyObject *call_random(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
-    PyObject *result = try_random(args, PyVectorcall_NARGS(nargsf), kwnames);
+    PyObject *result = try_typed_draw(args, PyVectorcall_NARGS(nargsf), kwnames, RANDOM_MIN_N,
+                                      fill_random_f64, HK_RANDOM_F64,
+                                      fill_random_f32, HK_RANDOM_F32);
     if (result != NULL || PyErr_Occurred()) return result;
     hk_pass(HK_OP_RANDOM);
     return random_slots[HK_RAND_SLOT_RANDOM].orig_vcall(callable, args, nargsf, kwnames);
+}
+
+// Vectorcall wrapper installed on Generator.uniform.
+static PyObject *call_uniform(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
+    PyObject *result = try_uniform(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL || PyErr_Occurred()) return result;
+    hk_pass(HK_OP_UNIFORM);
+    return random_slots[HK_RAND_SLOT_UNIFORM].orig_vcall(callable, args, nargsf, kwnames);
 }
 
 // ------------------------------------------------------------ apply and remove
@@ -1350,7 +1486,32 @@ static int verify_pcg64_layout(PyObject *pcg_cls) {
     return ok ? 0 : -1;
 }
 
-// Intern attribute names, cache NumPy types, and verify PCG64 layout once.
+// Find where a Generator keeps its copy of the `bitgen_t`, on one made for it,
+// and cache the offset. NumPy does not publish the place.
+static int find_generator_bitgen(PyObject *gen_cls, PyObject *pcg_cls) {
+    PyObject *bg = PyObject_CallFunction(pcg_cls, "i", 0);
+    PyObject *probe = bg != NULL ? PyObject_CallOneArg(gen_cls, bg) : NULL;
+    PyObject *cap = probe != NULL ? PyObject_GetAttr(bg, str_capsule) : NULL;
+    const bitgen_t *own = cap != NULL ? (const bitgen_t *)PyCapsule_GetPointer(cap, "BitGenerator") : NULL;
+    Py_ssize_t found = 0;
+    if (own != NULL) {
+        const Py_ssize_t last = Py_TYPE(probe)->tp_basicsize - (Py_ssize_t)sizeof(bitgen_t);
+        for (Py_ssize_t at = sizeof(PyObject); at <= last && found == 0; at += sizeof(void *)) {
+            if (memcmp((const char *)probe + at, own, sizeof(*own)) == 0) found = at;
+        }
+    }
+    Py_XDECREF(cap);
+    Py_XDECREF(probe);
+    Py_XDECREF(bg);
+    if (found == 0) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "Generator C layout does not match hook expectations");
+        return -1;
+    }
+    generator_bitgen_offset = found;
+    return 0;
+}
+
+// Intern attribute names, cache NumPy types, and verify the C layouts once.
 static int prepare_random(void) {
     if (random_prepared) return 0;
     if (str_bit_generator == NULL) str_bit_generator = PyUnicode_InternFromString("bit_generator");
@@ -1380,7 +1541,7 @@ static int prepare_random(void) {
         return -1;
     }
 
-    if (verify_pcg64_layout(pcg_cls) != 0) {
+    if (verify_pcg64_layout(pcg_cls) != 0 || find_generator_bitgen(gen_cls, pcg_cls) != 0) {
         Py_DECREF(gen_cls);
         Py_DECREF(pcg_cls);
         return -1;
@@ -1421,7 +1582,9 @@ static int random_apply(int index) {
     return 0;
 }
 
-// Restore the original vectorcall pointer. See hk_hook.remove.
+// Restore the original vectorcall pointer. `orig_vcall` stays set: a thread that
+// waits for a generator's lock inside a wrapper may still decline to it. See
+// hk_hook.remove.
 static int random_remove(int index) {
     if (index < 0 || index >= HK_RAND_SLOT_COUNT) return 0;
     hk_random_slot *slot = &random_slots[index];
@@ -1429,7 +1592,6 @@ static int random_remove(int index) {
     if (*call_pointer(slot, slot->target_fn) != slot->wrapper) return 0;
     *call_pointer(slot, slot->target_fn) = slot->orig_vcall;
     Py_CLEAR(slot->target_fn);
-    slot->orig_vcall = NULL;
     return 1;
 }
 
@@ -1437,5 +1599,6 @@ hk_hook hk_random_hooks[] = {
     {"random.standard_normal", random_apply, random_remove, HK_RAND_SLOT_STANDARD_NORMAL, false},
     {"random.normal", random_apply, random_remove, HK_RAND_SLOT_NORMAL, false},
     {"random.random", random_apply, random_remove, HK_RAND_SLOT_RANDOM, false},
+    {"random.uniform", random_apply, random_remove, HK_RAND_SLOT_UNIFORM, false},
     {NULL, NULL, NULL, 0, false},
 };
