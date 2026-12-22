@@ -116,15 +116,15 @@ Rules:
 ```
 hotkernels 0.4.0: installed, 69 of 72 kernels (NumPy 2.5.5)
 
-NumPy call         Elements Kernel    Result            Kernel calls  Left to NumPy
-np.argmax          float32  assembly  exact                   10,412              0
-np.argmax          float64  assembly  exact                        0
-np.clip            float32  assembly  exact                        0             17
-np.clip            float64  assembly  exact                    2,000
-x[mask]            float32  assembly  exact                        0          1,203
-x[mask]            float64  assembly  exact                      640
-np.cumsum          float64  assembly  within tolerance not installed: needs install(inexact=True)
-x.astype(float32)  uint8    C         exact                       12              0
+NumPy call               Elements Kernel    Result            Kernel calls  Left to NumPy
+np.argmax                float32  assembly  exact                   10,412              0
+np.argmax                float64  assembly  exact                        0
+np.clip                  float32  assembly  exact                        0             17
+np.clip                  float64  assembly  exact                    2,000
+x[mask]                  float32  assembly  exact                        0          1,203
+x[mask]                  float64  assembly  exact                      640
+np.cumsum                float64  assembly  within tolerance not installed: needs install(inexact=True)
+x.astype(float32)        uint8    C         exact                       12              0
 ...
 ```
 

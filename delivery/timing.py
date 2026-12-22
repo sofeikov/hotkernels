@@ -1268,22 +1268,50 @@ def _rng_matrix(n: int) -> tuple[np.random.Generator, tuple[int, int]]:
 
 
 def _legacy_size(n: int) -> tuple[np.random.RandomState, int]:
-    """Return a seeded legacy `RandomState` and an element count for timing one of its methods."""
+    """Build the arguments of a one-dimensional draw from the legacy `RandomState`.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A seeded `RandomState`, and `n`.
+    """
     return (np.random.RandomState(SEED), n)
 
 
 def _legacy_matrix(n: int) -> tuple[np.random.RandomState, tuple[int, int]]:
-    """Return a seeded legacy `RandomState` and an `(n // 4, 4)` shape."""
+    """Build the arguments of a two-dimensional draw from the legacy `RandomState`.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A seeded `RandomState`, and the shape `(n // 4, 4)`.
+    """
     return (np.random.RandomState(SEED), (max(1, n // 4), 4))
 
 
 def _rng_highs(n: int) -> tuple[np.random.Generator, np.ndarray]:
-    """Return a seeded PCG64 Generator and `n` open upper bounds from 1 to CHOICE_ITEMS."""
+    """Build the arguments of `Generator.integers` with an array of bounds, which goes to NumPy.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A seeded PCG64 Generator and `n` open upper bounds from 1 to CHOICE_ITEMS.
+    """
     return (np.random.default_rng(SEED), np.arange(n) % CHOICE_ITEMS + 1)
 
 
 def _rng_choice(n: int) -> tuple[np.random.Generator, np.ndarray, int]:
-    """Return a seeded PCG64 Generator, CHOICE_ITEMS numbers and an element count for timing `Generator.choice`."""
+    """Build the arguments of `Generator.choice` from an array.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A seeded PCG64 Generator, CHOICE_ITEMS numbers to choose from, and `n`.
+    """
     return (np.random.default_rng(SEED), np.arange(CHOICE_ITEMS, dtype=np.float64), n)
 
 

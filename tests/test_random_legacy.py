@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import pickle
+import signal
+import threading
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 
@@ -9,6 +12,7 @@ import numpy as np
 import pytest
 
 import hotkernels
+from test_random_hooks import LOCK_LIMIT, LOCK_WAIT, _Interrupted, _lock_held
 
 # Draw count of the long streams, odd so that `randn` leaves a value behind.
 STREAM_N = 10_000_001
@@ -314,6 +318,63 @@ def test_other_generators_left_to_numpy(make: Callable[[bool], np.random.RandomS
     """
     _check_calls([(method, lambda g, m=method: (getattr(g, m)(500), getattr(g, m)(501))[1], None)
                   for method, _ in METHODS], make)
+
+
+@pytest.mark.parametrize("method", [method for method, _ in METHODS])
+def test_signal_while_waiting_for_the_lock(method: str) -> None:
+    """Verify an exception from a signal handler ends a draw that waits for the lock, as in NumPy.
+
+    Args:
+        method: The method that draws.
+    """
+
+    def interrupt(signum: int, frame: object) -> None:
+        """Raise, as Python's own handler of Ctrl-C does."""
+        raise _Interrupted
+
+    generator = _generator(STREAM_SEED)
+    before = _state(generator)
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        with hotkernels.enabled(), _lock_held(generator._bit_generator.lock) as release:
+            # If the exception is lost, the draw returns once the lock is free.
+            fallback = threading.Timer(5 * LOCK_WAIT, release.set)
+            fallback.start()
+            signal.setitimer(signal.ITIMER_REAL, LOCK_WAIT)
+            with pytest.raises(_Interrupted):
+                getattr(generator, method)(MIN_N)
+            fallback.cancel()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert _state(generator) == before
+
+
+@pytest.mark.parametrize("method", [method for method, _ in METHODS])
+def test_uninstall_while_a_draw_waits_for_the_lock(method: str) -> None:
+    """Verify a draw that declines after `uninstall()` still reaches NumPy.
+
+    The global generator is replaced while the draw waits, so the hook declines
+    once it has the lock, and NumPy draws from the new one.
+
+    Args:
+        method: The function of `np.random` that draws.
+    """
+    hotkernels.uninstall()
+    expected = getattr(_generator(STREAM_SEED, odd=True), method)(MIN_N)
+    np.random.set_bit_generator(np.random.MT19937(STREAM_SEED + 1))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        hotkernels.install()
+        try:
+            with _lock_held(np.random.get_bit_generator().lock):
+                draw = pool.submit(getattr(np.random, method), MIN_N)
+                time.sleep(LOCK_WAIT)
+                np.random.set_bit_generator(np.random.MT19937(STREAM_SEED))
+                hotkernels.uninstall()
+        finally:
+            hotkernels.uninstall()
+        got = draw.result(LOCK_LIMIT)
+    assert got.tobytes() == expected.tobytes()
 
 
 def _global_program() -> list[tuple[object, ...]]:

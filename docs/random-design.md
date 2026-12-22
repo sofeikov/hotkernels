@@ -48,7 +48,7 @@ Three frozen details are required for bit-for-bit equality across platforms:
 
    A 50-digit exact recurrence with $r = 3.654152885361009$ matches only 42 of 255 entries in `wi_double` (maximum relative difference $1.82 \times 10^{-14}$ at `i = 1`), so `ziggurat_tables.h` embeds the frozen BSD-3 / NCSA-licensed tables with attribution to Kevin Sheppard (`Copyright (c) 2019`).
 2. **Tail sign bit quirk.** On tail draws (`idx == 0`), NumPy tests bit **17** (`u & 0x20000`) for the sign instead of bit 8 (`u & 0x100`). Matching `(u & 0x20000ULL) << 46` is mandatory for bit-exactness on tail values (`|x| > 3.654152885361009`).
-3. **Wedge FMA matching.** NumPy's macOS ARM64 wheel emits `fmadd` for `(fi[idx - 1] - fi[idx]) * u + fi[idx]`, while its Linux x86-64 wheel emits unfused SSE2 `mulsd` + `addsd`. `hook_random.c` uses `fma()` on ARM64 and compiles `standard_normal_pcg64_f64` with `__attribute__((target("avx2,bmi2")))` (no `fma`) on x86-64 so both architectures match NumPy's rounding behavior.
+3. **Wedge FMA matching.** NumPy's macOS ARM64 wheel emits `fmadd` for `(fi[idx - 1] - fi[idx]) * u + fi[idx]`, while its Linux x86-64 wheel emits unfused SSE2 `mulsd` + `addsd`. `hook_random.c` uses `fma()` on ARM64 and compiles `standard_normal_pcg64_f64` with `__attribute__((target("avx2,bmi2,popcnt")))` (no `fma`) on x86-64 so both architectures match NumPy's rounding behavior.
 
 ## Hook safety and `BitGenerator` invariants
 
@@ -57,9 +57,10 @@ Three frozen details are required for bit-for-bit equality across platforms:
 - **Layout self-check in `prepare()`.** Before replacing the pointer, the hook constructs a temporary `PCG64(0)`, verifies that `st->pcg_state->state`, `st->pcg_state->inc`, `st->has_uint32`, and `st->uinteger` match the Python `.state` dictionary bit for bit, advances the generator once through `bt->next_uint64`, checks that the emitted word and updated state match `hk_pcg_next_u64`, and caches `expected_next64`. If any check fails, the hook refuses to apply.
 - **Exact type and capsule checks per call.** Only exact `numpy.random.Generator` backed by exact `numpy.random.PCG64` whose `BitGenerator` capsule has `bt->next_uint64 == expected_next64` is taken. Subclasses, `PCG64DXSM`, `MT19937`, `SFC64`, and `Philox` decline to the original pointer.
 - **Cached `uint32` preservation.** `standard_normal` consumes `next_uint64` words only and never touches `has_uint32` or `uinteger`, matching NumPy's `pcg64_uint64`.
-- **Thread safety and GIL release.** Each taken call acquires `bit_generator.lock` (`_thread.RLock`), releases the GIL with `Py_BEGIN_ALLOW_THREADS` while running `standard_normal_pcg64_f64`, then releases the lock.
+- **Thread safety and GIL release.** Each taken call acquires `bit_generator.lock` (`_thread.RLock`), releases the GIL with `Py_BEGIN_ALLOW_THREADS` while running `standard_normal_pcg64_f64`, then releases the lock. An exception that a signal handler raises during the wait for the lock, such as `KeyboardInterrupt` after Ctrl-C, goes to the caller, as in NumPy: the hook does not decline, because NumPy would then wait for the same lock again and the exception would be lost.
+- **The bit generator NumPy draws from.** NumPy copies the `bitgen_t` of the bit generator into the `Generator` when it is made, and draws from that copy. `Generator._bit_generator` is a public attribute, so a program can replace it, and NumPy then goes on drawing from the first one. For example, after `g = Generator(PCG64(1)); g._bit_generator = PCG64(2)`, `g.random(300)` gives the numbers of `PCG64(1)`. The hook declines when the copy has another state than `g.bit_generator`, before and again after the wait for the lock. NumPy does not publish where the copy is, so `prepare()` finds it in a `Generator` made for the purpose, and the hooks refuse to apply if it is not there.
 - **Accepted arguments.** `(size, dtype, out)` with native `float64` (`None`/omitted, `np.float64`, `float`, `"float64"`, `"f8"`, `"d"`, or native `NPY_DOUBLE` descriptor), `total >= 256` (`STANDARD_NORMAL_MIN_N`), and either a new array or an exact writable aligned native-endian C- or F-contiguous `out=` array with `ndim >= 1` and matching shape. NumPy fills both C- and F-contiguous `out=` buffers sequentially in flat memory order.
-- **Clean removal and probe.** `remove()` restores the saved `vectorcallfunc`. The `install()` probe draws 1D, 2D, `out=`, and a trailing 16-element NumPy draw (below `STANDARD_NORMAL_MIN_N`) to prove both kernel dispatch and exact post-call PCG64 state.
+- **Clean removal and probe.** `remove()` restores the saved `vectorcallfunc`, and the hook keeps its own copy of it: a thread that waits for the lock when `uninstall()` runs may still decline to NumPy afterwards. The `install()` probe draws 1D, 2D, `out=`, and a trailing 16-element NumPy draw (below `STANDARD_NORMAL_MIN_N`) to prove both kernel dispatch and exact post-call PCG64 state.
 
 ## Prototype comparison and native benchmarks
 
@@ -252,7 +253,7 @@ There are no x86-64 timings: the native machine could not be reached. The x86-64
 | 64 | 1.58 → 0.34 | 4.6x | 0.69 → 0.34 | 2.0x | 0.74 → 0.34 | 2.2x |
 | 255 | 2.48 → 0.52 | 4.8x | 1.12 → 0.42 | 2.7x | 1.61 → 0.52 | 3.1x |
 
-At one element the gain is NumPy's own call path, which for `uniform` makes two arrays of the bounds and calls `np.isfinite` before it draws. The threshold stays at 256 elements, the value of every other random hook (`UNIFORM_MIN_N`, and `RANDOM_MIN_N` for both element types): that is the smallest size the hooks have been timed at on both architectures, and lowering it for all of them needs timings on x86-64 first.
+At one element the gain is NumPy's own call path, which for `uniform` makes two arrays of the bounds and calls `np.isfinite` before it draws. The threshold stays at 256 elements, the value of every other hook on floating-point draws (`UNIFORM_MIN_N`, and `RANDOM_MIN_N` for both element types): that is the smallest size the hooks have been timed at on both architectures, and lowering it for all of them needs timings on x86-64 first.
 
 ### How it was checked
 
@@ -301,7 +302,7 @@ The tables come from `numpy/random/lib/libnpyrandom.a` of NumPy 2.5.5, and agree
 
 - **`standard_exponential`** takes what `standard_normal` takes for `size`, `dtype` and `out`. `method` must be absent or the string `"zig"`. NumPy treats every other value as `"inv"`, the inverse of the distribution function, and those calls stay with NumPy: each element is one `log1p`, and a vector `log1p` with the same bits as the system's does not exist here.
 - **`exponential`** takes `scale` as `normal` takes its scale: a Python `float` or `int`, or `np.float64`, `np.float32`, `np.int64` or `np.int32`, finite and without a sign bit. Arrays of scales stay with NumPy.
-- The generator must be an exact `Generator` on an exact `PCG64`, and the draw must have at least 256 elements, as for the other random hooks.
+- The generator must be an exact `Generator` on an exact `PCG64`, and the draw must have at least 256 elements, as for the other hooks on floating-point draws.
 
 ### A rejection takes a fixed number of words
 
@@ -384,7 +385,7 @@ Native functions on an Apple M1 Pro, in nanoseconds per element, best of 300 rou
 
 `standard_normal` on `float32` was 2.33x to 2.42x faster than NumPy with the loop before this one. The exponential draw on `float32` gains the least of these, and at 2.4x it is still worth its loop.
 
-There are no x86-64 timings, because the native machine could not be reached. The threshold is 256 elements, as for every other random hook (`STANDARD_EXPONENTIAL_MIN_N`, `EXPONENTIAL_MIN_N`), for the reason given for [`uniform`](#results-on-arm64).
+There are no x86-64 timings, because the native machine could not be reached. The threshold is 256 elements, as for every other hook on floating-point draws (`STANDARD_EXPONENTIAL_MIN_N`, `EXPONENTIAL_MIN_N`), for the reason given for [`uniform`](#results-on-arm64).
 
 ### How the exponential draws were checked
 

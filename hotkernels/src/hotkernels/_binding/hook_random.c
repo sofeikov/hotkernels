@@ -140,6 +140,7 @@ typedef struct {
 // once in prepare_random().
 static bool random_prepared;
 static PyTypeObject *generator_type;
+static Py_ssize_t generator_bitgen_offset; // of the private `_bitgen` in a Generator
 static PyTypeObject *pcg64_type;
 static PyObject *float64_type;
 static PyObject *float64_descr;
@@ -1415,7 +1416,16 @@ static bool parse_output_target(PyObject *size, PyObject *out, int target_type, 
     return true;
 }
 
-// Verify exact PCG64 BitGenerator, capsule function pointers, and fetch lock.
+// The state that `self`, an exact Generator, draws from. NumPy copies the
+// `bitgen_t` of the bit generator into the Generator when it is made, and draws
+// from that copy. `_bit_generator` is a public attribute, so a program can
+// replace it, and NumPy then goes on drawing from the first one.
+static const void *generator_draws_from(PyObject *self) {
+    return ((const bitgen_t *)((const char *)self + generator_bitgen_offset))->state;
+}
+
+// Verify exact PCG64 BitGenerator, capsule function pointers, that `self` draws
+// from it, and fetch lock.
 static bool extract_pcg64_ctx(PyObject *self, hk_pcg64_ctx *ctx) {
     PyObject *bg = PyObject_GetAttr(self, str_bit_generator);
     if (bg == NULL) {
@@ -1444,7 +1454,7 @@ static bool extract_pcg64_ctx(PyObject *self, hk_pcg64_ctx *ctx) {
         HK_DECLINE(false);
     }
     hk_pcg64_state *st = (hk_pcg64_state *)bt->state;
-    if (st->pcg_state == NULL) {
+    if (st->pcg_state == NULL || generator_draws_from(self) != st) {
         Py_DECREF(cap);
         Py_DECREF(bg);
         HK_DECLINE(false);
@@ -1469,13 +1479,12 @@ static void release_pcg64_ctx(hk_pcg64_ctx *ctx) {
     Py_DECREF(ctx->bg);
 }
 
-// Acquire `lock`, a bit generator's. Returns false (with error cleared) to decline.
+// Acquire `lock`, a bit generator's. Returns false with an exception set on
+// failure: a signal handler can raise while this thread waits, KeyboardInterrupt
+// for one, and NumPy lets that reach the caller.
 static bool acquire_generator_lock(PyObject *lock) {
     PyObject *acq = PyObject_CallMethodNoArgs(lock, str_acquire);
-    if (acq == NULL) {
-        PyErr_Clear();
-        return false;
-    }
+    if (acq == NULL) return false;
     Py_DECREF(acq);
     return true;
 }
@@ -1489,7 +1498,7 @@ static bool release_generator_lock(PyObject *lock) {
 }
 
 // Make the output of a draw, a new array or the caller's, and acquire `lock`.
-// Returns NULL to decline, without the lock.
+// Returns NULL without the lock, to decline or with an exception set.
 static PyObject *begin_draw(const hk_draw_target *target, int type_num, PyObject *lock) {
     PyObject *result = target->out != NULL
         ? Py_NewRef((PyObject *)target->out)
@@ -1497,7 +1506,7 @@ static PyObject *begin_draw(const hk_draw_target *target, int type_num, PyObject
     if (result == NULL) HK_DECLINE(NULL);
     if (!acquire_generator_lock(lock)) {
         Py_DECREF(result);
-        HK_DECLINE(NULL);
+        return NULL;
     }
     return result;
 }
@@ -1513,6 +1522,15 @@ static PyObject *end_draw(PyObject *result, PyObject *lock, hk_kernel kernel) {
     return result;
 }
 
+// Check again, with the lock held, what `self` draws from, since another thread
+// may have given it another generator during the wait. Returns false without the
+// lock, to decline or with an exception set.
+static bool check_after_wait(PyObject *self, const hk_pcg64_ctx *ctx) {
+    if (generator_draws_from(self) == ctx->state) return true;
+    release_generator_lock(ctx->lock); // an exception is the caller's to see
+    HK_DECLINE(false);
+}
+
 // Fills `n` elements at `data` from the stream of `st` and leaves `st` as NumPy
 // would. Runs with the generator's lock held and without the GIL. `params` is
 // what the method's `try_*` function passed to `serve_draw`.
@@ -1520,14 +1538,15 @@ typedef void (*hk_draw_fill)(hk_pcg64_state *st, void *data, size_t n, const voi
 
 // Serve a parsed draw of element type `type_num`: check that `self` draws from
 // PCG64, make the output, run `fill` under the lock and count it as `kernel`.
-// Returns NULL to decline, or with an exception set when releasing the lock
-// raised one.
+// Returns NULL to decline, or with an exception set when acquiring or releasing
+// the lock raised one.
 static PyObject *serve_draw(PyObject *self, const hk_draw_target *target, int type_num,
                             hk_draw_fill fill, const void *params, hk_kernel kernel) {
     hk_pcg64_ctx ctx;
     if (!extract_pcg64_ctx(self, &ctx)) HK_DECLINE(NULL);
 
     PyObject *result = begin_draw(target, type_num, ctx.lock);
+    if (result != NULL && !check_after_wait(self, &ctx)) Py_CLEAR(result);
     if (result != NULL) {
         void *data = PyArray_DATA((PyArrayObject *)result);
         Py_BEGIN_ALLOW_THREADS
@@ -1822,9 +1841,9 @@ static PyObject *serve_one_integer(PyObject *self, const hk_int_plan *plan, cons
                                    const PyObject *dtype) {
     hk_pcg64_ctx ctx;
     if (!extract_pcg64_ctx(self, &ctx)) HK_DECLINE(NULL);
-    if (!acquire_generator_lock(ctx.lock)) {
+    if (!acquire_generator_lock(ctx.lock) || !check_after_wait(self, &ctx)) {
         release_pcg64_ctx(&ctx);
-        HK_DECLINE(NULL);
+        return NULL;
     }
     uint64_t element = 0; // in its first `width` bytes; both machines are little-endian
     hk_fill_integers(ctx.state, plan, &element, 1);
@@ -1901,8 +1920,9 @@ typedef struct {
 } hk_random_state;
 
 // The state that `self`, whose bit generator is an exact MT19937, draws from, or
-// NULL to decline. Called with the generator's lock held. `_bit_generator` is a public attribute, and NumPy goes on drawing from
-// `bitgen` when a program replaces it, so both must have the same state.
+// NULL to decline. Called with the generator's lock held. `_bit_generator` is a public
+// attribute, and NumPy goes on drawing from `bitgen` when a program replaces it,
+// so both must have the same state.
 static hk_mt19937_state *legacy_state(const hk_random_state *self) {
     if (self->bitgen.next_double != expected_mt_next_double || self->aug_bitgen != &self->bitgen) HK_DECLINE(NULL);
     PyObject *cap = PyObject_GetAttr(self->bit_generator, str_capsule);
@@ -2168,6 +2188,31 @@ static int verify_pcg64_layout(PyObject *pcg_cls) {
     return ok ? 0 : -1;
 }
 
+// Find where a Generator keeps its copy of the `bitgen_t`, on one made for it,
+// and cache the offset. NumPy does not publish the place.
+static int find_generator_bitgen(PyObject *gen_cls, PyObject *pcg_cls) {
+    PyObject *bg = PyObject_CallFunction(pcg_cls, "i", 0);
+    PyObject *probe = bg != NULL ? PyObject_CallOneArg(gen_cls, bg) : NULL;
+    PyObject *cap = probe != NULL ? PyObject_GetAttr(bg, str_capsule) : NULL;
+    const bitgen_t *own = cap != NULL ? (const bitgen_t *)PyCapsule_GetPointer(cap, "BitGenerator") : NULL;
+    Py_ssize_t found = 0;
+    if (own != NULL) {
+        const Py_ssize_t last = Py_TYPE(probe)->tp_basicsize - (Py_ssize_t)sizeof(bitgen_t);
+        for (Py_ssize_t at = sizeof(PyObject); at <= last && found == 0; at += sizeof(void *)) {
+            if (memcmp((const char *)probe + at, own, sizeof(*own)) == 0) found = at;
+        }
+    }
+    Py_XDECREF(cap);
+    Py_XDECREF(probe);
+    Py_XDECREF(bg);
+    if (found == 0) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "Generator C layout does not match hook expectations");
+        return -1;
+    }
+    generator_bitgen_offset = found;
+    return 0;
+}
+
 // Intern the attribute names that the hooks of both classes read.
 static int prepare_names(void) {
     if (str_bit_generator == NULL) str_bit_generator = PyUnicode_InternFromString("bit_generator");
@@ -2193,7 +2238,7 @@ static int import_random_types(const char *first, PyObject **first_type, const c
     return -1;
 }
 
-// Cache NumPy types, build the loops' tables, and verify PCG64 layout once.
+// Cache NumPy types, build the loops' tables, and verify the C layouts once.
 static int prepare_random(void) {
     if (random_prepared) return 0;
     if (prepare_names() != 0) return -1;
@@ -2207,7 +2252,7 @@ static int prepare_random(void) {
     PyObject *pcg_cls;
     if (import_random_types("Generator", &gen_cls, "PCG64", &pcg_cls) != 0) return -1;
 
-    if (verify_pcg64_layout(pcg_cls) != 0) {
+    if (verify_pcg64_layout(pcg_cls) != 0 || find_generator_bitgen(gen_cls, pcg_cls) != 0) {
         Py_DECREF(gen_cls);
         Py_DECREF(pcg_cls);
         return -1;
@@ -2362,7 +2407,9 @@ static int random_apply(int index) {
     return 0;
 }
 
-// Restore the original vectorcall pointer. See hk_hook.remove.
+// Restore the original vectorcall pointer. `orig_vcall` stays set: a thread that
+// waits for a generator's lock inside a wrapper may still decline to it. See
+// hk_hook.remove.
 static int random_remove(int index) {
     if (index < 0 || index >= HK_RAND_SLOT_COUNT) return 0;
     hk_random_slot *slot = &random_slots[index];
@@ -2370,7 +2417,6 @@ static int random_remove(int index) {
     if (*call_pointer(slot, slot->target_fn) != slot->wrapper) return 0;
     *call_pointer(slot, slot->target_fn) = slot->orig_vcall;
     Py_CLEAR(slot->target_fn);
-    slot->orig_vcall = NULL;
     return 1;
 }
 

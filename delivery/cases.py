@@ -17869,6 +17869,10 @@ def _legacy_state(generator: object) -> tuple:
 
     Args:
         generator: A `RandomState`, or the module `np.random` for the global one.
+
+    Returns:
+        The name of the bit generator, its fields in the order of their names,
+        and the flag and value of the kept normal draw.
     """
     state = generator.get_state(legacy=False)
     inner = state["state"]
@@ -17882,6 +17886,9 @@ def _legacy_with_state(make: Callable[[], np.random.RandomState], call: Callable
     Args:
         make: Returns the generator.
         call: Takes the generator and returns the draw.
+
+    Returns:
+        The draw, the state after it, and three more draws of different kinds.
     """
     generator = make()
     result = call(generator)
@@ -17916,6 +17923,9 @@ def legacy_cases(op: str) -> Iterator[Case]:
     Args:
         op: `"legacy_random_sample"`, which `rand` and `random` call, or
             `"legacy_standard_normal"`, which `randn` calls.
+
+    Yields:
+        The cases, those a kernel takes and those left to NumPy.
     """
     normal = op == "legacy_standard_normal"
     kernel = f"{op}_f64"
