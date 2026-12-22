@@ -2382,7 +2382,7 @@ hk_hook hk_random_hooks[] = {
     {"random.standard_exponential", random_apply, random_remove, HK_RAND_SLOT_STANDARD_EXPONENTIAL, false},
     {"random.exponential", random_apply, random_remove, HK_RAND_SLOT_EXPONENTIAL, false},
     {"random.integers", random_apply, random_remove, HK_RAND_SLOT_INTEGERS, false},
-    {"random.legacy_random_sample", random_apply, random_remove, HK_RAND_SLOT_LEGACY_RANDOM_SAMPLE, false},
-    {"random.legacy_standard_normal", random_apply, random_remove, HK_RAND_SLOT_LEGACY_STANDARD_NORMAL, false},
+    {"random_state.random_sample", random_apply, random_remove, HK_RAND_SLOT_LEGACY_RANDOM_SAMPLE, false},
+    {"random_state.standard_normal", random_apply, random_remove, HK_RAND_SLOT_LEGACY_STANDARD_NORMAL, false},
     {NULL, NULL, NULL, 0, false},
 };

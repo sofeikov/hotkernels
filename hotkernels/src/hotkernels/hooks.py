@@ -3569,10 +3569,10 @@ HOOKS: tuple[Hook, ...] = (
         Probe("integers_bool", _random_integers_bool),
     )),
     # The same kind of hook on the legacy numpy.random.RandomState (MT19937).
-    Hook("random.legacy_random_sample", FUNCTION, (
+    Hook("random_state.random_sample", FUNCTION, (
         Probe("legacy_random_sample_f64", partial(_random_legacy, "rand")),
     )),
-    Hook("random.legacy_standard_normal", FUNCTION, (
+    Hook("random_state.standard_normal", FUNCTION, (
         Probe("legacy_standard_normal_f64", partial(_random_legacy, "randn")),
     )),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
@@ -3982,7 +3982,7 @@ KERNELS: tuple[KernelInfo, ...] = (
       for kernel, dtype in (*INTEGERS_KERNELS, ("integers_bool", np.bool_))),
     # Loops on MT19937, exact values and `get_state()`.
     KernelInfo("legacy_random_sample_f64", "np.random.rand", "float64", "legacy_random_sample",
-               ("random.legacy_random_sample",), builtin=True),
+               ("random_state.random_sample",), builtin=True),
     KernelInfo("legacy_standard_normal_f64", "np.random.randn", "float64", "legacy_standard_normal",
-               ("random.legacy_standard_normal",), builtin=True),
+               ("random_state.standard_normal",), builtin=True),
 )

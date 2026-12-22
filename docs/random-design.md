@@ -666,7 +666,7 @@ There are no x86-64 timings, because the native machine could not be reached. Th
 
 ## The legacy functions: `np.random.rand` and `np.random.randn`
 
-`np.random.rand`, `np.random.randn` and the other functions of the module are methods of one global `RandomState`. It draws from the Mersenne Twister, MT19937 [[10]](#ref-10), and not from PCG64. NumPy keeps them for old programs, and there are many. [Issue 645](https://github.com/sofeikov/hotkernels/issues/645) asks if they are worth a hook. **They are: a prototype gives NumPy's bits and NumPy's `get_state()` at 3.4x the speed for both, at 4,096 elements, and 3.5x to 3.7x at 1,048,576.** The bar was 1.5x.
+`np.random.rand`, `np.random.randn` and the other functions of the module are methods of one global `RandomState`. It draws from the Mersenne Twister, MT19937 [[10]](#ref-10), and not from PCG64. NumPy keeps them for old programs, and there are many. [Issue 645](https://github.com/sofeikov/hotkernels/issues/645) asks if they are worth a hook. **They are: with NumPy's bits and NumPy's `get_state()`, both are 3.5x as fast as in NumPy at 4,096 elements, and `rand` 3.7x and `randn` 3.5x at 1,048,576, on an Apple M1 Pro.** The bar was 1.5x.
 
 ### What NumPy computes for them
 
@@ -692,7 +692,7 @@ On ARM64 the wheels compute `r2` as `fma(x1, x1, x2*x2)`, on x86-64 with two pro
 
 - **The twist** reads 397 words ahead or 227 words back. Both are more than a vector, so four words (NEON) or eight (AVX2) can be computed together, in place.
 - **The tempering and the conversion** work on each word alone. All steps are exact, so their order does not matter.
-- **The attempts of `randn`** use four words each, whether they are accepted or not. So a rejection only closes a gap, as in [`integers`](#a-rejection-only-closes-a-gap): a whole block is converted, and the accepted attempts are moved to the front without a branch.
+- **The attempts of `randn`** use four words each, whether they are accepted or not. So a rejection only closes a gap, as in [`integers`](#a-rejection-only-closes-a-gap): a whole block is converted, and one loop writes every attempt at the end of the list and moves the end only if the attempt is accepted. It has no branch that can be mispredicted.
 - **`log` must be the C library's own.** NumPy calls `log` for each pair, and its last bit depends on the library. The loop calls the same function, one value at a time. The division and the square root are correctly rounded everywhere, so they are done in vectors.
 
 `log` takes 4.0 ns per call on the M1 Pro, for two elements. That is about half of the time of `randn` and the limit to its gain. A vector `log` that is allowed another last bit, under `install(inexact=True)`, would save little: `log_inexact_f64` is 1.54x as fast as the library's ([kernel-findings.md](kernel-findings.md)), so `randn` would gain 1.2x more. It would also give a seeded program other numbers, which is what people keep `np.random.seed` for. **There is no inexact form.**
@@ -713,8 +713,8 @@ On ARM64 the wheels compute `r2` as `fma(x1, x1, x2*x2)`, on x86-64 with two pro
 
 | Hook | Serves |
 |---|---|
-| `random.legacy_random_sample`, on `RandomState.random_sample` | `np.random.rand`, `random`, `random_sample`, `ranf` and `sample`, the same methods of any `RandomState`, and `np.random.choice(a, size, p=p)`, which draws with it |
-| `random.legacy_standard_normal`, on `RandomState.standard_normal` | `np.random.randn` and `standard_normal`, and the same methods of any `RandomState` |
+| `random_state.random_sample`, on `RandomState.random_sample` | `np.random.rand`, `random`, `random_sample`, `ranf` and `sample`, the same methods of any `RandomState`, and `np.random.choice(a, size, p=p)`, which draws with it |
+| `random_state.standard_normal`, on `RandomState.standard_normal` | `np.random.randn` and `standard_normal`, and the same methods of any `RandomState` |
 
 The kernels are `legacy_random_sample_f64` and `legacy_standard_normal_f64`. `np.random.normal` and `np.random.uniform` call NumPy's C code directly and reach neither hook.
 
@@ -738,6 +738,63 @@ vtable | _bit_generator | _bitgen (5 pointers, a copy of the capsule's) | _aug_s
 The last two are tested with the lock held, since `np.random.set_bit_generator` can change the generator while the call waits for it. The lock is the bit generator's, which is also the one NumPy takes. Because nothing is kept between two calls, `np.random.seed`, `set_state`, `set_bit_generator` and pickling work as before.
 
 **Taken:** `size` as an `int` or a non-empty tuple of them, with at least 256 elements, as for the other hooks. Everything else goes to NumPy.
+
+### Where the MT19937 code is
+
+- `mt19937.h` has the twist, the conversion to doubles and the two fills, with NEON, AVX2 and plain C forms.
+- `hook_random.c` has the two hooks, the test of the layout and the checks of each call. They share the output array, the lock and the interpreter lock with the `Generator` hooks. Only the reading and writing of the state is their own.
+
+### Results of the legacy draws
+
+`uv run delivery time --only legacy_random_sample` and `--only legacy_standard_normal` on an Apple M1 Pro, Python 3.13.12, NumPy 2.5.5, load averages 9.9 and 9.6:
+
+| Call | Elements | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|---:|
+| `np.random.rand(n)` | 4,096 | 14.1 µs | 3.99 µs | **3.52x** |
+| `np.random.rand(n)` | 1,048,576 | 3.52 ms | 0.943 ms | **3.73x** |
+| `np.random.random((n // 4, 4))` | 4,096 | 14.0 µs | 3.97 µs | **3.54x** |
+| `np.random.random((n // 4, 4))` | 1,048,576 | 3.53 ms | 0.978 ms | **3.61x** |
+| `np.random.randn(n)` | 4,096 | 63.3 µs | 18.0 µs | **3.52x** |
+| `np.random.randn(n)` | 1,048,576 | 15.7 ms | 4.51 ms | **3.49x** |
+| `np.random.standard_normal((n // 4, 4))` | 4,096 | 61.7 µs | 17.9 µs | **3.45x** |
+| `np.random.standard_normal((n // 4, 4))` | 1,048,576 | 15.8 ms | 4.55 ms | **3.48x** |
+
+The best time for each size, in ns per element, with NumPy and hotkernels timed in turn in one process (load average 9):
+
+| Elements | `rand`, NumPy | `rand`, hotkernels | | `randn`, NumPy | `randn`, hotkernels | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 4.72 | 1.95 | 2.42x | 13.84 | 5.21 | 2.66x |
+| 512 | 3.99 | 1.38 | 2.88x | 13.67 | 4.56 | 3.00x |
+| 1,024 | 3.66 | 1.22 | 3.00x | 14.00 | 4.43 | 3.16x |
+| 65,536 | 3.34 | 0.90 | 3.70x | 14.89 | 4.23 | 3.52x |
+
+A call that is left to NumPy pays for the checks of its arguments: 4 ns on 154 ns for `rand()`, and 10 to 30 ns on about 420 ns and 600 ns for 16 elements of `rand` and `randn`.
+
+### What was tried for the loop of `randn`
+
+Per element at 1,048,576 elements, in C, load average 5:
+
+| How the accepted attempts are collected | ns |
+|---|---:|
+| `x1`, `x2` and `r2` of a block in vectors, then a second loop that closes the gaps | 4.51 |
+| the same, with vector lanes stored one by one | 4.34 |
+| **one plain loop for both** | **4.28** |
+
+The plain loop is kept. It is the fastest, and there is one source for both architectures.
+
+### How the legacy draws were checked
+
+- **`uv run delivery check`** runs 189 calls of the two. They cover the sizes around the minimum and around one block, starts at even and odd positions, with and without a kept value, the states that only `set_state` can make, and every spelling. Each compares the elements, the whole state after the call, and three further draws with NumPy's.
+- **The loops as plain C**, against NumPy's scalar algorithm: no difference in 453 million elements, with the state compared after every call. AddressSanitizer and UndefinedBehaviorSanitizer find nothing in 46 million. The AVX2 loops, with each intrinsic replaced by plain C, agree on 91 million on ARM64, and their x86-64 assembly has no fused multiply-add.
+- **`tests/test_random_legacy.py`** has the tests of the hook: chained draws, `seed`, `set_state`, `set_bit_generator` and pickling between draws, every one of the 625 positions, a replaced `_bit_generator`, and a shared generator in several Python threads.
+- **A stress run** of 20 seconds: six threads drew from the global generator while another replaced and reseeded it, with 589 forks. There was no error, no hang and no lock left held.
+
+### Considered and left out of the legacy draws
+
+- **`np.random.normal(loc, scale, n)` and `np.random.uniform(low, high, n)`.** They need two more hooks, because they call NumPy's C code directly. The loops would be these with one more operation. The issue asks about `rand` and `randn` only.
+- **`np.random.randint`, `permutation` and `shuffle`.** They have other algorithms, and draw one word at a time with rejections.
+- **Several cores.** A thread must start in the middle of the stream. PCG64 jumps there with one multiplication and one addition. For MT19937 a jump is known [[14]](#ref-14), but it works on polynomials over the 19,937 bits of the state, and needs one computed for each distance. That is much code for functions that new programs should not use.
+- **A lower minimum.** At 256 elements the gain is 2.4x or more, so it would continue below. But a call then has to twist and convert a block for a few values, and 256 is the minimum of the other float draws.
 
 ## References
 
@@ -779,3 +836,6 @@ The C expressions of `legacy_gauss`, frozen since NumPy 1.16, which the loop of 
 
 <a id="ref-13"></a>13. NumPy developers (2026). `numpy/random/mtrand.pyx`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/mtrand.pyx>.
 The fields of `RandomState`, which methods call each other, and how a bit generator is replaced.
+
+<a id="ref-14"></a>14. Hiroshi Haramoto, Makoto Matsumoto and Pierre L'Ecuyer (2008). A Fast Jump Ahead Algorithm for Linear Recurrences in a Polynomial Space. *Sequences and Their Applications – SETA 2008*, Lecture Notes in Computer Science, 290–298. <https://doi.org/10.1007/978-3-540-85912-3_26>.
+How to jump ahead in MT19937, and what it costs. To be read before a legacy draw is cut over several cores.

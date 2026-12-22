@@ -1730,6 +1730,28 @@ const STATEMENTS = [
         given: ["exact numpy.random.Generator backed by exact PCG64", "matches NumPy's bit stream and post-call PCG64 state bit for bit (including has_uint32/uinteger on float32)"] }) },
     ],
   },
+  { // hook_random.c call_legacy_random_sample and hk_mt_fill_doubles (mt19937.h).
+    family: ELEM, code: "np.random.rand(n)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("legacy_random_sample_f64"))], typeText: "always float64",
+    layouts: [{ label: "new array", ok: true }],
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${LEGACY_RANDOM_SAMPLE_MIN_N} elements`, ok: (n) => n >= LEGACY_RANDOM_SAMPLE_MIN_N },
+        layout: "new float64 array (the sizes must be ints)",
+        given: ["the hook is on RandomState.random_sample, which rand calls inside NumPy, and so do np.random.random, ranf and sample", "an exact numpy.random.RandomState, as the global generator is, that draws from an exact MT19937", "matches NumPy's values and get_state()"] }) },
+    ],
+  },
+  { // hook_random.c call_legacy_standard_normal and hk_mt_fill_normals (mt19937.h).
+    family: ELEM, code: "np.random.randn(n)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("legacy_standard_normal_f64"))], typeText: "always float64",
+    layouts: [{ label: "new array", ok: true }],
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${LEGACY_STANDARD_NORMAL_MIN_N} elements`, ok: (n) => n >= LEGACY_STANDARD_NORMAL_MIN_N },
+        layout: "new float64 array (the sizes must be ints)",
+        given: ["the hook is on RandomState.standard_normal, which randn calls inside NumPy (np.random.normal does not)", "an exact numpy.random.RandomState, as the global generator is, that draws from an exact MT19937", "matches NumPy's values and get_state(), with the kept second value of a pair"] }) },
+    ],
+  },
 ];
 
 export const css = `
