@@ -1670,7 +1670,7 @@ const STATEMENTS = [
         given: ["exact numpy.random.Generator backed by exact PCG64", "finite scalar loc and scale with non-negative sign bit (scale=-0.0 goes to NumPy)", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
     ],
   },
-  { // hook_random.c call_uniform and uniform_pcg64_f64.
+  { // hook_random.c call_uniform and uniform_words_f64.
     family: ELEM, code: "rng.uniform(low, high, size)", array: "out", fallback: "NumPy",
     types: [T("float64", builtin("uniform_f64")), OTHER], typeText: "scalar low and high",
     path: [
@@ -1715,7 +1715,7 @@ const STATEMENTS = [
         given: ["exact numpy.random.Generator backed by exact PCG64", "low and high are Python ints or NumPy integer scalars, with at least two values between them that dtype holds", "matches NumPy's values and post-call PCG64 state (including has_uint32/uinteger)", "rng.choice(a, size) with replacement reaches this hook from inside NumPy"] }) },
     ],
   },
-  { // hook_random.c call_random and random_pcg64_{f64,f32}.
+  { // hook_random.c call_random and random_words_{f64,f32}.
     family: ELEM, code: "rng.random(size)", array: "out", fallback: "NumPy",
     types: [T("float64", builtin("random_f64")), T("float32", builtin("random_f32")), OTHER],
     typeText: "dtype is float64 (or omitted) or float32",

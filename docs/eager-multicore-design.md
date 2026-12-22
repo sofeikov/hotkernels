@@ -12,12 +12,13 @@ For example, when a script calls `hotkernels.install(inexact=True, threads=4)` a
 
 ## Shared `hotkernels._pool` boundary
 
-`hotkernels/src/hotkernels/_pool/` builds the extension module `hotkernels._pool`. It exports a versioned C API table (`hk_pool_api`, ABI version `1`) as a `PyCapsule` named `hotkernels._pool._C_API`:
+`hotkernels/src/hotkernels/_pool/` builds the extension module `hotkernels._pool`. It exports a versioned C API table (`hk_pool_api`, ABI version `2`) as a `PyCapsule` named `hotkernels._pool._C_API`:
 
-- `version`: ABI version (`HK_POOL_API_VERSION = 1`).
+- `version`: ABI version (`HK_POOL_API_VERSION = 2`).
 - `max_threads`: maximum participating threads including the calling thread (`HK_POOL_MAX_THREADS = 32`).
 - `dispatch_nogil(n_threads, fn, ctx, out_hw)`: runs `fn(tid, actual_threads, ctx)` across up to `n_threads` threads while the caller does not hold the GIL. The calling thread runs `tid == 0` and workers run `1 <= tid < actual_threads`. If `out_hw != NULL`, the pool OR-reduces hardware floating-point status flags from all participating threads into `*out_hw`.
 - `set_error()`: records an error flag for the current dispatch. `dispatch_nogil` returns `-1` when any thread sets it.
+- `try_dispatch_nogil(n_threads, fn, ctx, out_hw)`: the same as `dispatch_nogil`, but when another caller has the pool it returns `HK_POOL_BUSY` at once and runs nothing. The random draws use it and then do the work on the calling thread. Programs often draw in several Python threads at once, and those would otherwise take turns ([random-design.md](random-design.md#python-threads-that-draw-at-the-same-time)).
 
 Both `hotkernels._binding` (`module.c`) and `hotkernels._fused` (`_fused.c`) import `hotkernels._pool` with `PyImport_ImportModule("hotkernels._pool")`, fetch `_C_API`, and validate `HK_POOL_API_VERSION`. If the capsule is unavailable, `_binding` falls back cleanly to one thread.
 
@@ -63,6 +64,7 @@ Every parallelized path keeps the same IEEE-754 output bits, FP exception flags,
 | Batched FFT (`fft`, `ifft`, `rfft`, `irfft`, `outer >= 2`) | `fft.c` | Outer slice split using each worker's `_Thread_local` scratch buffer | `32,768` | `8,192` |
 | `searchsorted` / `digitize` (including `float32` needles on `float64`) | `hook_method.c` | Needle chunks with atomic signalling-NaN flag | `32,768` | `8,192` |
 | `interp` | `hook_function.c` | Query chunks | `32,768` | `8,192` |
+| `Generator.random` (`float64`, `float32`) and `Generator.uniform` on PCG64 | `hook_random.c` | Blocks of `8,192` words that threads claim, each started by a jump of the generator | `262,144` words: one per `float64`, one per two `float32` | `65,536` words |
 
 ### Key implementation details
 
@@ -70,7 +72,8 @@ Every parallelized path keeps the same IEEE-754 output bits, FP exception flags,
 - **Exact rollback parity:** In `reduce_axis.c`, if any worker hits a non-finite value or raises a reported FP flag, it sets a shared atomic `bad` flag and the call rolls back to NumPy exactly as at `threads=1`.
 - **Parallel LSD radix sort:** `sort_stable.c` uses an 11-bit digit width (`HK_PAR_DIGIT_BITS = 11`, `2,048` buckets, 8 KiB stack-local histogram per thread) and hoists key-type dispatch outside per-element inner loops. All buffers live inside the caller's existing `3n`/`2n` memory allocation, plus one transient histogram array.
 - **Zero-contention FFT scratch:** `fft.c` reuses its existing `_Thread_local` scratch arrays (`alloc_work_c128`, `alloc_work_c64`), giving every worker a disjoint 64-byte-aligned buffer with no per-call allocation.
-- **Intentional exclusions:** `Generator.standard_normal` (Ziggurat) stays single-threaded because data-dependent rejections prevent stream-identical chunk splitting. `np.argsort` default kind stays unhooked on x86-64 because NumPy's `x86-simd-sort` is already faster there.
+- **Random draws keep one stream:** a thread that starts at word `k` of a draw jumps the PCG64 state `k` steps ahead, so the elements and the state afterwards are NumPy's for every thread count. The calling thread writes the state once, after the barrier. See [One draw on several cores](random-design.md#one-draw-on-several-cores), with its figures.
+- **Intentional exclusions:** The Ziggurat draws (`Generator.standard_normal`, `normal`, `standard_exponential`, `exponential`) and `Generator.integers` stay single-threaded because data-dependent rejections prevent stream-identical chunk splitting. `np.argsort` default kind stays unhooked on x86-64 because NumPy's `x86-simd-sort` is already faster there.
 
 ## Native benchmarks
 
@@ -155,5 +158,5 @@ With `threads=4` enabled, calls below each family's minimum size stay on one thr
 
 ## Verification
 
-- `uv run --group dev pytest tests/test_eager_parallel.py tests/test_lazy_parallel.py tests/test_lazy_async.py tests/test_hotkernels_fusion.py tests/test_hotkernels_replay.py tests/test_build_fused.py` covers bit-exact parity, FP exception flag OR-reduction and pre-existing flag preservation, rollback parity, capsule sharing between `_binding` and `_fused`, concurrent Python threads, `os.fork()` safety, `install(threads=...)` / `HOTKERNELS_THREADS` / BLAS caps, `Report.threads`, and `python -m hotkernels --threads`.
+- `uv run --group dev pytest tests/test_eager_parallel.py tests/test_lazy_parallel.py tests/test_lazy_async.py tests/test_hotkernels_fusion.py tests/test_hotkernels_replay.py tests/test_build_fused.py` covers bit-exact parity, FP exception flag OR-reduction and pre-existing flag preservation, rollback parity, capsule sharing between `_binding` and `_fused`, concurrent Python threads, `os.fork()` safety, PCG64 draws and their state at every thread count, `install(threads=...)` / `HOTKERNELS_THREADS` / BLAS caps, `Report.threads`, and `python -m hotkernels --threads`.
 - `uv run delivery check --threads 4` and `uv run delivery numpy-tests --threads 4` verify full differential and NumPy test-suite parity under multi-core dispatch.
