@@ -85,17 +85,17 @@ Importing the package changes nothing; only `install()` does. Calling it twice w
 ```text
 hotkernels 0.5.0: installed, 75 of 106 kernels (NumPy 2.5.5)
 
-NumPy call         Elements    Kernel    Result            Kernel calls  Left to NumPy
-np.argmax          float32     assembly  exact                        0              0
-np.argmax          float64     assembly  exact                        1
-argmax(axis=1)     float64     C         exact                        1
-np.clip            float64     assembly  exact                        1
-x[mask]            float64     assembly  exact                        1
-x[mask] = v        float64     assembly  exact                        1              0
-np.cumsum          int64       assembly  exact                        1              0
-np.cumsum          float64     assembly  within tolerance not installed: needs install(inexact=True)
-x.astype(float32)  uint8       C         exact                        1              3
-np.sum             uint8       assembly  exact                        1              0
+NumPy call               Elements    Kernel    Result            Kernel calls  Left to NumPy
+np.argmax                float32     assembly  exact                        0              0
+np.argmax                float64     assembly  exact                        1
+argmax(axis=1)           float64     C         exact                        1
+np.clip                  float64     assembly  exact                        1
+x[mask]                  float64     assembly  exact                        1
+x[mask] = v              float64     assembly  exact                        1              0
+np.cumsum                int64       assembly  exact                        1              0
+np.cumsum                float64     assembly  within tolerance not installed: needs install(inexact=True)
+x.astype(float32)        uint8       C         exact                        1              3
+np.sum                   uint8       assembly  exact                        1              0
 ...
 ```
 
@@ -118,12 +118,12 @@ print(p)
 ```
 
 ```text
-     Calls      Time  NumPy call              Called from   First argument                    hotkernels
-        10   10.0 ms  np.histogram            your code     float64 65,536-262,143 C 1-d      left to NumPy
+     Calls      Time  NumPy call                      Called from   First argument                    hotkernels
+        10   10.0 ms  np.histogram                    your code     float64 65,536-262,143 C 1-d      left to NumPy
                         at hook_function.c:698 try_histogram: !hk_is_absent(bound[DENSITY]) || !hk_is_absent(bound[WEIGHTS])
-        10    1.9 ms  np.cumsum               your code     float64 16,384-65,535 strided 1-d left to NumPy
+        10    1.9 ms  np.cumsum                       your code     float64 16,384-65,535 strided 1-d left to NumPy
                         at hook_method.c:572 method_cumsum
-        10  230.3 us  np.cumsum               your code     int64 65,536-262,143 C 1-d        kernel cumsum_i64
+        10  230.3 us  np.cumsum                       your code     int64 65,536-262,143 C 1-d        kernel cumsum_i64
 ...
 ```
 
