@@ -35,11 +35,16 @@ MIXED_SEEDS = (0, 1, 42, 631)
 THREAD_COUNT = 4
 THREAD_REPS = 16
 THREAD_DRAW_SIZE = 512
-# Fewest elements the hooks take (STANDARD_NORMAL_MIN_N and the others in hook_random.c).
+# Fewest elements the hooks take (STANDARD_NORMAL_MIN_N and the others in
+# hook_random.c). `integers` takes every draw that is not empty.
 MIN_N = 256
 # The loops of hook_random.c, by the name report() gives them.
 KERNELS = ("standard_normal_f64", "standard_normal_f32", "normal_f64", "random_f64", "random_f32", "uniform_f64",
-           "standard_exponential_f64", "standard_exponential_f32", "exponential_f64")
+           "standard_exponential_f64", "standard_exponential_f32", "exponential_f64",
+           "integers_i64", "integers_i32", "integers_i16", "integers_i8",
+           "integers_u64", "integers_u32", "integers_u16", "integers_u8", "integers_bool")
+# The half word a Generator that starts with one has in its cache.
+CACHED_UINTEGER = 0xDEADBEEF
 # The header with the frozen Ziggurat tables, and the C types of its arrays.
 TABLES_H = Path(__file__).resolve().parents[1] / "hotkernels/src/hotkernels/_binding/ziggurat_tables.h"
 TABLE_TYPES = {"double": np.float64, "uint64_t": np.uint64, "float": np.float32, "uint32_t": np.uint32}
@@ -166,6 +171,15 @@ def _run_mixed_sequence(seed: int) -> tuple[list[np.ndarray], list[dict]]:
     record(rng.standard_exponential(511))
     record(rng.standard_exponential(33, dtype=np.float32, method="inv"))
     record(rng.exponential(EXPONENTIAL_SCALE, size=(13, 23)))
+    record(rng.integers(0, 10, size=(7, 9)))
+    record(rng.choice(1000, 33))
+    record(rng.integers(0, 200, size=301, dtype=np.uint8))
+    record(np.asarray(rng.integers(7)))
+    record(rng.random(258, dtype=np.float32))
+    record(rng.integers(-(10**15), 10**15, size=77))
+    record(rng.integers(0, 2, size=299, dtype=bool))
+    record(rng.choice(np.arange(50.0), 401, p=np.full(50, 0.02)))
+    record(rng.integers(-3000, 3000, size=259, dtype=np.int16))
 
     out_c_f64 = np.empty((16, 20), dtype=np.float64, order="C")
     rng.random(out=out_c_f64)
@@ -222,6 +236,20 @@ def test_mixed_chained_draws(seed: int) -> None:
         assert g_state == r_state
 
 
+def _generator(seed: int, cached: bool) -> np.random.Generator:
+    """Return a seeded Generator on PCG64.
+
+    Args:
+        seed: Seed passed to `np.random.default_rng`.
+        cached: Whether it starts with half a word cached. The state is set, not
+            drawn, since a draw of `uint32` is served itself.
+    """
+    rng = np.random.default_rng(seed)
+    if cached:
+        rng.bit_generator.state = {**rng.bit_generator.state, "has_uint32": 1, "uinteger": CACHED_UINTEGER}
+    return rng
+
+
 def _run_call(call: Callable[[np.random.Generator], object], cached: bool) -> tuple[object, dict]:
     """Run `call` on a fresh Generator and describe what it did to it.
 
@@ -233,9 +261,7 @@ def _run_call(call: Callable[[np.random.Generator], object], cached: bool) -> tu
         The result as (type, dtype, shape, strides, bytes), or the exception as
         (type, message), and the `bit_generator.state` afterwards.
     """
-    rng = np.random.default_rng(STREAM_SEED)
-    if cached:
-        rng.integers(0, 1000, size=1, dtype=np.uint32)
+    rng = _generator(STREAM_SEED, cached)
     try:
         result = call(rng)
     except Exception as error:  # NumPy's own error is the expected outcome of some calls.
@@ -473,6 +499,246 @@ def test_calls_left_to_numpy() -> None:
     _check_calls([(name, call, None) for name, call in CALLS_LEFT.items()])
 
 
+# A closed range of an element type, with a name: each way `integers` reads the
+# stream, and for each unit the range that rejects the most and one that rejects
+# little or nothing.
+INTEGER_RANGES: tuple[tuple[str, type, int, int], ...] = (
+    ("i64, ten values", np.int64, 0, 9),
+    ("i64, 2**31 + 1 values", np.int64, -(2**31), 0),
+    ("i64, 2**32 - 1 values", np.int64, -7, 2**32 - 9),
+    ("i64, 2**32 values", np.int64, -(2**62), -(2**62) + 2**32 - 1),
+    ("i64, 2**32 + 1 values", np.int64, 5, 2**32 + 5),
+    ("i64, 10**12 values", np.int64, 1, 10**12),
+    ("i64, 2**63 + 1 values", np.int64, -(2**63), 0),
+    ("i64, all", np.int64, -(2**63), 2**63 - 1),
+    ("u64, 2**63 + 1 values", np.uint64, 2**63 - 1, 2**64 - 1),
+    ("u64, all", np.uint64, 0, 2**64 - 1),
+    ("i32, ten values", np.int32, -5, 4),
+    ("i32, 2**31 + 1 values", np.int32, -(2**31), 0),
+    ("u32, all", np.uint32, 0, 2**32 - 1),
+    ("i16, 1000 values", np.int16, -500, 499),
+    ("u16, 2**15 + 1 values", np.uint16, 100, 2**15 + 100),
+    ("u16, all", np.uint16, 0, 2**16 - 1),
+    ("i8, 100 values", np.int8, -50, 49),
+    ("u8, 129 values", np.uint8, 127, 255),
+    ("u8, 16 values", np.uint8, 3, 18),
+    ("i8, all", np.int8, -128, 127),
+    ("bool", np.bool_, 0, 1),
+)
+INTEGER_RANGE_IDS = tuple(name for name, *_ in INTEGER_RANGES)
+
+
+def _integers_kernel(dtype: type) -> str:
+    """Return the name of the kernel that draws an element type."""
+    kind = np.dtype(dtype)
+    return "integers_bool" if kind.kind == "b" else f"integers_{kind.kind}{8 * kind.itemsize}"
+
+
+@pytest.mark.parametrize(("name", "dtype", "low", "high"), INTEGER_RANGES, ids=INTEGER_RANGE_IDS)
+def test_integers_stream_exact_10m(name: str, dtype: type, low: int, high: int) -> None:
+    """Verify 10M integers and the state after them, from both states of the cached half word.
+
+    Args:
+        name: Name of the range.
+        dtype: Element type.
+        low: Lowest value.
+        high: Highest value.
+    """
+    def draw(cached: bool) -> tuple[np.ndarray, dict]:
+        """Return the draw, one element longer than an even split of the stream, and the state."""
+        rng = _generator(STREAM_SEED, cached)
+        return rng.integers(low, high, STREAM_N + 1, dtype, endpoint=True), rng.bit_generator.state
+
+    for cached in (False, True):
+        hotkernels.uninstall()
+        expected, expected_state = draw(cached)
+        with hotkernels.enabled():
+            got, got_state = draw(cached)
+        assert got.dtype == expected.dtype
+        assert np.array_equal(got, expected)
+        assert got_state == expected_state
+        assert expected.min() >= low and expected.max() <= high
+
+
+@pytest.mark.parametrize(("name", "dtype", "low", "high"), INTEGER_RANGES, ids=INTEGER_RANGE_IDS)
+def test_integers_every_short_size(name: str, dtype: type, low: int, high: int) -> None:
+    """Verify every size up to a few steps of the loop, drawn one after another on one stream.
+
+    Each draw starts where the one before it left the cached half word, so the
+    sizes meet both states and rejections in every place of a step.
+
+    Args:
+        name: Name of the range.
+        dtype: Element type.
+        low: Lowest value.
+        high: Highest value.
+    """
+    def draw() -> list[tuple[bytes, dict]]:
+        """Return the bytes of every draw and the state after it."""
+        results = []
+        for seed in range(6):
+            rng = _generator(seed, seed % 2 == 1)
+            for n in (*range(1, 100), *range(250, 300), *range(510, 520)):
+                results.append((rng.integers(low, high, n, dtype, endpoint=True).tobytes(), rng.bit_generator.state))
+        return results
+
+    hotkernels.uninstall()
+    expected = draw()
+    with hotkernels.enabled():
+        assert draw() == expected
+
+
+def test_integers_calls_taken() -> None:
+    """Verify the kernel, the result and the state of each spelling of a served call."""
+    checks: list[Checked] = []
+    for name, dtype, low, high in INTEGER_RANGES:
+        kernel = _integers_kernel(dtype)
+        for n in (1, 2, 16, 255, 500):
+            checks.append((f"{name}, {n}", lambda rng, a=(low, high, n, dtype): rng.integers(*a, endpoint=True), kernel))
+        checks.append((f"{name}, half open", lambda rng, lo=low, hi=high, t=dtype: rng.integers(lo, hi + 1, 500, t), kernel))
+        checks.append((f"{name}, 3D", lambda rng, a=(low, high, (3, 5, 7), dtype): rng.integers(*a, endpoint=True), kernel))
+        checks.append((f"{name}, size=()", lambda rng, a=(low, high, (), dtype): rng.integers(*a, endpoint=True), kernel))
+        checks.append((f"{name}, no size", lambda rng, a=(low, high, None, dtype): rng.integers(*a, endpoint=True), kernel))
+    checks += [
+        ("one bound", lambda rng: rng.integers(10, size=5), "integers_i64"),
+        ("high=None", lambda rng: rng.integers(10, None), "integers_i64"),
+        ("keywords", lambda rng: rng.integers(dtype=np.int16, endpoint=True, size=5, low=-3, high=3), "integers_i16"),
+        ("NumPy bounds", lambda rng: rng.integers(np.int8(-3), np.uint64(2**63 - 1), 5), "integers_i64"),
+        ("NumPy bounds, uint64", lambda rng: rng.integers(np.uint8(3), np.uint64(2**64 - 1), 5, np.uint64), "integers_u64"),
+        ("dtype=int, no size", lambda rng: rng.integers(10, dtype=int), "integers_i64"),
+        ("dtype=int, no size, negative", lambda rng: rng.integers(-(2**63), 0, dtype=int), "integers_i64"),
+        ("dtype=bool, no size", lambda rng: rng.integers(2, dtype=bool), "integers_bool"),
+        ("dtype='bool', no size", lambda rng: rng.integers(2, dtype="bool"), "integers_bool"),
+        ("dtype='u2'", lambda rng: rng.integers(9, size=5, dtype="u2"), "integers_u16"),
+        ("dtype=np.longlong", lambda rng: rng.integers(9, size=5, dtype=np.longlong), "integers_i64"),
+        ("dtype is a descriptor", lambda rng: rng.integers(9, size=5, dtype=np.dtype(np.uint32)), "integers_u32"),
+    ]
+    _check_calls(checks)
+
+
+class _IntSubclass(int):
+    """An int subclass, which the hook does not read as a bound."""
+
+
+# Calls of `integers` the hook leaves to NumPy, by what makes them different.
+INTEGERS_LEFT: dict[str, Callable[[np.random.Generator], object]] = {
+    "one value": lambda rng: rng.integers(5, 6, size=500),
+    "one value, endpoint": lambda rng: rng.integers(5, 5, size=500, endpoint=True),
+    "one value, no size": lambda rng: rng.integers(1),
+    "no values": lambda rng: rng.integers(5, 5, size=500),
+    "no values, no size": lambda rng: rng.integers(0),
+    "high < low": lambda rng: rng.integers(5, 4, size=500),
+    "low out of bounds": lambda rng: rng.integers(-1, 5, size=500, dtype=np.uint8),
+    "high out of bounds": lambda rng: rng.integers(0, 257, size=500, dtype=np.uint8),
+    "high out of bounds, endpoint": lambda rng: rng.integers(0, 256, size=500, dtype=np.uint8, endpoint=True),
+    "high out of bounds, int64": lambda rng: rng.integers(0, 2**63 + 1, size=500),
+    "high out of bounds, uint64": lambda rng: rng.integers(0, 2**64 + 1, size=500, dtype=np.uint64),
+    "low out of bounds, int64": lambda rng: rng.integers(-(2**63) - 1, 0, size=500),
+    "high out of bounds, bool": lambda rng: rng.integers(0, 3, size=500, dtype=bool),
+    "bounds of 70 bits": lambda rng: rng.integers(-(2**70), 2**70, size=500),
+    "array of lows": lambda rng: rng.integers(np.arange(500), 1000),
+    "array of highs and a size": lambda rng: rng.integers(0, [3, 4], size=(250, 2)),
+    "0-d array": lambda rng: rng.integers(np.array(10), size=500),
+    "float bound": lambda rng: rng.integers(0, 10.7, size=500),
+    "np.float64 bound": lambda rng: rng.integers(np.float64(10), size=500),
+    "bool bound": lambda rng: rng.integers(False, 10, size=500),
+    "np.bool bound": lambda rng: rng.integers(np.bool_(False), 10, size=500),
+    "int subclass bound": lambda rng: rng.integers(_IntSubclass(10), size=500),
+    "low=None": lambda rng: rng.integers(None, 10, size=500),
+    "str bound": lambda rng: rng.integers("ten", size=500),
+    "nan bound": lambda rng: rng.integers(0, float("nan"), size=500),
+    "dtype=None": lambda rng: rng.integers(10, size=500, dtype=None),
+    "dtype=float": lambda rng: rng.integers(10, size=500, dtype=float),
+    "dtype, other byte order": lambda rng: rng.integers(10, size=500, dtype=">i8"),
+    "dtype, a less usual name": lambda rng: rng.integers(10, size=500, dtype="long"),
+    "dtype=np.integer": lambda rng: rng.integers(10, size=500, dtype=np.integer),
+    "dtype=object": lambda rng: rng.integers(10, size=500, dtype=object),
+    "endpoint=1": lambda rng: rng.integers(10, size=500, endpoint=1),
+    "endpoint=None": lambda rng: rng.integers(10, size=500, endpoint=None),
+    "endpoint is an array": lambda rng: rng.integers(10, size=500, endpoint=np.ones(2)),
+    "size=0": lambda rng: rng.integers(10, size=0),
+    "size=(3, 0)": lambda rng: rng.integers(10, size=(3, 0)),
+    "size=-1": lambda rng: rng.integers(10, size=-1),
+    "size=(-2, -200)": lambda rng: rng.integers(10, size=(-2, -200)),
+    "size is a list": lambda rng: rng.integers(10, size=[20, 20]),
+    "size is a NumPy integer": lambda rng: rng.integers(10, size=np.int64(500)),
+    "size is a float": lambda rng: rng.integers(10, size=500.0),
+    "size=True": lambda rng: rng.integers(10, size=True),
+    "size overflows": lambda rng: rng.integers(10, size=(2**32, 2**32)),
+    "no arguments": lambda rng: rng.integers(),
+    "out=": lambda rng: rng.integers(10, size=500, out=np.empty(500, np.int64)),
+    "too many arguments": lambda rng: rng.integers(0, 10, 500, np.int64, False, 1),
+    "argument given twice": lambda rng: rng.integers(10, 20, high=30),
+}
+
+
+def test_integers_calls_left_to_numpy() -> None:
+    """Verify each declined form of `integers` gives NumPy's own result or error, and its state."""
+    _check_calls([(name, call, None) for name, call in INTEGERS_LEFT.items()])
+
+
+def test_integers_too_large_to_allocate() -> None:
+    """Verify a size no memory holds raises NumPy's error and leaves the state alone."""
+    call = (lambda rng: rng.integers(10, size=2**58), lambda rng: rng.integers(10, size=2**62))
+    _check_calls([(f"{index}", item, None) for index, item in enumerate(call)])
+
+
+@pytest.mark.parametrize("name", ("PCG64DXSM", "MT19937", "SFC64", "Philox"))
+def test_integers_on_other_bit_generators(name: str) -> None:
+    """Verify `integers` on every other bit generator is NumPy's.
+
+    Args:
+        name: Class of `numpy.random`.
+    """
+    def draw() -> list[bytes]:
+        """Return the bytes of draws of each unit, and of a scalar."""
+        rng = np.random.Generator(getattr(np.random, name)(STREAM_SEED))
+        draws = [rng.integers(low, high, 300, dtype, endpoint=True) for _, dtype, low, high in INTEGER_RANGES]
+        return [array.tobytes() for array in (*draws, rng.integers(10))]
+
+    hotkernels.uninstall()
+    expected = draw()
+    with hotkernels.enabled():
+        assert draw() == expected
+        counts = {row.name: row.calls for row in hotkernels.report().kernels}
+    assert not any(counts[kernel] for kernel in KERNELS)
+
+
+def test_choice_through_its_inner_calls() -> None:
+    """Verify what `choice` draws, and which hook serves the call it makes inside NumPy.
+
+    `choice` has no hook. With replacement it calls `self.integers`, or
+    `self.random` when `p` is given. Without replacement and without `p` it draws
+    in a loop of its own, which nothing serves.
+    """
+    items = np.arange(1000) * 1.5
+    table = np.arange(3000.0).reshape(1000, 3)
+    weights = np.arange(1.0, 1001.0) / 500500.0
+    _check_calls([
+        ("one index", lambda rng: rng.choice(1000), "integers_i64"),
+        ("one element", lambda rng: rng.choice(items), "integers_i64"),
+        ("one of a list", lambda rng: rng.choice(["a", "b", "c"]), "integers_i64"),
+        ("three indices", lambda rng: rng.choice(1000, 3), "integers_i64"),
+        ("indices", lambda rng: rng.choice(1000, 5000), "integers_i64"),
+        ("indices, 2D", lambda rng: rng.choice(1000, (50, 41)), "integers_i64"),
+        ("indices, shuffle=False", lambda rng: rng.choice(1000, 5000, shuffle=False), "integers_i64"),
+        ("more than 2**32 indices to choose from", lambda rng: rng.choice(2**40, 5000), "integers_i64"),
+        ("elements", lambda rng: rng.choice(items, 5000), "integers_i64"),
+        ("rows", lambda rng: rng.choice(table, 5000), "integers_i64"),
+        ("columns", lambda rng: rng.choice(table, 50, axis=1), "integers_i64"),
+        ("one index to choose from", lambda rng: rng.choice(1, 500), None),
+        ("weighted", lambda rng: rng.choice(1000, 5000, p=weights), "random_f64"),
+        ("weighted, short", lambda rng: rng.choice(1000, 5, p=weights), None),
+        # Here NumPy gives `random` a size of type np.int64, which the hook does not read.
+        ("weighted, without replacement", lambda rng: rng.choice(1000, 300, replace=False, p=weights), None),
+        ("without replacement, a hash set", lambda rng: rng.choice(1000, 500, replace=False), None),
+        ("without replacement, swaps", lambda rng: rng.choice(20_000, 5000, replace=False), None),
+        ("empty population", lambda rng: rng.choice(0, 5), None),
+        ("size=0", lambda rng: rng.choice(1000, 0), None),
+        ("bytes", lambda rng: rng.bytes(1001), "integers_u32"),
+    ])
+
+
 def test_bound_methods_captured_before_install() -> None:
     """Verify bound methods captured before `install()` still route to hooks."""
     hotkernels.uninstall()
@@ -483,6 +749,7 @@ def test_bound_methods_captured_before_install() -> None:
     ref_u = rng_ref.uniform(UNIFORM_LOW, UNIFORM_HIGH, 512)
     ref_e = rng_ref.standard_exponential(512)
     ref_x = rng_ref.exponential(EXPONENTIAL_SCALE, 512)
+    ref_i = rng_ref.integers(0, 10, 512)
 
     rng_hk = np.random.default_rng(STREAM_SEED)
     bound_r = rng_hk.random
@@ -491,6 +758,7 @@ def test_bound_methods_captured_before_install() -> None:
     bound_u = rng_hk.uniform
     bound_e = rng_hk.standard_exponential
     bound_x = rng_hk.exponential
+    bound_i = rng_hk.integers
 
     with hotkernels.enabled():
         got_r = bound_r(512)
@@ -499,6 +767,7 @@ def test_bound_methods_captured_before_install() -> None:
         got_u = bound_u(UNIFORM_LOW, UNIFORM_HIGH, 512)
         got_e = bound_e(512)
         got_x = bound_x(EXPONENTIAL_SCALE, 512)
+        got_i = bound_i(0, 10, 512)
         rep = hotkernels.report()
 
     assert np.array_equal(_bits(got_r), _bits(ref_r))
@@ -507,6 +776,7 @@ def test_bound_methods_captured_before_install() -> None:
     assert np.array_equal(_bits(got_u), _bits(ref_u))
     assert np.array_equal(_bits(got_e), _bits(ref_e))
     assert np.array_equal(_bits(got_x), _bits(ref_x))
+    assert np.array_equal(got_i, ref_i)
     counts = {row.name: row.calls for row in rep.kernels}
     assert counts["random_f64"] >= 1
     assert counts["normal_f64"] >= 1
@@ -514,6 +784,7 @@ def test_bound_methods_captured_before_install() -> None:
     assert counts["uniform_f64"] >= 1
     assert counts["standard_exponential_f64"] >= 1
     assert counts["exponential_f64"] >= 1
+    assert counts["integers_i64"] >= 1
 
 
 # One draw of each hooked method that a loop serves.
@@ -527,6 +798,9 @@ SERVED_DRAWS: dict[str, Callable[[np.random.Generator], object]] = {
     "standard_exponential": lambda rng: rng.standard_exponential(MIN_N),
     "standard_exponential_f32": lambda rng: rng.standard_exponential(MIN_N, dtype=np.float32),
     "exponential": lambda rng: rng.exponential(2.5, MIN_N),
+    "integers": lambda rng: rng.integers(0, 10, MIN_N),
+    "integers_one": lambda rng: rng.integers(10**9),
+    "choice": lambda rng: rng.choice(1000, MIN_N),
 }
 
 
@@ -652,7 +926,7 @@ def test_multithreaded_shared_generator() -> None:
     def worker(idx: int) -> bool:
         """Issue interleaved draws of every hooked method."""
         for step in range(THREAD_REPS):
-            choice = (idx + step) % 8
+            choice = (idx + step) % 10
             if choice == 0:
                 arr = rng.random(THREAD_DRAW_SIZE)
             elif choice == 1:
@@ -667,6 +941,10 @@ def test_multithreaded_shared_generator() -> None:
                 arr = rng.standard_exponential(THREAD_DRAW_SIZE + 1, dtype=np.float32)
             elif choice == 6:
                 arr = rng.exponential(2.0, THREAD_DRAW_SIZE)
+            elif choice == 7:
+                arr = rng.integers(-5, 5, THREAD_DRAW_SIZE + 1, dtype=np.int8)
+            elif choice == 8:
+                arr = np.array([rng.integers(10) for _ in range(20)])
             else:
                 arr = rng.standard_normal(THREAD_DRAW_SIZE)
             if not np.all(np.isfinite(arr)):

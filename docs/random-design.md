@@ -48,7 +48,7 @@ Three frozen details are required for bit-for-bit equality across platforms:
 
    A 50-digit exact recurrence with $r = 3.654152885361009$ matches only 42 of 255 entries in `wi_double` (maximum relative difference $1.82 \times 10^{-14}$ at `i = 1`), so `ziggurat_tables.h` embeds the frozen BSD-3 / NCSA-licensed tables with attribution to Kevin Sheppard (`Copyright (c) 2019`).
 2. **Tail sign bit quirk.** On tail draws (`idx == 0`), NumPy tests bit **17** (`u & 0x20000`) for the sign instead of bit 8 (`u & 0x100`). Matching `(u & 0x20000ULL) << 46` is mandatory for bit-exactness on tail values (`|x| > 3.654152885361009`).
-3. **Wedge FMA matching.** NumPy's macOS ARM64 wheel emits `fmadd` for `(fi[idx - 1] - fi[idx]) * u + fi[idx]`, while its Linux x86-64 wheel emits unfused SSE2 `mulsd` + `addsd`. `hook_random.c` uses `fma()` on ARM64 and compiles `standard_normal_pcg64_f64` with `__attribute__((target("avx2,bmi2")))` (no `fma`) on x86-64 so both architectures match NumPy's rounding behavior.
+3. **Wedge FMA matching.** NumPy's macOS ARM64 wheel emits `fmadd` for `(fi[idx - 1] - fi[idx]) * u + fi[idx]`, while its Linux x86-64 wheel emits unfused SSE2 `mulsd` + `addsd`. `hook_random.c` uses `fma()` on ARM64 and compiles `standard_normal_pcg64_f64` with `__attribute__((target("avx2,bmi2,popcnt")))` (no `fma`) on x86-64 so both architectures match NumPy's rounding behavior.
 
 ## Hook safety and `BitGenerator` invariants
 
@@ -253,7 +253,7 @@ There are no x86-64 timings: the native machine could not be reached. The x86-64
 | 64 | 1.58 → 0.34 | 4.6x | 0.69 → 0.34 | 2.0x | 0.74 → 0.34 | 2.2x |
 | 255 | 2.48 → 0.52 | 4.8x | 1.12 → 0.42 | 2.7x | 1.61 → 0.52 | 3.1x |
 
-At one element the gain is NumPy's own call path, which for `uniform` makes two arrays of the bounds and calls `np.isfinite` before it draws. The threshold stays at 256 elements, the value of every other random hook (`UNIFORM_MIN_N`, and `RANDOM_MIN_N` for both element types): that is the smallest size the hooks have been timed at on both architectures, and lowering it for all of them needs timings on x86-64 first.
+At one element the gain is NumPy's own call path, which for `uniform` makes two arrays of the bounds and calls `np.isfinite` before it draws. The threshold stays at 256 elements, the value of every other hook on floating-point draws (`UNIFORM_MIN_N`, and `RANDOM_MIN_N` for both element types): that is the smallest size the hooks have been timed at on both architectures, and lowering it for all of them needs timings on x86-64 first.
 
 ### How it was checked
 
@@ -302,7 +302,7 @@ The tables come from `numpy/random/lib/libnpyrandom.a` of NumPy 2.5.5, and agree
 
 - **`standard_exponential`** takes what `standard_normal` takes for `size`, `dtype` and `out`. `method` must be absent or the string `"zig"`. NumPy treats every other value as `"inv"`, the inverse of the distribution function, and those calls stay with NumPy: each element is one `log1p`, and a vector `log1p` with the same bits as the system's does not exist here.
 - **`exponential`** takes `scale` as `normal` takes its scale: a Python `float` or `int`, or `np.float64`, `np.float32`, `np.int64` or `np.int32`, finite and without a sign bit. Arrays of scales stay with NumPy.
-- The generator must be an exact `Generator` on an exact `PCG64`, and the draw must have at least 256 elements, as for the other random hooks.
+- The generator must be an exact `Generator` on an exact `PCG64`, and the draw must have at least 256 elements, as for the other hooks on floating-point draws.
 
 ### A rejection takes a fixed number of words
 
@@ -385,7 +385,7 @@ Native functions on an Apple M1 Pro, in nanoseconds per element, best of 300 rou
 
 `standard_normal` on `float32` was 2.33x to 2.42x faster than NumPy with the loop before this one. The exponential draw on `float32` gains the least of these, and at 2.4x it is still worth its loop.
 
-There are no x86-64 timings, because the native machine could not be reached. The threshold is 256 elements, as for every other random hook (`STANDARD_EXPONENTIAL_MIN_N`, `EXPONENTIAL_MIN_N`), for the reason given for [`uniform`](#results-on-arm64).
+There are no x86-64 timings, because the native machine could not be reached. The threshold is 256 elements, as for every other hook on floating-point draws (`STANDARD_EXPONENTIAL_MIN_N`, `EXPONENTIAL_MIN_N`), for the reason given for [`uniform`](#results-on-arm64).
 
 ### How the exponential draws were checked
 
@@ -393,6 +393,165 @@ There are no x86-64 timings, because the native machine could not be reached. Th
 - **Through NumPy.** `delivery check --only standard_exponential` and `--only exponential` compare the result, the state after it and the draws that follow. `tests/test_random_hooks.py` adds draws of 10,000,000 elements, which reach the tail thousands of times, every length from 254 to 273, 1,600 short chained draws of each kind, `out=` in both orders, and each form of argument that goes to NumPy.
 - **The tables.** A test reads every table from `ziggurat_tables.h`, checks its digest, and finds its bytes in the `libnpyrandom.a` of the NumPy that is installed.
 - **On x86-64.** The machine used runs no x86-64 code. The AVX2 branches were run there with scalar functions in place of the intrinsics, and the compiled assembly holds no fused multiply-add. The compiled AVX2 code itself runs in the Linux jobs of CI, which make the comparisons through NumPy.
+
+## `integers`, and what `choice` gets from it
+
+`Generator.integers(low, high, size, dtype, endpoint)` with scalar bounds runs on the same four lanes, for all nine element types that NumPy draws: `int64`, `int32`, `int16`, `int8`, the four unsigned types, and `bool` (kernels `integers_i64` to `integers_bool`). It is part of [issue 643](https://github.com/sofeikov/hotkernels/issues/643). `Generator.choice` has no hook of its own. With replacement it calls `integers` or `random` itself, so it gets faster through those hooks.
+
+### What NumPy computes
+
+NumPy makes both bounds Python integers and subtracts 1 from `high` unless `endpoint=True`. It then draws from the closed interval from `low` to `low + rng`, where `rng = high - low` [[6]](#ref-6). The element type and `rng` decide which part of the stream supplies the draws [[5]](#ref-5):
+
+| Element type | `rng` | One unit of the stream | Value |
+|---|---|---|---|
+| Any | 0 | None is used | `low` |
+| 64-bit | Below 2^32 - 1 | `next_uint32` | Lemire's method |
+| 64-bit | 2^32 - 1 | `next_uint32` | `low + u` |
+| 64-bit | Above that, below 2^64 - 1 | `next_uint64` | Lemire's method |
+| 64-bit | 2^64 - 1 | `next_uint64` | `low + u`, modulo 2^64 |
+| 32-bit | Below 2^32 - 1, or equal to it | `next_uint32` | Lemire's method, or `low + u` |
+| 16-bit, 8-bit | Below the type's full range, or equal to it | A half or a quarter of a `next_uint32`, lowest part first | Lemire's method, or `low + u` |
+| `bool` | 1 | One bit of a `next_uint32`, lowest first | The bit |
+
+Lemire's method [[7]](#ref-7) turns a unit `u` of `b` bits into a number below $R = rng + 1$ with one multiplication:
+
+$$
+m = u R, \qquad \text{accept if } m \bmod 2^b \ge T, \qquad T = 2^b \bmod R, \qquad \text{value} = low + \lfloor m / 2^b \rfloor
+$$
+
+A rejected unit is dropped, and the next one is tried. For example, `integers(0, 10, dtype=np.uint8)` has $R = 10$ and $T = 256 \bmod 10 = 6$. The unit 77 gives $m = 770 = 3 \cdot 256 + 2$. Since $2 < 6$, it is rejected. The unit 78 gives $m = 780 = 3 \cdot 256 + 12$, which is the value 3.
+
+### A rejection only closes a gap
+
+In the Ziggurat draws a rejection uses extra words, and the lanes have to start again behind them. Here it does not. NumPy takes **the next unit of the same stream**, so the output is the accepted units in order, with nothing between them:
+
+```
+units      u0  u1  u2  u3  u4  u5  u6  u7
+accepted   yes yes no  yes yes yes no  yes
+output     v0  v1  v3  v4  v5  v7
+```
+
+So the loop never moves its lanes. Each step does the same work whatever is rejected:
+
+1. Take four words from the lanes: 4, 8, 16 or 32 units.
+2. Multiply them all, and compare the low halves with `T`.
+3. Move the accepted values to the front with a table lookup and a byte shuffle, and store the whole vector.
+4. Move the output on by the number accepted.
+
+The next step overwrites what step 3 stored behind the accepted values. A step only starts when all its units fit in the output, so nothing is written past the end. The last elements are drawn one unit at a time.
+
+When rejections are rare, a test that finds none skips step 3. When more than about one step in 32 has a rejection, the processor starts to guess that test wrong, and the loop then always does step 3. `T` and the number of units in a step decide this before the loop starts.
+
+The 64-bit method needs the high half of a 128-bit product, which neither NEON nor AVX2 has. It multiplies one lane at a time and moves the output on by `m mod 2^64 >= T`, without a branch.
+
+### The state after the call
+
+- **The cached half word.** The 32-bit stream starts with the half word in `uinteger` if `has_uint32` is set. That is one unit of 32 bits, two of 16, four of 8 or 32 of one bit. The loop takes it first and then has whole words. The 64-bit stream does not touch the two fields.
+- **`uinteger` after whole words** is the high half of the last word, with `has_uint32 = 0`, as for [`random` on `float32`](#what-numpy-computes).
+- **What is left of a 32-bit unit is dropped.** NumPy's buffer of 16-bit, 8-bit and one-bit pieces belongs to one call. `integers(0, 10, size=3, dtype=np.uint8)` uses three quarters of a unit, and the next call starts with a new one.
+- **`rng = 0` draws nothing.** NumPy fills the array with `low`, and the state stays as it is. The hook leaves these calls to NumPy.
+
+### Which calls are taken
+
+- **Bounds:** a Python `int` or a NumPy integer scalar for each. `high` may be absent or `None`, as in `integers(10)`. Everything else that NumPy accepts goes to NumPy: arrays and sequences, which it broadcasts, zero-dimensional arrays, floats, which it truncates, and `bool`.
+- **Bounds NumPy raises on** go to NumPy: outside the element type, or `low > high`.
+- **`dtype`:** absent, `int`, `bool`, a NumPy integer or boolean type, a native descriptor of one, or its usual name, such as `"int32"` or `"i4"`. `dtype=None` means `float64` to NumPy, which raises, so it is not the same as leaving it out.
+- **`endpoint`:** absent, `True` or `False`.
+- **`size`:** an `int` or a tuple of them, with **at least one element**, or no size.
+- The generator must be an exact `Generator` on an exact `PCG64`, as for the other random hooks.
+
+**There is no minimum of 256 elements.** NumPy calls `np.prod(size)` before it draws, in Python, so `rng.integers(0, 10, size=1)` takes about 2.3 µs, against about 0.5 µs for `rng.random(1)`. The hook replaces this work and not only the loop. The gain at one element therefore does not depend on the processor's vector unit, and the threshold does not have to wait for timings on x86-64 as it does for [`uniform`](#results-on-arm64).
+
+**A call without a size is served too.** `rng.integers(10)` in a Python loop is common, and most of its time also goes to the bounds, which NumPy turns into two arrays and back. The hook draws one unit and returns what NumPy returns: a NumPy scalar, or a Python `int` or `bool` when `dtype` is the type `int` or `bool` itself. It keeps the interpreter lock, since releasing it costs more than the draw.
+
+### `choice`
+
+| Call | What NumPy does | Served by |
+|---|---|---|
+| `choice(a, size)` | `self.integers(0, n, size=size, dtype=np.int64)`, then `a.take` if `a` is an array | The `integers` hook, and the hooks of `take` |
+| `choice(a)` | The same with `size=()` | The `integers` hook |
+| `choice(a, size, p=p)` | `self.random(size)`, `p.cumsum()`, `searchsorted` | The hooks of `random`, for 256 elements or more, and of `searchsorted`. `np.cumsum` on `float64` has only an inexact kernel, which the default `install()` leaves out |
+| `choice(a, size, replace=False, p=p)` | `self.random`, `np.cumsum`, `searchsorted` and `np.unique`, again until nothing is missing | The hooks of `searchsorted` and `unique`. The size it gives `random` is an `np.int64`, which the random hooks do not read |
+| `choice(a, size, replace=False)` | A loop in C that draws one index at a time and keeps a hash set or swaps | Nothing |
+
+These inner calls go through the same vectorcall pointers as a call from Python, which is why the hooks see them. `Generator.bytes` calls `integers` in the same way.
+
+The last row stays with NumPy. A prototype wrote both of its algorithms anew in C with the draws of the loop above. It gave NumPy's indices and gained 1.14x at 256 of 512 elements, 1.22x at 4,096 of 8,192 and 1.55x at 1,048,576 of 2,097,152. The hash set and the swaps take most of the time, and the draws do not.
+
+### Where the code is
+
+The state of `PCG64`, its output function and the four lanes moved from `hook_random.c` to `pcg64.h`, unchanged. The integer loops are in `random_integers.h`. Neither file knows of Python, so both compile into a harness without it. A **plan** holds what is worked out once per call: the kind of unit, `low`, `R`, `T`, and whether step 3 always runs. The two shuffle tables, 2 KB and 256 bytes, are computed when the hook is installed. `try_integers` in `hook_random.c` reads the arguments and uses `serve_draw` for arrays, like the other methods.
+
+### Results of `integers`
+
+`uv run delivery time --only integers` on an Apple M1 Pro (Python 3.13.12, NumPy 2.5.5), at a load average of 8.0. NumPy and hotkernels are timed in turn in one process.
+
+| Call | 16 elements | 4,096 elements | 1,048,576 elements | At 1,048,576 |
+|---|---:|---:|---:|---:|
+| `rng.integers(0, 10, size=n)` | 7.92x | 5.36x | **5.36x** | 2.48 ms → 462 µs |
+| `rng.integers(0, 10**9, size=n)` | 7.57x | 8.39x | **8.47x** | 5.41 ms → 639 µs |
+| `rng.integers(0, 10**12, size=n)` | 7.63x | 3.81x | **3.68x** | 4.62 ms → 1.26 ms |
+| `rng.integers(2**64, size=n, dtype=uint64)` | 7.96x | 5.75x | **5.72x** | 4.63 ms → 809 µs |
+| `rng.integers(0, 10, size=n, dtype=int32)` | 6.86x | 5.20x | **5.21x** | 2.37 ms → 456 µs |
+| `rng.integers(2**32, size=n, dtype=uint32)` | 8.48x | 5.74x | **5.77x** | 2.37 ms → 411 µs |
+| `rng.integers(0, 1000, size=n, dtype=int16)` | 7.21x | 6.28x | **6.18x** | 1.89 ms → 306 µs |
+| `rng.integers(0, 1000, size=n, dtype=uint16)` | 7.94x | 6.30x | **6.12x** | 1.87 ms → 305 µs |
+| `rng.integers(-5, 5, size=n, dtype=int8)` | 7.28x | 7.96x | **8.59x** | 1.56 ms → 181 µs |
+| `rng.integers(0, 256, size=n, dtype=uint8)` | 8.14x | 9.07x | **9.55x** | 1.01 ms → 106 µs |
+| `rng.integers(0, 2, size=n, dtype=bool)` | 8.41x | 10.05x | **15.08x** | 433 µs → 28.7 µs |
+| `rng.choice(1000, size=n)` | 2.03x | 3.34x | **5.12x** | 2.40 ms → 469 µs |
+| `rng.choice(items, size=n)`, 1,000 `float64` items | 2.04x | 4.14x | **5.82x** | 4.75 ms → 817 µs |
+
+Calls that reach the hook and go to NumPy, `rng.integers(0, highs)` with an array of bounds, cost 1.4% more at 16 elements and 0.2% or less from 4,096.
+
+**Short draws**, in nanoseconds per call, at a load average of 6.0:
+
+| Call | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|
+| `rng.integers(10)` | 914 | 198 | 4.61x |
+| `rng.integers(0, 100, dtype=np.uint8)` | 1,276 | 233 | 5.47x |
+| `rng.integers(0, 10, size=1)` | 2,322 | 309 | 7.51x |
+| `rng.integers(0, 10, size=64)` | 2,399 | 332 | 7.21x |
+| `rng.integers(0, 10, size=255)` | 2,912 | 446 | 6.53x |
+| `rng.choice(1000)` | 3,190 | 646 | 4.94x |
+| `rng.choice(1000, 1)` | 4,061 | 2,059 | 1.97x |
+
+**The loops alone**, as native functions on 1,048,576 elements, in nanoseconds per element, at a load average of 23. "One at a time" draws one unit after another with this C, and the last column has the four lanes and the packing. NumPy's column is the function of its own `libnpyrandom.a`.
+
+| Element type and range | NumPy | One at a time | Vector loop |
+|---|---:|---:|---:|
+| `int64`, 10 values | 2.27 | 1.26 | **0.41** |
+| `int64`, 10^9 values | 4.95 | 1.35 | **0.61** |
+| `int64`, 3 · 10^9 values | 9.55 | 1.82 | **0.82** |
+| `int64`, 10^12 values | 4.35 | 1.84 | **1.27** |
+| `int64`, 3 · 2^62 + 1 values | 11.21 | 2.47 | **1.69** |
+| `int64`, all values | 4.29 | 1.68 | **0.77** |
+| `int16`, 1,000 values | 1.78 | 0.94 | **0.28** |
+| `int16`, 30,000 values | 6.15 | 1.03 | **0.30** |
+| `uint8`, 100 values | 6.11 | 1.10 | **0.22** |
+| `uint8`, all values | 0.96 | 0.52 | **0.10** |
+| `bool` | 0.42 | 0.41 | **0.03** |
+
+NumPy's time depends on how often it rejects, since each rejection is a branch that the processor may guess wrong. Where rejections are common, the vector loop has no such branch.
+
+**Choosing how to pack before the loop starts is worth it both ways.** With the test for "no rejection" always made, 10^9 values take 1.43 ns per element instead of 0.61, and ten `uint8` values 0.43 instead of 0.17. With step 3 always done, ten `int64` values take 0.56 ns instead of 0.41.
+
+There are no x86-64 timings, because the native machine could not be reached.
+
+### How the integers were checked
+
+- **As C functions.** The loops were compiled on their own and compared with calls of the installed NumPy, values and state: 147,476 calls and 254 million elements, with ranges that reject from never to nearly half of the units, and both states of the cached half word. NumPy 2.3.0 and 2.4.6 gave the same on 36,173 calls each. Builds with AddressSanitizer and UndefinedBehaviorSanitizer passed on 66,000 fills of exactly sized buffers. The portable C, which stands in where neither NEON nor AVX2 is available, gave NumPy's values and state on 36,173 calls.
+- **Through NumPy.** `delivery check --only integers` compares the result, the state after it and the draws that follow. `tests/test_random_hooks.py` adds draws of 10,000,001 elements for 21 ranges, every length from 1 to 99 and around 256 and 512, chains that mix all the hooked draws, and each form of argument that goes to NumPy, with its result or error.
+- **`choice`.** The tests name the kernel that serves each spelling, or that none does, and compare the elements and the state.
+- **On x86-64.** The machine used runs no x86-64 code. The AVX2 steps were run there with scalar functions in place of the intrinsics, and the compiled assembly holds no fused multiply-add. The compiled AVX2 code itself runs in the Linux jobs of CI, which make the comparisons through NumPy.
+
+### What was left out of `integers`
+
+- **A hook for `choice`.** It would save the Python work around the draw, which is most of the 2 µs left at small sizes. It would also have to copy how `choice` reads `a`, `p`, `axis` and `shuffle`, for each NumPy version. The inner calls give the gain on long draws without any of that.
+- **Ranges of one value.** NumPy draws nothing for them and fills an array. No loop here would be faster.
+- **Float bounds**, such as `integers(0, 1e6)`. NumPy accepts them, so the result is right, but it takes NumPy's time. `start.md` tells users to write integers.
+- **Arrays of bounds**, for the reason given for [`uniform`](#considered-and-left-out).
+- **Splitting one draw over cores by its number of elements.** It works where nothing is rejected: whole element types, ranges of a power of two, and `bool`. For other ranges the place of element `i` in the stream depends on every rejection before it.
 
 ## References
 
@@ -409,7 +568,10 @@ Documents the double-precision 256-layer Ziggurat formulation and table construc
 Establishes NumPy's stream-compatibility guarantee for `Generator` and `PCG64`.
 
 <a id="ref-5"></a>5. NumPy developers (2026). `numpy/random/src/distributions/distributions.c`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/src/distributions/distributions.c>.
-The C expressions of `random_uniform` and `next_float`, which the fills reproduce bit for bit.
+The C expressions of `random_uniform` and `next_float`, and the bounded integers of the `random_bounded_*_fill` functions, which the fills reproduce bit for bit.
 
 <a id="ref-6"></a>6. NumPy developers (2026). `numpy/random/_generator.pyx`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/_generator.pyx>.
-`Generator.uniform`: how the range is computed and which bounds raise, with the checks themselves in `_common.pyx` beside it.
+`Generator.uniform`: how the range is computed and which bounds raise, with the checks themselves in `_common.pyx` beside it. `Generator.integers` and `Generator.choice`: which function draws, with the bounds of `integers` handled in `_bounded_integers.pyx.in`.
+
+<a id="ref-7"></a>7. Daniel Lemire (2019). Fast Random Integer Generation in an Interval. *ACM Transactions on Modeling and Computer Simulation*, 29(1), 1–12. <https://doi.org/10.1145/3230636>.
+The multiplication with rejection that NumPy uses for bounded integers, and why its result has no bias.

@@ -153,6 +153,7 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `rng.uniform(low, high, size)` | function (`hook_random.c`) | A loop of the binding's, `uniform_f64`: 4-way jump-ahead PCG64 uniform + affine transform, exact bit stream and state |
 | `rng.standard_exponential(size)` | function (`hook_random.c`) | Loops of the binding's, `standard_exponential_f64` and `standard_exponential_f32`: 4-way jump-ahead PCG64 + SIMD exponential Ziggurat, exact bit stream and state |
 | `rng.exponential(scale, size)` | function (`hook_random.c`) | A loop of the binding's, `exponential_f64`: the same, times the scale, exact bit stream and state |
+| `rng.integers(low, high, size)`, and `rng.choice(a, size)` through it | function (`hook_random.c`) | Loops of the binding's, `integers_i64` to `integers_i8`, `integers_u64` to `integers_u8` and `integers_bool`: 4-way jump-ahead PCG64 + SIMD multiplication with rejection, NumPy's values and state |
 | `rng.random(size)` | function (`hook_random.c`) | Loops of the binding's, `random_f64` and `random_f32`: 4-way jump-ahead PCG64 uniform `[0, 1)`, exact bit stream and state |
 
 Which element types and arguments each one takes is in [the table of Get started]([[ root ]]start/#what-gets-faster), and with every condition the binding tests in [Which hook serves which kernel](https://github.com/sofeikov/hotkernels/blob/main/docs/delivery-design.md#which-hook-serves-which-kernel), in the design of the binding. Try it here. The figure below encodes the binding's rules: the hooks a call meets, the checks each one makes, and what serves it.
@@ -349,7 +350,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **780,030 calls over the 67 hooked NumPy operations, bottleneck's five functions and three of `scipy.special`** on ARM64, and 780,177 on x86-64, where two of the binding's short-array loops take larger arrays and are checked either side of their limits (96,734 over 15 when the first kernels were bound), and all agree. About an eighth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
+That is **781,432 calls over the 68 hooked NumPy operations, bottleneck's five functions and three of `scipy.special`** on ARM64, and 781,579 on x86-64, where two of the binding's short-array loops take larger arrays and are checked either side of their limits (96,734 over 15 when the first kernels were bound), and all agree. About an eighth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 

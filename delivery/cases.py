@@ -16916,10 +16916,28 @@ _UNIFORM_FMA_LOW = -2.718281828459045
 _UNIFORM_FMA_HIGH = 3.141592653589793
 # Scale for checking `Generator.exponential`: its products round.
 _EXPONENTIAL_SCALE = 2.718281828459045
+# Fewest elements `rng.integers` takes: any draw that is not empty (hook_random.c).
+INTEGERS_MIN_N = 1
+# Sizes checked for `rng.integers`, around the elements one step of its loops
+# makes: 4, 8, 16, 32 or 256.
+_INTEGERS_SIZES = (1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 34, 35, 36, 63, 64, 65, 255, 256, 257, 287, 288, 289,
+                   1000, 10_000, 100_000)
+# The element types `rng.integers` draws, by the name of their kernel.
+_INTEGERS_KERNELS = {
+    "integers_i64": np.int64, "integers_i32": np.int32, "integers_i16": np.int16, "integers_i8": np.int8,
+    "integers_u64": np.uint64, "integers_u32": np.uint32, "integers_u16": np.uint16, "integers_u8": np.uint8,
+    "integers_bool": np.bool_,
+}
+# The half word cached before a draw of `rng.integers` that starts from one.
+_CACHED_UINTEGER = 0xDEADBEEF
 
 
 class _GeneratorSubclass(np.random.Generator):
     """A Generator subclass, which the random hook must leave to NumPy."""
+
+
+class _IntSubclass(int):
+    """An int subclass, which the hook of `integers` does not read as a bound."""
 
 
 class _PCG64Subclass(np.random.PCG64):
@@ -17634,6 +17652,187 @@ def exponential_cases() -> Iterator[Case]:
                    lambda: (None,), lambda _, cls=cls: np.random.Generator(cls(SEED)).exponential(2.0, size=500), None)
 
 
+def _integers_with_state(seed: int, call: Callable[[np.random.Generator], object], cached: bool = False) -> tuple:
+    """Run `call` on a fresh PCG64 Generator without drawing integers around it.
+
+    `_random_with_state` draws `uint32` values itself, which the hook of `integers`
+    would count.
+
+    Args:
+        seed: Seed for `np.random.default_rng`.
+        call: Callable taking the Generator and returning the draw result.
+        cached: Whether the Generator starts with half a word cached.
+
+    Returns:
+        (result, bit_generator.state dict, trailing float32 and float64 normal
+        draws). The float32 ones start from the cached half word if there is one.
+    """
+    rng = np.random.default_rng(seed)
+    if cached:
+        rng.bit_generator.state = {**rng.bit_generator.state, "has_uint32": 1, "uinteger": _CACHED_UINTEGER}
+    result = call(rng)
+    state = rng.bit_generator.state
+    return result, state, rng.standard_normal(16, dtype=np.float32), rng.standard_normal(16)
+
+
+def _integer_ranges(dtype: type) -> dict[str, tuple[int, int]]:
+    """Return closed ranges of an integer type that reach each way NumPy draws it.
+
+    Args:
+        dtype: A NumPy integer type.
+
+    Returns:
+        (lowest, highest) by name. A range of `2**(b - 1) + 1` values rejects
+        nearly half of the units of `b` bits, and one of a power of two none.
+    """
+    info = np.iinfo(dtype)
+    low, high = int(info.min), int(info.max)
+    ranges = {
+        "ten values": (0, 9),
+        "two values": (high - 1, high),
+        "a power of two": (low, low + 63),
+        "most rejections": (low, low + 2 ** (info.bits - 1)),
+        "all but one": (low, high - 1),
+        "whole type": (low, high),
+    }
+    if info.bits == 64:
+        for name, span in (("2**31 + 1", 2**31 + 1), ("2**32 - 1", 2**32 - 1), ("2**32", 2**32), ("2**32 + 1", 2**32 + 1),
+                           ("10**12", 10**12)):
+            ranges[f"{name} values"] = (-5 if low < 0 else 5, (-5 if low < 0 else 5) + span - 1)
+    return ranges
+
+
+def integers_cases() -> Iterator[Case]:
+    """Yield stream-equality and decline cases for `Generator.integers`, and what `choice` sends it."""
+    op = "integers"
+
+    def case(label: str, call: Callable[[np.random.Generator], object], kernel: str | None,
+             seed: int = 0, cached: bool = False) -> Case:
+        """Return one case that compares the result and the state."""
+        return Case(op, label + (" with cached uint32" if cached else ""), lambda: (None,),
+                    lambda _: _integers_with_state(SEED + 800 + seed, call, cached), kernel)
+
+    for kernel, dtype in _INTEGERS_KERNELS.items():
+        name = np.dtype(dtype).name
+        if dtype is np.bool_:
+            ranges = {"both values": (0, 1)}
+        else:
+            ranges = _integer_ranges(dtype)
+        for index, n in enumerate(_INTEGERS_SIZES):
+            # Every size with one range of the type, and the other ranges in turn.
+            spans = list(ranges.values())
+            for low, high in dict.fromkeys((spans[0], spans[index % len(spans)])):
+                for cached in (False, True):
+                    yield case(f"rng.integers({low}, {high}, size={n}, dtype={name}, endpoint=True)",
+                               lambda r, lo=low, hi=high, n=n, t=dtype: r.integers(lo, hi, n, t, True),
+                               kernel if n >= INTEGERS_MIN_N else None, n, cached)
+        for label, (low, high) in ranges.items():
+            for cached in (False, True):
+                yield case(f"{label}, {name}, size=5000",
+                           lambda r, lo=low, hi=high, t=dtype: r.integers(lo, hi + 1, size=5000, dtype=t),
+                           kernel, 1, cached)
+                yield case(f"{label}, {name}, no size",
+                           lambda r, lo=low, hi=high, t=dtype: [r.integers(lo, hi + 1, dtype=t) for _ in range(9)],
+                           kernel, 2, cached)
+        yield case(f"3D odd (7, 9, 11), {name}", lambda r, t=dtype: r.integers(0, 2, (7, 9, 11), t), kernel, 3)
+        yield case(f"size=(), {name}", lambda r, t=dtype: r.integers(0, 2, (), t), kernel, 4)
+        yield case(f"chained odd and even sizes, {name}",
+                   lambda r, t=dtype: [r.integers(0, 2, k, t) for k in (257, 3, 512, 1, 33, 256, 2049)], kernel, 5, True)
+        # Declined on every type.
+        for label, call in (
+            ("one value", lambda r, t: r.integers(1, 2, size=500, dtype=t)),
+            ("one value, no size", lambda r, t: r.integers(1, dtype=t)),
+            ("size=0", lambda r, t: r.integers(0, 2, size=0, dtype=t)),
+            ("size=(4, 0)", lambda r, t: r.integers(0, 2, size=(4, 0), dtype=t)),
+            ("size is a list", lambda r, t: r.integers(0, 2, size=[20, 20], dtype=t)),
+            ("size is a NumPy integer", lambda r, t: r.integers(0, 2, size=np.int64(500), dtype=t)),
+            ("array of highs", lambda r, t: r.integers(0, np.full(500, 2), dtype=t)),
+            ("0-d array", lambda r, t: r.integers(np.array(0), 2, size=500, dtype=t)),
+            ("float bound", lambda r, t: r.integers(0, 2.0, size=500, dtype=t)),
+            ("bool bound", lambda r, t: r.integers(False, 2, size=500, dtype=t)),
+        ):
+            yield case(f"{label}, {name}", lambda r, c=call, t=dtype: c(r, t), None, 6, True)
+        bounds = (0, 1) if dtype is np.bool_ else (int(np.iinfo(dtype).min), int(np.iinfo(dtype).max))
+        for label, args in (
+            ("low out of bounds", (bounds[0] - 1, bounds[1])),
+            ("high out of bounds", (bounds[0], bounds[1] + 2)),
+            ("no values", (1, 1)),
+            ("high < low", (1, 0)),
+            ("far out of bounds", (-(2**70), 2**70)),
+        ):
+            yield Case(op, f"{label}, {name}", lambda: (None,),
+                       lambda _, a=args, t=dtype: np.random.default_rng(SEED).integers(*a, size=500, dtype=t), None)
+    # Spellings of the arguments.
+    for label, call in (
+        ("rng.integers(10)", lambda r: r.integers(10)),
+        ("rng.integers(10, size=500)", lambda r: r.integers(10, size=500)),
+        ("rng.integers(10, None, 500)", lambda r: r.integers(10, None, 500)),
+        ("all keywords", lambda r: r.integers(size=500, high=9, low=-9, endpoint=False, dtype=np.int64)),
+        ("NumPy integer bounds", lambda r: r.integers(np.int8(-3), np.uint64(9), size=500)),
+        ("unbound Generator.integers(rng, 10, size=500)", lambda r: np.random.Generator.integers(r, 10, size=500)),
+        ("functools.partial", lambda r: partial(r.integers, 0, 10)(500)),
+    ):
+        yield case(label, call, "integers_i64", 7)
+    for label, dt, kernel in (
+        ("int", int, "integers_i64"), ("bool", bool, "integers_bool"), ("'int64'", "int64", "integers_i64"),
+        ("'i4'", "i4", "integers_i32"), ("'uint8'", "uint8", "integers_u8"), ("'bool'", "bool", "integers_bool"),
+        ("np.longlong", np.longlong, "integers_i64"), ("np.ulonglong", np.ulonglong, "integers_u64"),
+        ("np.intp", np.intp, "integers_i64"), ("np.dtype('<i2')", np.dtype("<i2"), "integers_i16"),
+        ("None", None, None), ("float", float, None), ("np.float64", np.float64, None), ("'l'", "l", None),
+        ("'>i4'", ">i4", None), ("np.dtype('>i8')", np.dtype(">i8"), None), ("np.integer", np.integer, None),
+        ("object", object, None),
+    ):
+        yield Case(op, f"dtype={label}", lambda: (None,),
+                   lambda _, dt=dt: np.random.default_rng(SEED).integers(0, 2, size=500, dtype=dt), kernel)
+        yield Case(op, f"dtype={label}, no size", lambda: (None,),
+                   lambda _, dt=dt: np.random.default_rng(SEED).integers(0, 2, dtype=dt), kernel)
+    for label, call in (
+        ("endpoint=1", lambda r: r.integers(0, 9, 500, endpoint=1)),
+        ("endpoint=None", lambda r: r.integers(0, 9, 500, endpoint=None)),
+        ("endpoint=np.True_", lambda r: r.integers(0, 9, 500, endpoint=np.True_)),
+        ("lists of bounds", lambda r: r.integers([1, 2, 3], [[10], [20]])),
+        ("str bound", lambda r: r.integers("5", size=500)),
+        ("nan bound", lambda r: r.integers(0, float("nan"), size=500)),
+        ("int subclass bound", lambda r: r.integers(0, _IntSubclass(9), size=500)),
+        ("size=-1", lambda r: r.integers(9, size=-1)),
+        ("no arguments", lambda r: r.integers()),
+        ("unknown keyword out=", lambda r: r.integers(9, size=500, out=np.empty(500, np.int64))),
+        ("argument given twice", lambda r: r.integers(9, low=0)),
+    ):
+        yield Case(op, label, lambda: (None,), lambda _, c=call: c(np.random.default_rng(SEED)), None)
+    yield Case(op, "Generator subclass",
+               lambda: (None,), lambda _: _GeneratorSubclass(np.random.PCG64(SEED)).integers(9, size=500), None)
+    yield Case(op, "PCG64 subclass",
+               lambda: (None,), lambda _: np.random.Generator(_PCG64Subclass(SEED)).integers(9, size=500), None)
+    for name, cls in (("PCG64DXSM", np.random.PCG64DXSM), ("MT19937", np.random.MT19937),
+                      ("SFC64", np.random.SFC64), ("Philox", np.random.Philox)):
+        yield Case(op, f"BitGenerator {name}",
+                   lambda: (None,), lambda _, cls=cls: np.random.Generator(cls(SEED)).integers(9, size=500), None)
+    # `choice` and `bytes` have no hook. NumPy's own code calls `integers` in some
+    # of their forms.
+    items = np.arange(0.0, 1000.0)
+    weights = np.arange(1.0, 1001.0) / 500500.0
+    for label, call, kernel in (
+        ("rng.choice(1000)", lambda r: r.choice(1000), "integers_i64"),
+        ("rng.choice(1000, 500)", lambda r: r.choice(1000, 500), "integers_i64"),
+        ("rng.choice(1000, 3)", lambda r: r.choice(1000, 3), "integers_i64"),
+        ("rng.choice(1000, (20, 25))", lambda r: r.choice(1000, (20, 25)), "integers_i64"),
+        ("rng.choice(items)", lambda r: r.choice(items), "integers_i64"),
+        ("rng.choice(items, 500)", lambda r: r.choice(items, 500), "integers_i64"),
+        ("rng.choice(list, 500)", lambda r: r.choice(["a", "b", "c"], 500), "integers_i64"),
+        ("rng.choice(2D, 500, axis=1)", lambda r: r.choice(items.reshape(10, 100), 500, axis=1), "integers_i64"),
+        ("rng.choice(1, 500)", lambda r: r.choice(1, 500), None),
+        ("rng.choice(1000, 500, p=p)", lambda r: r.choice(1000, 500, p=weights), None),
+        ("rng.choice(1000, 500, replace=False)", lambda r: r.choice(1000, 500, replace=False), None),
+        ("rng.choice(20000, 5000, replace=False)", lambda r: r.choice(20000, 5000, replace=False), None),
+        ("rng.choice(1000, 500, replace=False, p=p)", lambda r: r.choice(1000, 500, replace=False, p=weights), None),
+        ("rng.bytes(1001)", lambda r: r.bytes(1001), "integers_u32"),
+        ("rng.permutation(1000)", lambda r: r.permutation(1000), None),
+    ):
+        for cached in (False, True):
+            yield case(label, call, kernel, 8, cached)
+
+
 # Every operation that has a hook, with its exact cases.
 OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "argmax": partial(argext_cases, "argmax"),
@@ -17687,6 +17886,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "uniform": uniform_cases,
     "standard_exponential": standard_exponential_cases,
     "exponential": exponential_cases,
+    "integers": integers_cases,
 }
 
 # Operations that have kernels which are not bit-identical to NumPy, with the

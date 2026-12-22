@@ -186,9 +186,12 @@ typedef enum {
     HK_ARGSORT_DATETIME, HK_ARGSORT_TIMEDELTA, HK_ARGSORT_DEFAULT_DATETIME, HK_ARGSORT_DEFAULT_TIMEDELTA,
     // numpy.random.Generator.standard_normal (float64/float32), normal (float64),
     // random (float64/float32), uniform (float64), standard_exponential
-    // (float64/float32), and exponential (float64) on PCG64 (hook_random.c).
+    // (float64/float32), exponential (float64), and integers on PCG64
+    // (hook_random.c).
     HK_STANDARD_NORMAL_F64, HK_STANDARD_NORMAL_F32, HK_NORMAL_F64, HK_RANDOM_F64, HK_RANDOM_F32,
     HK_UNIFORM_F64, HK_STANDARD_EXPONENTIAL_F64, HK_STANDARD_EXPONENTIAL_F32, HK_EXPONENTIAL_F64,
+    HK_INTEGERS_I64, HK_INTEGERS_I32, HK_INTEGERS_I16, HK_INTEGERS_I8,
+    HK_INTEGERS_U64, HK_INTEGERS_U32, HK_INTEGERS_U16, HK_INTEGERS_U8, HK_INTEGERS_BOOL,
     HK_KERNEL_COUNT
 } hk_kernel;
 
@@ -207,9 +210,9 @@ typedef enum {
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     // numpy.random.Generator.standard_normal, normal, random, uniform,
-    // standard_exponential, and exponential (hook_random.c).
+    // standard_exponential, exponential, and integers (hook_random.c).
     HK_OP_STANDARD_NORMAL, HK_OP_NORMAL, HK_OP_RANDOM, HK_OP_UNIFORM, HK_OP_STANDARD_EXPONENTIAL,
-    HK_OP_EXPONENTIAL,
+    HK_OP_EXPONENTIAL, HK_OP_INTEGERS,
     HK_OPERATION_COUNT
 } hk_operation;
 
