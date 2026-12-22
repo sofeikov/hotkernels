@@ -1707,6 +1707,7 @@ const STATEMENTS = [
       T("int8", builtin("integers_i8")), T("uint64", builtin("integers_u64")), T("uint32", builtin("integers_u32")),
       T("uint16", builtin("integers_u16")), T("uint8", builtin("integers_u8")), T("bool", builtin("integers_bool")), OTHER],
     typeText: "dtype is int64 (or omitted), another integer type or bool",
+    layouts: [{ label: "new array or scalar", ok: true }],
     path: [
       { hook: "function", checks: (c) => common(c, {
         size: { text: `at least ${INTEGERS_MIN_N} element, or no size`, ok: (n) => n >= INTEGERS_MIN_N },
@@ -1752,6 +1753,7 @@ export const css = `
 .rt-out .title code { font-size: .95em; }
 .rt-arrow { align-self: center; color: var(--muted); font-size: 1rem; line-height: 1; padding: .3rem 0; }
 .rt-select { max-width: 100%; }
+.rt-controls .w-seg { flex-wrap: wrap; max-width: 100%; }
 `;
 
 // The layouts a statement offers.
