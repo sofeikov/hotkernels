@@ -29,7 +29,7 @@ flowchart TD
   fused["<b>125 fused kernels</b><br/>float64, float32, channels,<br/>floor/frac, compressed masks"]
   binding["<b>Binding</b><br/>seven kinds of hook, into NumPy and bottleneck"]
   replay["<b>PEP 523 replay</b><br/>hotkernels.install(replay=True)<br/>CPython 3.12–3.14"]
-  check["<b>Delivery check</b><br/>779,860 calls with and without,<br/>plus NumPy's own test suite"]
+  check["<b>Delivery check</b><br/>780,030 calls with and without,<br/>plus NumPy's own test suite"]
   user["<b>Your code</b><br/>import hotkernels; hotkernels.install()"]
 
   survey -->|"shortlist: where NumPy is behind"| spec

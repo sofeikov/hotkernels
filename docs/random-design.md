@@ -140,7 +140,7 @@ Issue #631 extends `hook_random.c` with three additional paths sharing the same 
 
 1. **`Generator.random(size, dtype=float64, out=None)` (`random_f64`).** Generates 4 uniform `float64` values in `[0, 1)` per iteration. ARM64 NEON uses `vcvtq_f64_u64(u >> 11) * 2^-53`. x86-64 AVX2 maps the low 52 bits of `u >> 11` into `[0.5, 1.0)` via `0x3fe0000000000000` and subtracts `0.0` or `0.5` selected by bit 63 of `u` (which equals bit 52 of `u >> 11`); this is exact for all `2^53` inputs by Sterbenz's lemma. Does not touch `has_uint32` or `uinteger`.
 2. **`Generator.normal(loc=0.0, scale=1.0, size=None)` (`normal_f64`).** Fuses `loc + scale * z` in registers into the 4-way PCG64 + SIMD Ziggurat loop. Accepts Python `float`/`int` and `np.float64`/`np.float32`/`np.int64`/`np.int32` scalars that are finite with a non-negative `scale` sign bit (`signbit(scale)` declines `-0.0` as well as negative values, since NumPy raises `ValueError: scale < 0` on `-0.0`). On ARM64 it uses `fma(scale, z, loc)` (`vfmaq_f64`); on x86-64 it uses unfused `loc + scale * z` (no `fma` target attribute) to match NumPy's `_random_normal`. It always evaluates the affine step—even for `loc == 0.0, scale == 1.0`—so `0.0 + 1.0 * (-0.0)` produces `+0.0` as NumPy does.
-3. **`Generator.standard_normal(size, dtype=float32, out=None)` (`standard_normal_f32`).** Uses PCG64's `next_uint32` stream (low 32 bits of each `uint64` word first, then cached high 32 bits in `uinteger` with `has_uint32` toggled; `uinteger` is left intact when drained). Any pre-existing `has_uint32 == 1` entry is drained with one scalar draw before entering the 4-way PCG64 loop, which yields 8 `uint32` words (8 `float32` outputs) per iteration. On rejection at lane `k`, it restores `s`, `u32_cache`, and `has_uint32 = ((k & 1) == 0)`, runs the exact scalar slow path, and re-aligns. It embeds NumPy's frozen `float32` Ziggurat tables (little-endian raw bytes, 1,024 bytes each, in `ziggurat_tables.h`):
+3. **`Generator.standard_normal(size, dtype=float32, out=None)` (`standard_normal_f32`).** Uses PCG64's `next_uint32` stream (low 32 bits of each `uint64` word first, then cached high 32 bits in `uinteger` with `has_uint32` toggled; `uinteger` is left intact when drained). A half word cached on entry is used first. The 4-way PCG64 loop then yields 8 `uint32` words (8 `float32` outputs) per iteration. The loop and what it does at a rejection are described in [Exponential draws, and rejections that cost less](#exponential-draws-and-rejections-that-cost-less). It embeds NumPy's frozen `float32` Ziggurat tables (little-endian raw bytes, 1,024 bytes each, in `ziggurat_tables.h`):
    - `wi_float` SHA-256: `7e876b6f831f031c494d3f21c00f1845928d7ba8984b207e08b3fcba766a67fd`
    - `ki_float` SHA-256: `b00c1701b8ee9b5e5bb285bef552e979942af25328141d131b0ad8183643fd39`
    - `fi_float` SHA-256: `3ec75aef4fc5308b6f948d1fd8d0eef691a752eebbaa91914fc111948aea6ad8`
@@ -156,10 +156,6 @@ Issue #631 extends `hook_random.c` with three additional paths sharing the same 
 | `rng.standard_normal(n)` | 1,048,576 | 5.14 ms | 1.82 ms | **2.83x** |
 | `rng.standard_normal((n // 4, 4))` | 4,096 | 20.5 µs | 7.36 µs | **2.78x** |
 | `rng.standard_normal((n // 4, 4))` | 1,048,576 | 5.24 ms | 1.83 ms | **2.86x** |
-| `rng.standard_normal(n, dtype=float32)` | 4,096 | 16.1 µs | 6.93 µs | **2.33x** |
-| `rng.standard_normal(n, dtype=float32)` | 1,048,576 | 4.01 ms | 1.72 ms | **2.33x** |
-| `rng.standard_normal((n // 4, 4), dtype=float32)` | 4,096 | 16.7 µs | 6.91 µs | **2.41x** |
-| `rng.standard_normal((n // 4, 4), dtype=float32)` | 1,048,576 | 4.02 ms | 1.66 ms | **2.42x** |
 | `rng.normal(1.5, 2.5, size=n)` | 4,096 | 20.8 µs | 7.52 µs | **2.76x** |
 | `rng.normal(1.5, 2.5, size=n)` | 1,048,576 | 5.41 ms | 1.97 ms | **2.74x** |
 | `rng.normal(1.5, 2.5, size=(n // 4, 4))` | 4,096 | 21.8 µs | 7.87 µs | **2.77x** |
@@ -169,9 +165,10 @@ Issue #631 extends `hook_random.c` with three additional paths sharing the same 
 | `rng.random((n // 4, 4))` | 4,096 | 18.0 µs | 3.63 µs | **4.95x** |
 | `rng.random((n // 4, 4))` | 1,048,576 | 4.48 ms | 832 µs | **5.38x** |
 | `rng.standard_normal(n)` (declined) | 16 | 501 ns | 522 ns | +4.2% |
-| `rng.standard_normal(n, dtype=float32)` (declined) | 16 | 589 ns | 604 ns | +2.5% |
 | `rng.normal(1.5, 2.5, size=n)` (declined) | 16 | 667 ns | 691 ns | +3.6% |
 | `rng.random(n)` (declined) | 16 | 516 ns | 526 ns | +2.0% |
+
+`standard_normal` on `float32` has a newer loop, with its figures in [Results of the exponential draws](#results-of-the-exponential-draws).
 
 Measured under load (load average 12.54 for `standard_normal`, 18.74 for `normal`, 29.88 for `random`). The dedicated x86-64 machine was unreachable over SSH during this run; x86-64 correctness, sanitizer, guard-page, and NumPy suite checks run on GitHub Actions CI.
 
@@ -308,7 +305,7 @@ The tables come from `numpy/random/lib/libnpyrandom.a` of NumPy 2.5.5, and agree
 
 ### A rejection takes a fixed number of words
 
-The normal loops handle four words (`float64`) or eight `uint32` values (`float32`) at a time. When a lane is rejected, they write the lanes before it one at a time, run NumPy's loop for that element to its end, and start four new lanes from the state it reached. On the M1 Pro the `float32` loop takes 1.59 ns per element, and 0.52 ns with tables that never reject. With 1.5% of draws rejected, each rejection costs about 70 ns.
+The `float64` normal loops handle four words at a time, and the first `float32` one handled eight `uint32` values. When a lane is rejected, such a loop writes the lanes before it one at a time, runs NumPy's loop for that element to its end, and starts four new lanes from the state it reached. On the M1 Pro that `float32` loop took 1.59 ns per element. The same work with tables that never reject takes 0.52 ns. With 1.5% of draws rejected, each rejection cost about 70 ns.
 
 Most of that is waiting, and it can be avoided. After a rejection in the wedge, NumPy uses one more word and then either returns `x` or starts a new draw. **Both ways, the next draw starts two words after the rejected one.** So the state does not depend on the decision. Only the number of elements written does:
 
@@ -319,14 +316,14 @@ i += y < exp(-x);        // kept, or overwritten by the next draw
 
 For example, with lanes 0 to 3 and lane 1 rejected, lane 2 supplies `U` and the next draw starts at lane 3. The loop can start its new lanes there while `exp` is still running, and the processor has no branch to guess.
 
-The loop does four things that the old `float32` loop does not:
+The loops of `standard_exponential`, `exponential` and `standard_normal` on `float32` do four things that the old `float32` loop did not:
 
 1. **It stores every lane of a batch, accepted or not.** Then it moves on by the number of accepted lanes in front of the first rejection. The next draws overwrite the rest. A batch only starts when all its lanes fit in the output.
 2. **It resolves a wedge without a branch,** as above. The exponential tail uses exactly two words as well, so it needs no loop either. The normal tail can use any number of words and still runs NumPy's loop.
-3. **It starts four new lanes in parallel.** Each is the last state jumped ahead by 1, 2, 3 or 4 steps, one multiplication each. The old loop makes each lane from the one before it.
+3. **It starts four new lanes in parallel.** Each is the last state jumped ahead by 1, 2, 3 or 4 steps, one multiplication each. The old loop made each lane from the one before it.
 4. **It loads `ke[idx]` and `we[idx]` together.** The two tables are copied into one table of pairs when the hooks are prepared, so a lane needs one load and not two. The frozen tables remain the source.
 
-On `float32` a rejection can leave half a word. The old loop then makes one draw with branches. The new one computes the value of the cached half in any case and moves the output on by `has_uint32`, so this costs no branch either.
+On `float32` a rejection can leave half a word. The old loop then made one draw with branches. The new one computes the value of the cached half in any case and moves the output on by `has_uint32`, so this costs no branch either.
 
 ### What was tried for the loop
 
@@ -356,6 +353,45 @@ Native functions on an Apple M1 Pro, in nanoseconds per element, best of 300 rou
 - **Keeping the accepted half of a batch does not pay.** It adds a test that the processor cannot guess, and it saves four scalar conversions that cost little. The new lanes and the wrong guesses, which are the real cost, stay as they were.
 - **A buffer of words that rejections do not throw away** also loses to the loop chosen. It took 1.38 ns for the `float32` normal and 2.23 ns for the `float64` exponential at 1,048,576 elements. The words have to be stored and loaded again, which costs more than making a few of them twice.
 - **Two passes over blocks** make the values and a bit mask of the rejections first, then copy the values out and close the gaps. This never starts new lanes. It takes 6% to 20% less time from 65,536 elements up, and about 1.5 times as long as the loop chosen at 256 elements. It also needs separate handling for a wedge at the end of a block, a tail inside one, and the last blocks of the output. The gain does not justify that.
+
+**The `float64` normal loops keep their old form.** With the new one, `standard_normal` on `float64` took 1.38 ns against 1.43 ns per element at 4,096 elements and 1.56 ns against 1.73 ns at 1,048,576, in the same run. Its rejections are rarer for each batch, since a batch has four lanes and not eight. The gain is small on ARM64, and the old loops are measured on x86-64, where the new one is not.
+
+### Results of the exponential draws
+
+`uv run delivery time --only standard_exponential`, `--only exponential` and `--only standard_normal` on an Apple M1 Pro (Python 3.13.12, NumPy 2.5.5). NumPy and hotkernels are timed in turn in one process. The machine was busy: the load averages were 192, 171 and 165. The times are therefore rough, but the ratios are steady. Two more rounds, at load averages between 210 and 360, gave ratios within 7% of these.
+
+| Call | Elements | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|---:|
+| `rng.standard_exponential(n)` | 4,096 | 21.3 µs | 7.08 µs | **3.01x** |
+| `rng.standard_exponential(n)` | 1,048,576 | 5.32 ms | 1.75 ms | **3.05x** |
+| `rng.standard_exponential((n // 4, 4))` | 4,096 | 21.4 µs | 7.12 µs | **3.01x** |
+| `rng.standard_exponential((n // 4, 4))` | 1,048,576 | 5.53 ms | 1.82 ms | **3.03x** |
+| `rng.standard_exponential(n, dtype=float32)` | 4,096 | 12.5 µs | 5.18 µs | **2.41x** |
+| `rng.standard_exponential(n, dtype=float32)` | 1,048,576 | 3.07 ms | 1.25 ms | **2.45x** |
+| `rng.standard_exponential((n // 4, 4), dtype=float32)` | 4,096 | 12.1 µs | 4.97 µs | **2.44x** |
+| `rng.standard_exponential((n // 4, 4), dtype=float32)` | 1,048,576 | 3.05 ms | 1.23 ms | **2.48x** |
+| `rng.exponential(2.5, size=n)` | 4,096 | 22.7 µs | 7.22 µs | **3.14x** |
+| `rng.exponential(2.5, size=n)` | 1,048,576 | 5.70 ms | 1.80 ms | **3.16x** |
+| `rng.exponential(2.5, size=(n // 4, 4))` | 4,096 | 21.9 µs | 7.43 µs | **2.95x** |
+| `rng.exponential(2.5, size=(n // 4, 4))` | 1,048,576 | 5.56 ms | 1.78 ms | **3.13x** |
+| `rng.standard_normal(n, dtype=float32)` | 4,096 | 16.9 µs | 4.68 µs | **3.62x** |
+| `rng.standard_normal(n, dtype=float32)` | 1,048,576 | 4.19 ms | 1.12 ms | **3.76x** |
+| `rng.standard_normal((n // 4, 4), dtype=float32)` | 4,096 | 17.3 µs | 4.70 µs | **3.68x** |
+| `rng.standard_normal((n // 4, 4), dtype=float32)` | 1,048,576 | 4.11 ms | 1.11 ms | **3.70x** |
+| `rng.standard_exponential(n)` (declined) | 16 | 493 ns | 518 ns | +5.0% |
+| `rng.standard_exponential(n, dtype=float32)` (declined) | 16 | 563 ns | 586 ns | +4.1% |
+| `rng.exponential(2.5, size=n)` (declined) | 16 | 536 ns | 556 ns | +3.8% |
+
+`standard_normal` on `float32` was 2.33x to 2.42x faster than NumPy with the loop before this one. The exponential draw on `float32` gains the least of these, and at 2.4x it is still worth its loop.
+
+There are no x86-64 timings, because the native machine could not be reached. The threshold is 256 elements, as for every other random hook (`STANDARD_EXPONENTIAL_MIN_N`, `EXPONENTIAL_MIN_N`), for the reason given for [`uniform`](#results-on-arm64).
+
+### How the exponential draws were checked
+
+- **Against NumPy's compiled functions.** The loops were linked in a harness with `libnpyrandom.a` itself, so that `random_standard_exponential_fill`, `random_standard_exponential_fill_f`, `random_exponential` and `random_standard_normal_fill_f` drew from the same states: 40,000 draws of 0 to 30,000 elements (84 million in all), from random states with and without a cached half word. The bytes and every field of the state agree. A build with AddressSanitizer and UndefinedBehaviorSanitizer passes the same comparison on 20,000 draws, and so does the portable C that stands in where neither NEON nor AVX2 is available.
+- **Through NumPy.** `delivery check --only standard_exponential` and `--only exponential` compare the result, the state after it and the draws that follow. `tests/test_random_hooks.py` adds draws of 10,000,000 elements, which reach the tail thousands of times, every length from 254 to 273, 1,600 short chained draws of each kind, `out=` in both orders, and each form of argument that goes to NumPy.
+- **The tables.** A test reads every table from `ziggurat_tables.h`, checks its digest, and finds its bytes in the `libnpyrandom.a` of the NumPy that is installed.
+- **On x86-64.** The machine used runs no x86-64 code. The AVX2 branches were run there with scalar functions in place of the intrinsics, and the compiled assembly holds no fused multiply-add. The compiled AVX2 code itself runs in the Linux jobs of CI, which make the comparisons through NumPy.
 
 ## References
 
