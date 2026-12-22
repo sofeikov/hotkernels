@@ -774,7 +774,8 @@ INSTALLATION = "install and uninstall"
 # name before the dot: `function.sum` is np.sum, `method.sum` is
 # np.ndarray.sum and `ufunc.reduceat` is np.ufunc.reduceat. Each such object
 # must be the same object after install() and after uninstall().
-_HOOK_OWNERS = {"function": np, "method": np.ndarray, "ufunc": np.ufunc, "random": np.random.Generator}
+_HOOK_OWNERS = {"function": np, "method": np.ndarray, "ufunc": np.ufunc, "random": np.random.Generator,
+                "random_state": np.random.RandomState}
 # The hooks behind the clip ufunc's loop, which also take every call the
 # function and method hooks of clip take.
 _CLIP_LOOP_HOOKS = ("loop.clip.f32", "loop.clip.f64")

@@ -192,6 +192,9 @@ typedef enum {
     HK_UNIFORM_F64, HK_STANDARD_EXPONENTIAL_F64, HK_STANDARD_EXPONENTIAL_F32, HK_EXPONENTIAL_F64,
     HK_INTEGERS_I64, HK_INTEGERS_I32, HK_INTEGERS_I16, HK_INTEGERS_I8,
     HK_INTEGERS_U64, HK_INTEGERS_U32, HK_INTEGERS_U16, HK_INTEGERS_U8, HK_INTEGERS_BOOL,
+    // numpy.random.RandomState.random_sample and standard_normal on MT19937
+    // (hook_random.c).
+    HK_LEGACY_RANDOM_SAMPLE_F64, HK_LEGACY_STANDARD_NORMAL_F64,
     HK_KERNEL_COUNT
 } hk_kernel;
 
@@ -213,6 +216,8 @@ typedef enum {
     // standard_exponential, exponential, and integers (hook_random.c).
     HK_OP_STANDARD_NORMAL, HK_OP_NORMAL, HK_OP_RANDOM, HK_OP_UNIFORM, HK_OP_STANDARD_EXPONENTIAL,
     HK_OP_EXPONENTIAL, HK_OP_INTEGERS,
+    // numpy.random.RandomState.random_sample and standard_normal (hook_random.c).
+    HK_OP_LEGACY_RANDOM_SAMPLE, HK_OP_LEGACY_STANDARD_NORMAL,
     HK_OPERATION_COUNT
 } hk_operation;
 

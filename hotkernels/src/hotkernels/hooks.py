@@ -258,6 +258,10 @@ UNIFORM_MIN_N = 256
 STANDARD_EXPONENTIAL_MIN_N = 256
 EXPONENTIAL_MIN_N = 256
 RANDOM_MIN_N = 256
+# The same for `np.random.random_sample` and `np.random.standard_normal`, which
+# `np.random.rand` and `np.random.randn` call, on MT19937.
+LEGACY_RANDOM_SAMPLE_MIN_N = 256
+LEGACY_STANDARD_NORMAL_MIN_N = 256
 # Seed, sizes, and FMA-sensitive normal, uniform and exponential parameters for
 # the random probes.
 PROBE_RANDOM_SEED = 584
@@ -278,6 +282,9 @@ PROBE_EXPONENTIAL_N = 2048
 # half word.
 PROBE_INTEGERS_N = 1025
 PROBE_INTEGERS_SHAPE = (15, 17)
+# Sizes of the `RandomState` probes: more than one block of 624 words, and an odd
+# number that leaves a normal value for the next draw.
+PROBE_LEGACY_SIZES = (1025, (16, 20), 1024)
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -3049,6 +3056,36 @@ def _random_integers_bool() -> tuple[object, ...]:
     return a, b, c, rng.standard_normal(PROBE_RANDOM_TAIL, dtype=np.float32), rng.random(PROBE_RANDOM_TAIL)
 
 
+def _random_legacy(method: str) -> tuple[object, ...]:
+    """Probe a hooked method of the legacy `RandomState`, across several twists.
+
+    One generator starts at an even word of its state and one at an odd word, as
+    `np.random` itself does until it is seeded. Both are made here, so the global
+    `np.random` keeps its state. The trailing draws are below the hooks' minimum,
+    and `randint` is not hooked, so NumPy serves them.
+
+    Args:
+        method: `"rand"` or `"randn"`.
+
+    Returns:
+        For each generator the draws of PROBE_LEGACY_SIZES, a short draw of either
+        method, a draw of `randint`, and the words, position, and kept normal
+        value of the state.
+    """
+    results: list[object] = []
+    for generator in (np.random.RandomState(PROBE_RANDOM_SEED + 8),
+                      np.random.RandomState(np.random.MT19937(PROBE_RANDOM_SEED + 8))):
+        draw = getattr(generator, method)
+        for size in PROBE_LEGACY_SIZES:
+            results.append(draw(*size) if isinstance(size, tuple) else draw(size))
+        results.append(generator.rand(PROBE_RANDOM_TAIL))
+        results.append(generator.randn(PROBE_RANDOM_TAIL + 1))
+        results.append(generator.randint(0, 1000, size=PROBE_RANDOM_TAIL))
+        _, key, pos, has_gauss, gauss = generator.get_state()
+        results.extend((key, np.array([pos, has_gauss]), np.array([gauss])))
+    return tuple(results)
+
+
 # The integer types `rng.integers` draws, by the name of their kernel.
 INTEGERS_KERNELS: tuple[tuple[str, type], ...] = (
     ("integers_i64", np.int64), ("integers_i32", np.int32), ("integers_i16", np.int16), ("integers_i8", np.int8),
@@ -3531,6 +3568,13 @@ HOOKS: tuple[Hook, ...] = (
         *(Probe(kernel, partial(_random_integers, dtype)) for kernel, dtype in INTEGERS_KERNELS),
         Probe("integers_bool", _random_integers_bool),
     )),
+    # The same kind of hook on the legacy numpy.random.RandomState (MT19937).
+    Hook("random_state.random_sample", FUNCTION, (
+        Probe("legacy_random_sample_f64", partial(_random_legacy, "rand")),
+    )),
+    Hook("random_state.standard_normal", FUNCTION, (
+        Probe("legacy_standard_normal_f64", partial(_random_legacy, "randn")),
+    )),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -3936,4 +3980,9 @@ KERNELS: tuple[KernelInfo, ...] = (
                ("random.exponential",), builtin=True),
     *(KernelInfo(kernel, "rng.integers", np.dtype(dtype).name, "integers", ("random.integers",), builtin=True)
       for kernel, dtype in (*INTEGERS_KERNELS, ("integers_bool", np.bool_))),
+    # Loops on MT19937, exact values and `get_state()`.
+    KernelInfo("legacy_random_sample_f64", "np.random.rand", "float64", "legacy_random_sample",
+               ("random_state.random_sample",), builtin=True),
+    KernelInfo("legacy_standard_normal_f64", "np.random.randn", "float64", "legacy_standard_normal",
+               ("random_state.standard_normal",), builtin=True),
 )

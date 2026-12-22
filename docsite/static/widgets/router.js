@@ -83,6 +83,10 @@ const STANDARD_EXPONENTIAL_MIN_N = 256;
 const EXPONENTIAL_MIN_N = 256;
 const RANDOM_MIN_N = 256;
 const INTEGERS_MIN_N = 1;
+// Fewest elements routed to legacy_random_sample_f64 and
+// legacy_standard_normal_f64 (hook_random.c).
+const LEGACY_RANDOM_SAMPLE_MIN_N = 256;
+const LEGACY_STANDARD_NORMAL_MIN_N = 256;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
@@ -1724,6 +1728,28 @@ const STATEMENTS = [
         size: { text: `at least ${RANDOM_MIN_N} elements`, ok: (n) => n >= RANDOM_MIN_N },
         layout: "new array, or writable aligned C- or F-contiguous out= of matching shape",
         given: ["exact numpy.random.Generator backed by exact PCG64", "matches NumPy's bit stream and post-call PCG64 state bit for bit (including has_uint32/uinteger on float32)"] }) },
+    ],
+  },
+  { // hook_random.c call_legacy_random_sample and hk_mt_fill_doubles (mt19937.h).
+    family: ELEM, code: "np.random.rand(n)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("legacy_random_sample_f64"))], typeText: "always float64",
+    layouts: [{ label: "new array", ok: true }],
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${LEGACY_RANDOM_SAMPLE_MIN_N} elements`, ok: (n) => n >= LEGACY_RANDOM_SAMPLE_MIN_N },
+        layout: "new float64 array (the sizes must be ints)",
+        given: ["the hook is on RandomState.random_sample, which rand calls inside NumPy, and so do np.random.random, ranf and sample", "an exact numpy.random.RandomState, as the global generator is, that draws from an exact MT19937", "matches NumPy's values and get_state()"] }) },
+    ],
+  },
+  { // hook_random.c call_legacy_standard_normal and hk_mt_fill_normals (mt19937.h).
+    family: ELEM, code: "np.random.randn(n)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("legacy_standard_normal_f64"))], typeText: "always float64",
+    layouts: [{ label: "new array", ok: true }],
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${LEGACY_STANDARD_NORMAL_MIN_N} elements`, ok: (n) => n >= LEGACY_STANDARD_NORMAL_MIN_N },
+        layout: "new float64 array (the sizes must be ints)",
+        given: ["the hook is on RandomState.standard_normal, which randn calls inside NumPy (np.random.normal does not)", "an exact numpy.random.RandomState, as the global generator is, that draws from an exact MT19937", "matches NumPy's values and get_state(), with the kept second value of a pair"] }) },
     ],
   },
 ];

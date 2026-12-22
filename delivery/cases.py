@@ -16935,6 +16935,14 @@ _INTEGERS_KERNELS = {
 }
 # The half word cached before a draw of `rng.integers` that starts from one.
 _CACHED_UINTEGER = 0xDEADBEEF
+# Fewest elements for which the legacy `np.random.random_sample` and
+# `np.random.standard_normal` take their MT19937 loops (hook_random.c). `rand` and
+# `randn` call them.
+LEGACY_RANDOM_SAMPLE_MIN_N = 256
+LEGACY_STANDARD_NORMAL_MIN_N = 256
+# Sizes checked for them: around the minimum, and around the 312 doubles, or about
+# 245 normal values, that one block of the state gives.
+_LEGACY_SIZES = (1, 16, 255, 256, 257, 311, 312, 313, 314, 489, 490, 491, 623, 624, 625, 1000, 10_001, 100_000)
 
 
 class _GeneratorSubclass(np.random.Generator):
@@ -16947,6 +16955,14 @@ class _IntSubclass(int):
 
 class _PCG64Subclass(np.random.PCG64):
     """A PCG64 subclass, which the random hook must leave to NumPy."""
+
+
+class _RandomStateSubclass(np.random.RandomState):
+    """A RandomState subclass, which the legacy random hooks must leave to NumPy."""
+
+
+class _MT19937Subclass(np.random.MT19937):
+    """An MT19937 subclass, which the legacy random hooks must leave to NumPy."""
 
 
 def _random_with_state(seed: int, call: Callable[[np.random.Generator], object],
@@ -17848,6 +17864,160 @@ def integers_cases() -> Iterator[Case]:
             yield case(label, call, kernel, 8, cached)
 
 
+def _legacy_state(generator: object) -> tuple:
+    """Return the state of a `RandomState` on any bit generator, as arrays and numbers.
+
+    Args:
+        generator: A `RandomState`, or the module `np.random` for the global one.
+
+    Returns:
+        The name of the bit generator, its fields in the order of their names,
+        and the flag and value of the kept normal draw.
+    """
+    state = generator.get_state(legacy=False)
+    inner = state["state"]
+    return (state["bit_generator"], *(np.asarray(inner[name], dtype=object if name in ("state", "inc") else None)
+                                      for name in sorted(inner)), state["has_gauss"], state["gauss"])
+
+
+def _legacy_with_state(make: Callable[[], np.random.RandomState], call: Callable[[np.random.RandomState], object]) -> tuple:
+    """Run `call` on a new `RandomState`, and capture its result, the state after it, and what the next draws give.
+
+    Args:
+        make: Returns the generator.
+        call: Takes the generator and returns the draw.
+
+    Returns:
+        The draw, the state after it, and three more draws of different kinds.
+    """
+    generator = make()
+    result = call(generator)
+    return result, _legacy_state(generator), generator.randn(3), generator.rand(3), generator.randint(0, 1000, 5)
+
+
+def _global_with_state(call: Callable[[], object], seeded: bool = True) -> tuple:
+    """Run `call` on the global generator of `np.random`, and give it its state back.
+
+    Args:
+        call: Draws from `np.random`.
+        seeded: Whether to call `np.random.seed`. Otherwise the generator is set to
+            position 623, where it starts in a new process.
+
+    Returns:
+        The draw and the state after it.
+    """
+    saved = np.random.get_state()
+    try:
+        np.random.seed(SEED)
+        if not seeded:
+            name, key, _, has_gauss, gauss = np.random.get_state()
+            np.random.set_state((name, key, 623, has_gauss, gauss))
+        return call(), _legacy_state(np.random)
+    finally:
+        np.random.set_state(saved)
+
+
+def legacy_cases(op: str) -> Iterator[Case]:
+    """Yield the cases of a hooked method of the legacy `RandomState`.
+
+    Args:
+        op: `"legacy_random_sample"`, which `rand` and `random` call, or
+            `"legacy_standard_normal"`, which `randn` calls.
+
+    Yields:
+        The cases, those a kernel takes and those left to NumPy.
+    """
+    normal = op == "legacy_standard_normal"
+    kernel = f"{op}_f64"
+    minimum = LEGACY_STANDARD_NORMAL_MIN_N if normal else LEGACY_RANDOM_SAMPLE_MIN_N
+    short, method = ("randn", "standard_normal") if normal else ("rand", "random_sample")
+
+    def seeded() -> np.random.RandomState:
+        """Return a generator that starts at an even word of its state."""
+        return np.random.RandomState(SEED)
+
+    def odd() -> np.random.RandomState:
+        """Return one that starts at an odd word, so that a draw straddles each twist."""
+        return np.random.RandomState(np.random.MT19937(SEED))
+
+    def keeping() -> np.random.RandomState:
+        """Return one that keeps a normal value for its next draw."""
+        generator = np.random.RandomState(SEED)
+        generator.randn()
+        return generator
+
+    def case(label: str, make: Callable[[], np.random.RandomState], call: Callable[[np.random.RandomState], object],
+             taken: str | None) -> Case:
+        """Return the case that compares `call` and the state after it."""
+        return Case(op, label, lambda: (None,), lambda _: _legacy_with_state(make, call), taken)
+
+    for n in _LEGACY_SIZES:
+        for start, make in (("seeded", seeded), ("odd position", odd), ("value kept", keeping)):
+            yield case(f"rs.{short}({n}), {start}", make, lambda g, n=n: getattr(g, short)(n),
+                       kernel if n >= minimum else None)
+    for label, call in (
+        (f"rs.{short}(20, 25)", lambda g: getattr(g, short)(20, 25)),
+        (f"rs.{short}(7, 9, 11)", lambda g: getattr(g, short)(7, 9, 11)),
+        (f"rs.{method}(500)", lambda g: getattr(g, method)(500)),
+        (f"rs.{method}(size=(20, 25))", lambda g: getattr(g, method)(size=(20, 25))),
+        (f"unbound RandomState.{method}(rs, 500)", lambda g: getattr(np.random.RandomState, method)(g, 500)),
+        (f"functools.partial of {method}", lambda g: partial(getattr(g, method), size=500)()),
+        ("chained odd and even sizes", lambda g: [getattr(g, short)(k) for k in (257, 3, 512, 1, 625, 256, 2049)]),
+        ("mixed with draws of NumPy's", lambda g: [draw for k in (300, 1, 301) for draw in (
+            getattr(g, short)(k), g.randint(0, 9, k), g.randn(7), g.normal(1.0, 2.0, 5), g.uniform(size=3))]),
+        ("after set_state(get_state())", lambda g: (g.set_state(g.get_state()), getattr(g, short)(501))[1]),
+        ("after seed()", lambda g: (g.randn(3), g.seed(SEED + 1), getattr(g, short)(501))[2]),
+    ):
+        yield case(label, seeded, call, kernel)
+    # States that only `set_state` makes: a kept value without its flag, a flag
+    # other than 0 and 1, and a block of state with a few words left.
+    for pos, has_gauss, gauss in ((624, 0, 0.5), (0, 2, 0.25), (621, 1, -0.0), (622, 0, 0.5), (623, 2, -1.5)):
+        yield case(f"pos={pos}, has_gauss={has_gauss}, gauss={gauss}", seeded,
+                   lambda g, state=(pos, has_gauss, gauss): (
+                       g.set_state(("MT19937", g.get_state()[1], *state)), getattr(g, short)(500))[1], kernel)
+    for label, call in (
+        (f"np.random.{short}(500)", lambda: getattr(np.random, short)(500)),
+        (f"np.random.{method}(500)", lambda: getattr(np.random, method)(500)),
+        *(() if normal else (("np.random.random(500)", lambda: np.random.random(500)),
+                             ("np.random.ranf(500)", lambda: np.random.ranf(500)),
+                             ("np.random.sample(size=500)", lambda: np.random.sample(size=500)))),
+    ):
+        for start, is_seeded in (("seeded", True), ("odd position", False)):
+            yield Case(op, f"{label}, {start}", lambda: (None,),
+                       lambda _, c=call, s=is_seeded: _global_with_state(c, s), kernel)
+    if not normal:
+        weights = np.arange(1.0, 1001.0) / 500500.0
+        yield case("rs.choice(1000, 500, p=p)", seeded, lambda g: g.choice(1000, 500, p=weights), kernel)
+    # Declined cases.
+    for label, call in (
+        (f"rs.{short}()", lambda g: getattr(g, short)()),
+        ("size=None", lambda g: getattr(g, method)(None)),
+        ("size=()", lambda g: getattr(g, method)(())),
+        ("size=0", lambda g: getattr(g, method)(0)),
+        ("size=[20, 20]", lambda g: getattr(g, method)([20, 20])),
+        ("size=np.int64(500)", lambda g: getattr(g, method)(np.int64(500))),
+        ("size=True", lambda g: getattr(g, method)(True)),
+        ("rs.normal(size=500)", lambda g: g.normal(size=500)),
+        ("rs.uniform(size=500)", lambda g: g.uniform(size=500)),
+        ("rs.choice(1000, 500)", lambda g: g.choice(1000, 500)),
+    ):
+        yield case(label, seeded, call, None)
+    for label, call in (
+        (f"rs.{short}(-1)", lambda g: getattr(g, short)(-1)),
+        (f"rs.{short}(500.0)", lambda g: getattr(g, short)(500.0)),
+        ("size=(2**32, 2**32)", lambda g: getattr(g, method)((2**32, 2**32))),
+        ("unknown keyword out=", lambda g: getattr(g, method)(500, out=np.empty(500))),
+        ("two arguments", lambda g: getattr(g, method)(500, 500)),
+    ):
+        yield Case(op, label, lambda: (None,), lambda _, c=call: c(np.random.RandomState(SEED)), None)
+    for label, make in (
+        ("RandomState subclass", lambda: _RandomStateSubclass(SEED)),
+        ("MT19937 subclass", lambda: np.random.RandomState(_MT19937Subclass(SEED))),
+        ("BitGenerator PCG64", lambda: np.random.RandomState(np.random.PCG64(SEED))),
+    ):
+        yield case(label, make, lambda g: getattr(g, short)(500), None)
+
+
 # Every operation that has a hook, with its exact cases.
 OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "argmax": partial(argext_cases, "argmax"),
@@ -17902,6 +18072,8 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "standard_exponential": standard_exponential_cases,
     "exponential": exponential_cases,
     "integers": integers_cases,
+    "legacy_random_sample": partial(legacy_cases, "legacy_random_sample"),
+    "legacy_standard_normal": partial(legacy_cases, "legacy_standard_normal"),
 }
 
 # Operations that have kernels which are not bit-identical to NumPy, with the
