@@ -1247,6 +1247,10 @@ UNIFORM_MIN_N = 256
 STANDARD_EXPONENTIAL_MIN_N = 256
 EXPONENTIAL_MIN_N = 256
 RANDOM_MIN_N = 256
+# The same for `np.random.random_sample` and `np.random.standard_normal`, which
+# `np.random.rand` and `np.random.randn` call, on MT19937.
+LEGACY_RANDOM_SAMPLE_MIN_N = 256
+LEGACY_STANDARD_NORMAL_MIN_N = 256
 
 
 # Length of the array `rng.choice` is timed on.
@@ -1261,6 +1265,16 @@ def _rng_size(n: int) -> tuple[np.random.Generator, int]:
 def _rng_matrix(n: int) -> tuple[np.random.Generator, tuple[int, int]]:
     """Return a seeded PCG64 Generator and `(n // 4, 4)` shape for timing a `Generator` method."""
     return (np.random.default_rng(SEED), (max(1, n // 4), 4))
+
+
+def _legacy_size(n: int) -> tuple[np.random.RandomState, int]:
+    """Return a seeded legacy `RandomState` and an element count for timing one of its methods."""
+    return (np.random.RandomState(SEED), n)
+
+
+def _legacy_matrix(n: int) -> tuple[np.random.RandomState, tuple[int, int]]:
+    """Return a seeded legacy `RandomState` and an `(n // 4, 4)` shape."""
+    return (np.random.RandomState(SEED), (max(1, n // 4), 4))
 
 
 def _rng_highs(n: int) -> tuple[np.random.Generator, np.ndarray]:
@@ -1482,6 +1496,17 @@ TAKEN: tuple[Timed, ...] = (
           _rng_size, lambda rng, size: rng.choice(CHOICE_ITEMS, size=size), "integers_i64"),
     Timed("integers", "rng.choice(items, size=n)", "1,000 float64 items, PCG64",
           _rng_choice, lambda rng, items, size: rng.choice(items, size=size), "integers_i64"),
+    Timed("legacy_random_sample", "np.random.rand(n)", "float64, MT19937",
+          _legacy_size, lambda rs, size: rs.rand(size), "legacy_random_sample_f64", min_n=LEGACY_RANDOM_SAMPLE_MIN_N),
+    Timed("legacy_random_sample", "np.random.random((n // 4, 4))", "float64, MT19937",
+          _legacy_matrix, lambda rs, shape: rs.random(shape), "legacy_random_sample_f64",
+          min_n=LEGACY_RANDOM_SAMPLE_MIN_N),
+    Timed("legacy_standard_normal", "np.random.randn(n)", "float64, MT19937",
+          _legacy_size, lambda rs, size: rs.randn(size), "legacy_standard_normal_f64",
+          min_n=LEGACY_STANDARD_NORMAL_MIN_N),
+    Timed("legacy_standard_normal", "np.random.standard_normal((n // 4, 4))", "float64, MT19937",
+          _legacy_matrix, lambda rs, shape: rs.standard_normal(shape), "legacy_standard_normal_f64",
+          min_n=LEGACY_STANDARD_NORMAL_MIN_N),
     Timed("nanmean", "np.nanmean(x)", "float64, 10% NaN", _floats_with_nans, np.nanmean, "nanmean_f64"),
     Timed("nanvar", "np.nanvar(x)", "float64, 10% NaN", _floats_with_nans, np.nanvar, "nanvar_f64"),
     Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),

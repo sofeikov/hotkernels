@@ -1,7 +1,8 @@
 // Random hooks: the vectorcall pointers inside Generator.standard_normal,
 // Generator.normal, Generator.uniform, Generator.random,
 // Generator.standard_exponential, Generator.exponential, and
-// Generator.integers.
+// Generator.integers, and inside the legacy RandomState.random_sample and
+// RandomState.standard_normal.
 //
 // `numpy.random.Generator` is a Cython extension type whose methods are
 // `cython_function_or_method` objects. Like NumPy's built-in functions,
@@ -33,8 +34,15 @@
 // `Generator.choice` has no hook: with replacement it calls `self.integers` or
 // `self.random`, through the pointers replaced here.
 //
+// The legacy functions, `np.random.rand`, `np.random.randn` and their siblings,
+// are methods of a `RandomState` on MT19937. `rand` and `random` call
+// `random_sample`, and `randn` calls `standard_normal`, through the pointers
+// replaced here too. The loops are in mt19937.h. Part of a `RandomState` can only
+// be read from the object itself, so prepare_legacy() checks where it is.
+//
 // See docs/random-design.md.
 #include "binding.h"
+#include "mt19937.h"
 #include "pcg64.h"
 #include "random_integers.h"
 #include "ziggurat_tables.h"
@@ -52,6 +60,9 @@
 // `integers` calls np.prod(size), in Python, before it draws: over 2 us a call,
 // which the hook saves at any size. An empty draw is left to NumPy.
 #define INTEGERS_MIN_N 1
+// The same for the methods of the legacy `RandomState`, on MT19937.
+#define LEGACY_RANDOM_SAMPLE_MIN_N 256
+#define LEGACY_STANDARD_NORMAL_MIN_N 256
 
 // Parameter indices for Generator.standard_normal and Generator.random:
 // (size=None, dtype=float64, out=None).
@@ -80,7 +91,11 @@ static const char *const EXPO_PARAMS[EXPO_PARAM_COUNT] = {"scale", "size"};
 enum { INT_LOW, INT_HIGH, INT_SIZE, INT_DTYPE, INT_ENDPOINT, INT_PARAM_COUNT };
 static const char *const INT_PARAMS[INT_PARAM_COUNT] = {"low", "high", "size", "dtype", "endpoint"};
 
-// Hook table indices for the Generator methods.
+// The one parameter of RandomState.random_sample(size=None) and
+// RandomState.standard_normal(size=None).
+static const char *const LEGACY_PARAMS[1] = {"size"};
+
+// Hook table indices for the Generator and RandomState methods.
 enum {
     HK_RAND_SLOT_STANDARD_NORMAL = 0,
     HK_RAND_SLOT_NORMAL = 1,
@@ -89,11 +104,23 @@ enum {
     HK_RAND_SLOT_STANDARD_EXPONENTIAL = 4,
     HK_RAND_SLOT_EXPONENTIAL = 5,
     HK_RAND_SLOT_INTEGERS = 6,
-    HK_RAND_SLOT_COUNT = 7,
+    HK_RAND_SLOT_LEGACY_RANDOM_SAMPLE = 7,
+    HK_RAND_SLOT_LEGACY_STANDARD_NORMAL = 8,
+    HK_RAND_SLOT_COUNT = 9,
 };
 
-// One patched Generator method vectorcall slot.
+// The class of a patched method: the name of it, where the type is cached, and
+// the function that fills that and checks the class. The function runs before
+// each hook is applied and does its work once.
 typedef struct {
+    const char *name;
+    PyTypeObject **type;
+    int (*prepare)(void);
+} hk_random_owner;
+
+// One patched method vectorcall slot.
+typedef struct {
+    const hk_random_owner *owner;
     const char *method_name;
     vectorcallfunc wrapper;
     PyObject *target_fn;
@@ -118,6 +145,10 @@ static PyObject *float64_type;
 static PyObject *float64_descr;
 static PyObject *float32_type;
 static PyObject *float32_descr;
+static bool legacy_prepared;
+static PyTypeObject *random_state_type;
+static PyTypeObject *mt19937_type;
+static double (*expected_mt_next_double)(void *);
 static PyObject *str_bit_generator;
 static PyObject *str_capsule;
 static PyObject *str_lock;
@@ -135,15 +166,26 @@ static PyObject *call_standard_exponential(PyObject *callable, PyObject *const *
                                            PyObject *kwnames);
 static PyObject *call_exponential(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
 static PyObject *call_integers(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
+static PyObject *call_legacy_random_sample(PyObject *callable, PyObject *const *args, size_t nargsf,
+                                           PyObject *kwnames);
+static PyObject *call_legacy_standard_normal(PyObject *callable, PyObject *const *args, size_t nargsf,
+                                             PyObject *kwnames);
+static int prepare_random(void);
+static int prepare_legacy(void);
+
+static const hk_random_owner generator_owner = {"Generator", &generator_type, prepare_random};
+static const hk_random_owner legacy_owner = {"RandomState", &random_state_type, prepare_legacy};
 
 static hk_random_slot random_slots[HK_RAND_SLOT_COUNT] = {
-    {"standard_normal", call_standard_normal, NULL, 0, NULL},
-    {"normal", call_normal, NULL, 0, NULL},
-    {"random", call_random, NULL, 0, NULL},
-    {"uniform", call_uniform, NULL, 0, NULL},
-    {"standard_exponential", call_standard_exponential, NULL, 0, NULL},
-    {"exponential", call_exponential, NULL, 0, NULL},
-    {"integers", call_integers, NULL, 0, NULL},
+    {&generator_owner, "standard_normal", call_standard_normal, NULL, 0, NULL},
+    {&generator_owner, "normal", call_normal, NULL, 0, NULL},
+    {&generator_owner, "random", call_random, NULL, 0, NULL},
+    {&generator_owner, "uniform", call_uniform, NULL, 0, NULL},
+    {&generator_owner, "standard_exponential", call_standard_exponential, NULL, 0, NULL},
+    {&generator_owner, "exponential", call_exponential, NULL, 0, NULL},
+    {&generator_owner, "integers", call_integers, NULL, 0, NULL},
+    {&legacy_owner, "random_sample", call_legacy_random_sample, NULL, 0, NULL},
+    {&legacy_owner, "standard_normal", call_legacy_standard_normal, NULL, 0, NULL},
 };
 
 // ------------------------------------------------------------ conversions
@@ -1427,9 +1469,9 @@ static void release_pcg64_ctx(hk_pcg64_ctx *ctx) {
     Py_DECREF(ctx->bg);
 }
 
-// Acquire `bit_generator.lock`. Returns false (with error cleared) to decline.
-static bool acquire_pcg64_lock(const hk_pcg64_ctx *ctx) {
-    PyObject *acq = PyObject_CallMethodNoArgs(ctx->lock, str_acquire);
+// Acquire `lock`, a bit generator's. Returns false (with error cleared) to decline.
+static bool acquire_generator_lock(PyObject *lock) {
+    PyObject *acq = PyObject_CallMethodNoArgs(lock, str_acquire);
     if (acq == NULL) {
         PyErr_Clear();
         return false;
@@ -1438,12 +1480,37 @@ static bool acquire_pcg64_lock(const hk_pcg64_ctx *ctx) {
     return true;
 }
 
-// Release `bit_generator.lock`. Returns false with exception set on failure.
-static bool release_pcg64_lock(const hk_pcg64_ctx *ctx) {
-    PyObject *rel = PyObject_CallMethodNoArgs(ctx->lock, str_release);
+// Release `lock`. Returns false with exception set on failure.
+static bool release_generator_lock(PyObject *lock) {
+    PyObject *rel = PyObject_CallMethodNoArgs(lock, str_release);
     if (rel == NULL) return false;
     Py_DECREF(rel);
     return true;
+}
+
+// Make the output of a draw, a new array or the caller's, and acquire `lock`.
+// Returns NULL to decline, without the lock.
+static PyObject *begin_draw(const hk_draw_target *target, int type_num, PyObject *lock) {
+    PyObject *result = target->out != NULL
+        ? Py_NewRef((PyObject *)target->out)
+        : PyArray_SimpleNew(target->ndim, target->dims, type_num);
+    if (result == NULL) HK_DECLINE(NULL);
+    if (!acquire_generator_lock(lock)) {
+        Py_DECREF(result);
+        HK_DECLINE(NULL);
+    }
+    return result;
+}
+
+// Release `lock`, count the draw as `kernel` and return `result`, or NULL with
+// the exception that releasing the lock raised.
+static PyObject *end_draw(PyObject *result, PyObject *lock, hk_kernel kernel) {
+    if (!release_generator_lock(lock)) {
+        Py_DECREF(result);
+        return NULL;
+    }
+    hk_take(kernel);
+    return result;
 }
 
 // Fills `n` elements at `data` from the stream of `st` and leaves `st` as NumPy
@@ -1460,31 +1527,15 @@ static PyObject *serve_draw(PyObject *self, const hk_draw_target *target, int ty
     hk_pcg64_ctx ctx;
     if (!extract_pcg64_ctx(self, &ctx)) HK_DECLINE(NULL);
 
-    PyObject *result = target->out != NULL
-        ? Py_NewRef((PyObject *)target->out)
-        : PyArray_SimpleNew(target->ndim, target->dims, type_num);
-    if (result == NULL) {
-        release_pcg64_ctx(&ctx);
-        HK_DECLINE(NULL);
+    PyObject *result = begin_draw(target, type_num, ctx.lock);
+    if (result != NULL) {
+        void *data = PyArray_DATA((PyArrayObject *)result);
+        Py_BEGIN_ALLOW_THREADS
+        fill(ctx.state, data, (size_t)target->total, params);
+        Py_END_ALLOW_THREADS
+        result = end_draw(result, ctx.lock, kernel);
     }
-    if (!acquire_pcg64_lock(&ctx)) {
-        Py_DECREF(result);
-        release_pcg64_ctx(&ctx);
-        HK_DECLINE(NULL);
-    }
-
-    void *data = PyArray_DATA((PyArrayObject *)result);
-    Py_BEGIN_ALLOW_THREADS
-    fill(ctx.state, data, (size_t)target->total, params);
-    Py_END_ALLOW_THREADS
-
-    const bool released = release_pcg64_lock(&ctx);
     release_pcg64_ctx(&ctx);
-    if (!released) {
-        Py_DECREF(result);
-        return NULL;
-    }
-    hk_take(kernel);
     return result;
 }
 
@@ -1771,13 +1822,13 @@ static PyObject *serve_one_integer(PyObject *self, const hk_int_plan *plan, cons
                                    const PyObject *dtype) {
     hk_pcg64_ctx ctx;
     if (!extract_pcg64_ctx(self, &ctx)) HK_DECLINE(NULL);
-    if (!acquire_pcg64_lock(&ctx)) {
+    if (!acquire_generator_lock(ctx.lock)) {
         release_pcg64_ctx(&ctx);
         HK_DECLINE(NULL);
     }
     uint64_t element = 0; // in its first `width` bytes; both machines are little-endian
     hk_fill_integers(ctx.state, plan, &element, 1);
-    const bool released = release_pcg64_lock(&ctx);
+    const bool released = release_generator_lock(ctx.lock);
     release_pcg64_ctx(&ctx);
     if (!released) return NULL;
     hk_take(type->kernel);
@@ -1832,6 +1883,86 @@ static PyObject *try_integers(PyObject *const *args, Py_ssize_t nargs, PyObject 
         HK_DECLINE(NULL);
     }
     return serve_draw(args[0], &target, type.type_num, fill_integers, &plan, type.kernel);
+}
+
+// ------------------------------------------------------------ RandomState
+
+// The first fields of a `RandomState`, in the order in which mtrand.pyx declares
+// them (checked by prepare_legacy()). Draws use `bitgen`, a copy of what the
+// bit generator's capsule holds. `kept` is NumPy's `aug_bitgen_t` without its
+// pointer.
+typedef struct {
+    PyObject_HEAD
+    void *vtable;
+    PyObject *bit_generator;
+    bitgen_t bitgen;
+    bitgen_t *aug_bitgen; // points to `bitgen`
+    hk_gauss kept;
+} hk_random_state;
+
+// The state that `self`, whose bit generator is an exact MT19937, draws from, or
+// NULL to decline. Called with the generator's lock held. `_bit_generator` is a public attribute, and NumPy goes on drawing from
+// `bitgen` when a program replaces it, so both must have the same state.
+static hk_mt19937_state *legacy_state(const hk_random_state *self) {
+    if (self->bitgen.next_double != expected_mt_next_double || self->aug_bitgen != &self->bitgen) HK_DECLINE(NULL);
+    PyObject *cap = PyObject_GetAttr(self->bit_generator, str_capsule);
+    const bitgen_t *own = cap != NULL ? (const bitgen_t *)PyCapsule_GetPointer(cap, "BitGenerator") : NULL;
+    Py_XDECREF(cap);
+    if (own == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(NULL);
+    }
+    hk_mt19937_state *st = (hk_mt19937_state *)self->bitgen.state;
+    // NumPy 2.4 lets `set_state` store any position.
+    if (own->state != st || st == NULL || st->pos < 0 || st->pos > HK_MT_WORDS) HK_DECLINE(NULL);
+    return st;
+}
+
+// Try to serve `RandomState.random_sample(size)` or, with `normal`,
+// `RandomState.standard_normal(size)`. Returns NULL to decline.
+static PyObject *try_legacy_draw(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, npy_intp min_n,
+                                 bool normal, hk_kernel kernel) {
+    if (nargs < 1 || Py_TYPE(args[0]) != random_state_type) HK_DECLINE(NULL);
+    PyObject *size;
+    if (!hk_bind_arguments(args + 1, nargs - 1, kwnames, LEGACY_PARAMS, 1, 1, &size)) HK_DECLINE(NULL);
+    hk_draw_target target;
+    if (!parse_new_target(size, min_n, &target)) HK_DECLINE(NULL);
+    hk_random_state *self = (hk_random_state *)args[0];
+    if (self->bit_generator == NULL || Py_TYPE(self->bit_generator) != mt19937_type) HK_DECLINE(NULL);
+
+    // Held, because the program can give `self` another generator meanwhile.
+    PyObject *bg = Py_NewRef(self->bit_generator);
+    PyObject *lock = PyObject_GetAttr(bg, str_lock);
+    if (lock == NULL) {
+        PyErr_Clear();
+        Py_DECREF(bg);
+        HK_DECLINE(NULL);
+    }
+    PyObject *result = begin_draw(&target, NPY_DOUBLE, lock);
+    if (result != NULL) {
+        // Another thread may have replaced the generator before this one got the
+        // lock.
+        hk_mt19937_state *st = self->bit_generator == bg ? legacy_state(self) : NULL;
+        if (st != NULL) {
+            double *data = (double *)PyArray_DATA((PyArrayObject *)result);
+            hk_gauss kept = self->kept;
+            Py_BEGIN_ALLOW_THREADS
+            if (normal) {
+                hk_mt_fill_normals(st, &kept, data, (size_t)target.total);
+            } else {
+                hk_mt_fill_doubles(st, data, (size_t)target.total);
+            }
+            Py_END_ALLOW_THREADS
+            if (normal) self->kept = kept;
+            result = end_draw(result, lock, kernel);
+        } else {
+            Py_CLEAR(result);
+            release_generator_lock(lock); // an exception is the caller's to see
+        }
+    }
+    Py_DECREF(lock);
+    Py_DECREF(bg);
+    return result;
 }
 
 // ------------------------------------------------------------ the wrappers
@@ -1895,6 +2026,26 @@ static PyObject *call_integers(PyObject *callable, PyObject *const *args, size_t
     if (result != NULL || PyErr_Occurred()) return result;
     hk_pass(HK_OP_INTEGERS);
     return random_slots[HK_RAND_SLOT_INTEGERS].orig_vcall(callable, args, nargsf, kwnames);
+}
+
+// Vectorcall wrapper installed on RandomState.random_sample.
+static PyObject *call_legacy_random_sample(PyObject *callable, PyObject *const *args, size_t nargsf,
+                                           PyObject *kwnames) {
+    PyObject *result = try_legacy_draw(args, PyVectorcall_NARGS(nargsf), kwnames, LEGACY_RANDOM_SAMPLE_MIN_N, false,
+                                       HK_LEGACY_RANDOM_SAMPLE_F64);
+    if (result != NULL || PyErr_Occurred()) return result;
+    hk_pass(HK_OP_LEGACY_RANDOM_SAMPLE);
+    return random_slots[HK_RAND_SLOT_LEGACY_RANDOM_SAMPLE].orig_vcall(callable, args, nargsf, kwnames);
+}
+
+// Vectorcall wrapper installed on RandomState.standard_normal.
+static PyObject *call_legacy_standard_normal(PyObject *callable, PyObject *const *args, size_t nargsf,
+                                             PyObject *kwnames) {
+    PyObject *result = try_legacy_draw(args, PyVectorcall_NARGS(nargsf), kwnames, LEGACY_STANDARD_NORMAL_MIN_N, true,
+                                       HK_LEGACY_STANDARD_NORMAL_F64);
+    if (result != NULL || PyErr_Occurred()) return result;
+    hk_pass(HK_OP_LEGACY_STANDARD_NORMAL);
+    return random_slots[HK_RAND_SLOT_LEGACY_STANDARD_NORMAL].orig_vcall(callable, args, nargsf, kwnames);
 }
 
 // ------------------------------------------------------------ apply and remove
@@ -2017,36 +2168,44 @@ static int verify_pcg64_layout(PyObject *pcg_cls) {
     return ok ? 0 : -1;
 }
 
-// Intern attribute names, cache NumPy types, build the loops' tables, and verify
-// PCG64 layout once.
-static int prepare_random(void) {
-    if (random_prepared) return 0;
+// Intern the attribute names that the hooks of both classes read.
+static int prepare_names(void) {
     if (str_bit_generator == NULL) str_bit_generator = PyUnicode_InternFromString("bit_generator");
     if (str_capsule == NULL) str_capsule = PyUnicode_InternFromString("capsule");
     if (str_lock == NULL) str_lock = PyUnicode_InternFromString("lock");
     if (str_acquire == NULL) str_acquire = PyUnicode_InternFromString("acquire");
     if (str_release == NULL) str_release = PyUnicode_InternFromString("release");
+    return str_bit_generator != NULL && str_capsule != NULL && str_lock != NULL
+        && str_acquire != NULL && str_release != NULL ? 0 : -1;
+}
+
+// Fetch the types `first` and `second` from numpy.random, as new references.
+static int import_random_types(const char *first, PyObject **first_type, const char *second, PyObject **second_type) {
+    PyObject *mod = PyImport_ImportModule("numpy.random");
+    if (mod == NULL) return -1;
+    *first_type = PyObject_GetAttrString(mod, first);
+    *second_type = *first_type != NULL ? PyObject_GetAttrString(mod, second) : NULL;
+    Py_DECREF(mod);
+    if (*first_type != NULL && *second_type != NULL && PyType_Check(*first_type) && PyType_Check(*second_type)) return 0;
+    Py_CLEAR(*first_type);
+    Py_CLEAR(*second_type);
+    if (!PyErr_Occurred()) PyErr_Format(PyExc_RuntimeError, "numpy.random %s or %s is not a type", first, second);
+    return -1;
+}
+
+// Cache NumPy types, build the loops' tables, and verify PCG64 layout once.
+static int prepare_random(void) {
+    if (random_prepared) return 0;
+    if (prepare_names() != 0) return -1;
     if (float64_type == NULL) float64_type = (PyObject *)&PyDoubleArrType_Type;
     if (float64_descr == NULL) float64_descr = (PyObject *)PyArray_DescrFromType(NPY_DOUBLE);
     if (float32_type == NULL) float32_type = (PyObject *)&PyFloat32ArrType_Type;
     if (float32_descr == NULL) float32_descr = (PyObject *)PyArray_DescrFromType(NPY_FLOAT);
-    if (str_bit_generator == NULL || str_capsule == NULL || str_lock == NULL
-        || str_acquire == NULL || str_release == NULL
-        || float64_descr == NULL || float32_descr == NULL) {
-        return -1;
-    }
+    if (float64_descr == NULL || float32_descr == NULL) return -1;
 
-    PyObject *mod = PyImport_ImportModule("numpy.random");
-    if (mod == NULL) return -1;
-    PyObject *gen_cls = PyObject_GetAttrString(mod, "Generator");
-    PyObject *pcg_cls = PyObject_GetAttrString(mod, "PCG64");
-    Py_DECREF(mod);
-    if (gen_cls == NULL || pcg_cls == NULL || !PyType_Check(gen_cls) || !PyType_Check(pcg_cls)) {
-        Py_XDECREF(gen_cls);
-        Py_XDECREF(pcg_cls);
-        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "numpy.random Generator or PCG64 is not a type");
-        return -1;
-    }
+    PyObject *gen_cls;
+    PyObject *pcg_cls;
+    if (import_random_types("Generator", &gen_cls, "PCG64", &pcg_cls) != 0) return -1;
 
     if (verify_pcg64_layout(pcg_cls) != 0) {
         Py_DECREF(gen_cls);
@@ -2062,26 +2221,138 @@ static int prepare_random(void) {
     return 0;
 }
 
-// Install a vectorcall hook on `Generator.<method_name>`. See hk_hook.apply.
+// Doubles drawn both ways when a `RandomState` is checked: more than one block
+// of state, so that a twist is among them, and half of another.
+#define HK_MT_PROBE_DOUBLES 500
+// The kept normal values that the check writes, each one way.
+#define HK_MT_PROBE_SET 0.123456789
+#define HK_MT_PROBE_READ -2.5
+
+// Whether `state`, the dict of `RandomState.get_state(legacy=False)`, holds the
+// fields of `self` and the words of `st`.
+static bool legacy_state_agrees(PyObject *state, const hk_random_state *self, const hk_mt19937_state *st) {
+    PyObject *inner = PyDict_Check(state) ? PyDict_GetItemString(state, "state") : NULL;
+    if (inner == NULL || !PyDict_Check(inner)) return false;
+    PyObject *key = PyDict_GetItemString(inner, "key");
+    PyObject *pos = PyDict_GetItemString(inner, "pos");
+    PyObject *has_gauss = PyDict_GetItemString(state, "has_gauss");
+    PyObject *gauss = PyDict_GetItemString(state, "gauss");
+    return key != NULL && PyArray_Check(key) && PyArray_TYPE((PyArrayObject *)key) == NPY_UINT32
+        && PyArray_SIZE((PyArrayObject *)key) == HK_MT_WORDS && PyArray_IS_C_CONTIGUOUS((PyArrayObject *)key)
+        && memcmp(PyArray_DATA((PyArrayObject *)key), st->key, sizeof(st->key)) == 0
+        && pos != NULL && PyLong_Check(pos) && PyLong_AsLong(pos) == st->pos
+        && has_gauss != NULL && PyLong_Check(has_gauss) && PyLong_AsLong(has_gauss) == self->kept.has_gauss
+        && gauss != NULL && PyFloat_Check(gauss) && PyFloat_AS_DOUBLE(gauss) == self->kept.gauss;
+}
+
+// Check `probe`, a new `RandomState` on a new MT19937, against hk_random_state
+// and hk_mt19937_state: what NumPy writes must be found in the fields, and what
+// is written to the fields must be found by NumPy. Then draw from both. Returns
+// false on a mismatch, with or without an exception set.
+static bool legacy_layout_holds(PyObject *probe) {
+    if (Py_TYPE(probe)->tp_basicsize < (Py_ssize_t)sizeof(hk_random_state)) return false;
+    hk_random_state *self = (hk_random_state *)probe;
+    PyObject *bg = PyObject_GetAttrString(probe, "_bit_generator");
+    if (bg == NULL) return false;
+    Py_DECREF(bg); // `probe` keeps it
+    if (self->bit_generator != bg || self->aug_bitgen != &self->bitgen) return false;
+    PyObject *cap = PyObject_GetAttr(bg, str_capsule);
+    if (cap == NULL) return false;
+    const bitgen_t *own = (const bitgen_t *)PyCapsule_GetPointer(cap, "BitGenerator");
+    const bool copied = own != NULL && memcmp(own, &self->bitgen, sizeof(*own)) == 0;
+    Py_DECREF(cap);
+    if (!copied || self->bitgen.state == NULL || self->bitgen.next_double == NULL) return false;
+    hk_mt19937_state *st = (hk_mt19937_state *)self->bitgen.state;
+
+    // From NumPy to the fields.
+    PyObject *get_state = PyObject_GetAttrString(probe, "get_state");
+    PyObject *state = get_state != NULL ? PyObject_CallFunctionObjArgs(get_state, Py_False, NULL) : NULL;
+    PyObject *set = NULL;
+    bool ok = state != NULL && legacy_state_agrees(state, self, st);
+    if (ok) {
+        PyObject *one = PyLong_FromLong(1);
+        PyObject *value = PyFloat_FromDouble(HK_MT_PROBE_SET);
+        ok = one != NULL && value != NULL && PyDict_SetItemString(state, "has_gauss", one) == 0
+            && PyDict_SetItemString(state, "gauss", value) == 0;
+        Py_XDECREF(one);
+        Py_XDECREF(value);
+    }
+    if (ok) {
+        set = PyObject_CallMethod(probe, "set_state", "O", state);
+        ok = set != NULL && self->kept.has_gauss == 1 && self->kept.gauss == HK_MT_PROBE_SET;
+    }
+    Py_XDECREF(set);
+    Py_XDECREF(state);
+
+    // From the fields to NumPy.
+    if (ok) {
+        self->kept.has_gauss = 0;
+        self->kept.gauss = HK_MT_PROBE_READ;
+        state = PyObject_CallFunctionObjArgs(get_state, Py_False, NULL);
+        ok = state != NULL && legacy_state_agrees(state, self, st);
+        Py_XDECREF(state);
+    }
+    Py_XDECREF(get_state);
+    if (!ok) return false;
+
+    // The generator itself, across a twist.
+    hk_mt19937_state ours = *st;
+    double drawn[HK_MT_PROBE_DOUBLES];
+    hk_mt_fill_doubles(&ours, drawn, HK_MT_PROBE_DOUBLES);
+    for (int i = 0; i < HK_MT_PROBE_DOUBLES; i++) {
+        if (self->bitgen.next_double(st) != drawn[i]) return false;
+    }
+    return memcmp(&ours, st, sizeof(ours)) == 0;
+}
+
+// Cache `RandomState` and `MT19937` and check their layout once, on objects made
+// for it. The global `RandomState` of np.random is not touched.
+static int prepare_legacy(void) {
+    if (legacy_prepared) return 0;
+    if (prepare_names() != 0) return -1;
+    PyObject *rs_cls;
+    PyObject *mt_cls;
+    if (import_random_types("RandomState", &rs_cls, "MT19937", &mt_cls) != 0) return -1;
+    PyObject *bg = PyObject_CallFunction(mt_cls, "i", 0);
+    PyObject *probe = bg != NULL ? PyObject_CallOneArg(rs_cls, bg) : NULL;
+    const bool ok = probe != NULL && legacy_layout_holds(probe);
+    if (ok) {
+        expected_mt_next_double = ((hk_random_state *)probe)->bitgen.next_double;
+        Py_XSETREF(random_state_type, (PyTypeObject *)Py_NewRef(rs_cls));
+        Py_XSETREF(mt19937_type, (PyTypeObject *)Py_NewRef(mt_cls));
+        legacy_prepared = true;
+    } else if (!PyErr_Occurred()) {
+        PyErr_SetString(PyExc_RuntimeError, "RandomState C layout does not match hook expectations");
+    }
+    Py_XDECREF(probe);
+    Py_XDECREF(bg);
+    Py_DECREF(mt_cls);
+    Py_DECREF(rs_cls);
+    return ok ? 0 : -1;
+}
+
+// Install a vectorcall hook on a method of `Generator` or `RandomState`. See
+// hk_hook.apply.
 static int random_apply(int index) {
     if (index < 0 || index >= HK_RAND_SLOT_COUNT) return -1;
-    if (prepare_random() != 0) return -1;
     hk_random_slot *slot = &random_slots[index];
-    PyObject *dict = generator_type->tp_dict;
+    const hk_random_owner *owner = slot->owner;
+    if (owner->prepare() != 0) return -1;
+    PyObject *dict = (*owner->type)->tp_dict;
     PyObject *fn = dict != NULL ? PyDict_GetItemString(dict, slot->method_name) : NULL;
     if (fn == NULL) {
-        PyErr_Format(PyExc_RuntimeError, "Generator.%s not found", slot->method_name);
+        PyErr_Format(PyExc_RuntimeError, "%s.%s not found", owner->name, slot->method_name);
         return -1;
     }
     PyTypeObject *fnt = Py_TYPE(fn);
     if (!PyType_HasFeature(fnt, Py_TPFLAGS_HAVE_VECTORCALL) || fnt->tp_vectorcall_offset <= 0) {
-        PyErr_Format(PyExc_RuntimeError, "Generator.%s lacks vectorcall slot", slot->method_name);
+        PyErr_Format(PyExc_RuntimeError, "%s.%s lacks vectorcall slot", owner->name, slot->method_name);
         return -1;
     }
     slot->vcall_offset = fnt->tp_vectorcall_offset;
     vectorcallfunc current = *call_pointer(slot, fn);
     if (current == NULL) {
-        PyErr_Format(PyExc_RuntimeError, "Generator.%s vectorcall slot is NULL", slot->method_name);
+        PyErr_Format(PyExc_RuntimeError, "%s.%s vectorcall slot is NULL", owner->name, slot->method_name);
         return -1;
     }
     slot->orig_vcall = current;
@@ -2111,5 +2382,7 @@ hk_hook hk_random_hooks[] = {
     {"random.standard_exponential", random_apply, random_remove, HK_RAND_SLOT_STANDARD_EXPONENTIAL, false},
     {"random.exponential", random_apply, random_remove, HK_RAND_SLOT_EXPONENTIAL, false},
     {"random.integers", random_apply, random_remove, HK_RAND_SLOT_INTEGERS, false},
+    {"random.legacy_random_sample", random_apply, random_remove, HK_RAND_SLOT_LEGACY_RANDOM_SAMPLE, false},
+    {"random.legacy_standard_normal", random_apply, random_remove, HK_RAND_SLOT_LEGACY_STANDARD_NORMAL, false},
     {NULL, NULL, NULL, 0, false},
 };

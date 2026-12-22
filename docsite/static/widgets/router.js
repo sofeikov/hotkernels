@@ -83,6 +83,10 @@ const STANDARD_EXPONENTIAL_MIN_N = 256;
 const EXPONENTIAL_MIN_N = 256;
 const RANDOM_MIN_N = 256;
 const INTEGERS_MIN_N = 1;
+// Fewest elements routed to legacy_random_sample_f64 and
+// legacy_standard_normal_f64 (hook_random.c).
+const LEGACY_RANDOM_SAMPLE_MIN_N = 256;
+const LEGACY_STANDARD_NORMAL_MIN_N = 256;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };

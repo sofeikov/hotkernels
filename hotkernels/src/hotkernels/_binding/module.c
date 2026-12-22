@@ -91,6 +91,7 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "standard_exponential_f64", "standard_exponential_f32", "exponential_f64",
     "integers_i64", "integers_i32", "integers_i16", "integers_i8",
     "integers_u64", "integers_u32", "integers_u16", "integers_u8", "integers_bool",
+    "legacy_random_sample_f64", "legacy_standard_normal_f64",
 };
 
 // Operation names, in the order of hk_operation.
@@ -105,6 +106,7 @@ const char *const hk_operation_names[HK_OPERATION_COUNT] = {
     "fft2", "ifft2", "rfft2", "irfft2",
     "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax", "bn.nanmedian",
     "standard_normal", "normal", "random", "uniform", "standard_exponential", "exponential", "integers",
+    "legacy_random_sample", "legacy_standard_normal",
 };
 
 // Every table of hooks, in the order hooks are listed to Python: deepest first.
