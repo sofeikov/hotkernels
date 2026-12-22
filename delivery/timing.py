@@ -1238,21 +1238,81 @@ def _ix_lists(n: int) -> tuple:
     return (list(range(n)), list(range(IX_COLUMNS)))
 
 
-# Fewest elements for which `rng.standard_normal`, `rng.normal`, and
-# `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
+# Fewest elements for which `rng.standard_normal`, `rng.normal`, `rng.uniform`,
+# `rng.standard_exponential`, `rng.exponential`, and `rng.random` take their fused
+# 4-way PCG64 loops (hook_random.c).
 STANDARD_NORMAL_MIN_N = 256
 NORMAL_MIN_N = 256
+UNIFORM_MIN_N = 256
+STANDARD_EXPONENTIAL_MIN_N = 256
+EXPONENTIAL_MIN_N = 256
 RANDOM_MIN_N = 256
+# The same for `np.random.random_sample` and `np.random.standard_normal`, which
+# `np.random.rand` and `np.random.randn` call, on MT19937.
+LEGACY_RANDOM_SAMPLE_MIN_N = 256
+LEGACY_STANDARD_NORMAL_MIN_N = 256
+
+
+# Length of the array `rng.choice` is timed on.
+CHOICE_ITEMS = 1000
 
 
 def _rng_size(n: int) -> tuple[np.random.Generator, int]:
-    """Return a seeded PCG64 Generator and 1D element count for timing `rng.standard_normal`."""
+    """Return a seeded PCG64 Generator and 1D element count for timing a `Generator` method."""
     return (np.random.default_rng(SEED), n)
 
 
 def _rng_matrix(n: int) -> tuple[np.random.Generator, tuple[int, int]]:
-    """Return a seeded PCG64 Generator and `(n // 4, 4)` shape for timing `rng.standard_normal`."""
+    """Return a seeded PCG64 Generator and `(n // 4, 4)` shape for timing a `Generator` method."""
     return (np.random.default_rng(SEED), (max(1, n // 4), 4))
+
+
+def _legacy_size(n: int) -> tuple[np.random.RandomState, int]:
+    """Build the arguments of a one-dimensional draw from the legacy `RandomState`.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A seeded `RandomState`, and `n`.
+    """
+    return (np.random.RandomState(SEED), n)
+
+
+def _legacy_matrix(n: int) -> tuple[np.random.RandomState, tuple[int, int]]:
+    """Build the arguments of a two-dimensional draw from the legacy `RandomState`.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A seeded `RandomState`, and the shape `(n // 4, 4)`.
+    """
+    return (np.random.RandomState(SEED), (max(1, n // 4), 4))
+
+
+def _rng_highs(n: int) -> tuple[np.random.Generator, np.ndarray]:
+    """Build the arguments of `Generator.integers` with an array of bounds, which goes to NumPy.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A seeded PCG64 Generator and `n` open upper bounds from 1 to CHOICE_ITEMS.
+    """
+    return (np.random.default_rng(SEED), np.arange(n) % CHOICE_ITEMS + 1)
+
+
+def _rng_choice(n: int) -> tuple[np.random.Generator, np.ndarray, int]:
+    """Build the arguments of `Generator.choice` from an array.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A seeded PCG64 Generator, CHOICE_ITEMS numbers to choose from, and `n`.
+    """
+    return (np.random.default_rng(SEED), np.arange(CHOICE_ITEMS, dtype=np.float64), n)
 
 
 def _ix_mask_list(n: int) -> tuple:
@@ -1411,6 +1471,70 @@ TAKEN: tuple[Timed, ...] = (
           _rng_size, lambda rng, size: rng.random(size), "random_f64", min_n=RANDOM_MIN_N),
     Timed("random", "rng.random((n // 4, 4))", "float64, PCG64",
           _rng_matrix, lambda rng, shape: rng.random(shape), "random_f64", min_n=RANDOM_MIN_N),
+    Timed("random", "rng.random(n, dtype=float32)", "float32, PCG64",
+          _rng_size, lambda rng, size: rng.random(size, dtype=np.float32), "random_f32", min_n=RANDOM_MIN_N),
+    Timed("random", "rng.random((n // 4, 4), dtype=float32)", "float32, PCG64",
+          _rng_matrix, lambda rng, shape: rng.random(shape, dtype=np.float32), "random_f32", min_n=RANDOM_MIN_N),
+    Timed("uniform", "rng.uniform(-1.5, 2.5, size=n)", "float64, PCG64",
+          _rng_size, lambda rng, size: rng.uniform(-1.5, 2.5, size=size), "uniform_f64", min_n=UNIFORM_MIN_N),
+    Timed("uniform", "rng.uniform(-1.5, 2.5, size=(n // 4, 4))", "float64, PCG64",
+          _rng_matrix, lambda rng, shape: rng.uniform(-1.5, 2.5, size=shape), "uniform_f64", min_n=UNIFORM_MIN_N),
+    Timed("standard_exponential", "rng.standard_exponential(n)", "float64, PCG64",
+          _rng_size, lambda rng, size: rng.standard_exponential(size), "standard_exponential_f64",
+          min_n=STANDARD_EXPONENTIAL_MIN_N),
+    Timed("standard_exponential", "rng.standard_exponential((n // 4, 4))", "float64, PCG64",
+          _rng_matrix, lambda rng, shape: rng.standard_exponential(shape), "standard_exponential_f64",
+          min_n=STANDARD_EXPONENTIAL_MIN_N),
+    Timed("standard_exponential", "rng.standard_exponential(n, dtype=float32)", "float32, PCG64",
+          _rng_size, lambda rng, size: rng.standard_exponential(size, dtype=np.float32), "standard_exponential_f32",
+          min_n=STANDARD_EXPONENTIAL_MIN_N),
+    Timed("standard_exponential", "rng.standard_exponential((n // 4, 4), dtype=float32)", "float32, PCG64",
+          _rng_matrix, lambda rng, shape: rng.standard_exponential(shape, dtype=np.float32),
+          "standard_exponential_f32", min_n=STANDARD_EXPONENTIAL_MIN_N),
+    Timed("exponential", "rng.exponential(2.5, size=n)", "float64, PCG64",
+          _rng_size, lambda rng, size: rng.exponential(2.5, size=size), "exponential_f64", min_n=EXPONENTIAL_MIN_N),
+    Timed("exponential", "rng.exponential(2.5, size=(n // 4, 4))", "float64, PCG64",
+          _rng_matrix, lambda rng, shape: rng.exponential(2.5, size=shape), "exponential_f64",
+          min_n=EXPONENTIAL_MIN_N),
+    Timed("integers", "rng.integers(0, 10, size=n)", "int64, PCG64",
+          _rng_size, lambda rng, size: rng.integers(0, 10, size=size), "integers_i64"),
+    Timed("integers", "rng.integers(0, 10**9, size=n)", "int64, PCG64",
+          _rng_size, lambda rng, size: rng.integers(0, 10**9, size=size), "integers_i64"),
+    Timed("integers", "rng.integers(0, 10**12, size=n)", "int64, PCG64",
+          _rng_size, lambda rng, size: rng.integers(0, 10**12, size=size), "integers_i64"),
+    Timed("integers", "rng.integers(2**64, size=n, dtype=uint64)", "uint64, PCG64",
+          _rng_size, lambda rng, size: rng.integers(2**64, size=size, dtype=np.uint64), "integers_u64"),
+    Timed("integers", "rng.integers(0, 10, size=n, dtype=int32)", "int32, PCG64",
+          _rng_size, lambda rng, size: rng.integers(0, 10, size=size, dtype=np.int32), "integers_i32"),
+    Timed("integers", "rng.integers(2**32, size=n, dtype=uint32)", "uint32, PCG64",
+          _rng_size, lambda rng, size: rng.integers(2**32, size=size, dtype=np.uint32), "integers_u32"),
+    Timed("integers", "rng.integers(0, 1000, size=n, dtype=int16)", "int16, PCG64",
+          _rng_size, lambda rng, size: rng.integers(0, 1000, size=size, dtype=np.int16), "integers_i16"),
+    Timed("integers", "rng.integers(0, 1000, size=n, dtype=uint16)", "uint16, PCG64",
+          _rng_size, lambda rng, size: rng.integers(0, 1000, size=size, dtype=np.uint16), "integers_u16"),
+    Timed("integers", "rng.integers(-5, 5, size=n, dtype=int8)", "int8, PCG64",
+          _rng_size, lambda rng, size: rng.integers(-5, 5, size=size, dtype=np.int8), "integers_i8"),
+    Timed("integers", "rng.integers(0, 256, size=n, dtype=uint8)", "uint8, PCG64",
+          _rng_size, lambda rng, size: rng.integers(0, 256, size=size, dtype=np.uint8), "integers_u8"),
+    Timed("integers", "rng.integers(0, 2, size=n, dtype=bool)", "bool, PCG64",
+          _rng_size, lambda rng, size: rng.integers(0, 2, size=size, dtype=np.bool_), "integers_bool"),
+    Timed("integers", "rng.integers(10)", "int64, PCG64",
+          _rng_size, lambda rng, size: rng.integers(10), "integers_i64", sizes=(1,)),
+    Timed("integers", "rng.choice(1000, size=n)", "int64, PCG64",
+          _rng_size, lambda rng, size: rng.choice(CHOICE_ITEMS, size=size), "integers_i64"),
+    Timed("integers", "rng.choice(items, size=n)", "1,000 float64 items, PCG64",
+          _rng_choice, lambda rng, items, size: rng.choice(items, size=size), "integers_i64"),
+    Timed("legacy_random_sample", "np.random.rand(n)", "float64, MT19937",
+          _legacy_size, lambda rs, size: rs.rand(size), "legacy_random_sample_f64", min_n=LEGACY_RANDOM_SAMPLE_MIN_N),
+    Timed("legacy_random_sample", "np.random.random((n // 4, 4))", "float64, MT19937",
+          _legacy_matrix, lambda rs, shape: rs.random(shape), "legacy_random_sample_f64",
+          min_n=LEGACY_RANDOM_SAMPLE_MIN_N),
+    Timed("legacy_standard_normal", "np.random.randn(n)", "float64, MT19937",
+          _legacy_size, lambda rs, size: rs.randn(size), "legacy_standard_normal_f64",
+          min_n=LEGACY_STANDARD_NORMAL_MIN_N),
+    Timed("legacy_standard_normal", "np.random.standard_normal((n // 4, 4))", "float64, MT19937",
+          _legacy_matrix, lambda rs, shape: rs.standard_normal(shape), "legacy_standard_normal_f64",
+          min_n=LEGACY_STANDARD_NORMAL_MIN_N),
     Timed("nanmean", "np.nanmean(x)", "float64, 10% NaN", _floats_with_nans, np.nanmean, "nanmean_f64"),
     Timed("nanvar", "np.nanvar(x)", "float64, 10% NaN", _floats_with_nans, np.nanvar, "nanvar_f64"),
     Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),
@@ -1715,6 +1839,10 @@ LEFT: tuple[Timed, ...] = (
           sizes=FLATNONZERO_SIZES),
     Timed("ix_", "np.ix_(mask, cols)", "a list of bools", _ix_mask_list, np.ix_, None, sizes=IX_SIZES),
     Timed("nanvar", "np.nanstd(x)", "float32", partial(_floats, np.float32), np.nanstd, None),
+    Timed("integers", "rng.integers(0, highs)", "int64, an array of bounds", _rng_highs,
+          lambda rng, highs: rng.integers(0, highs), None),
+    Timed("integers", "rng.choice(2 * n, size=n, replace=False)", "int64, PCG64",
+          _rng_size, lambda rng, size: rng.choice(2 * size, size=size, replace=False), None),
     Timed("inplace", "a + b", "float64", _two_floats, np.add, None),
     Timed("inplace", "w -= 0.5", "float64", partial(_floats, np.float64), _subtract_scalar, None),
     Timed("inplace", "a + b", "float32", _two_float32s, np.add, None),

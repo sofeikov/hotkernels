@@ -249,12 +249,21 @@ PROBE_ATAN2_SPECIALS = (
     0xFFF8000000001234, 0x7FF8000000000000, 0x3FF0000000000000, 0xBFF8000000000000,
 )
 
-# Fewest elements for which `rng.standard_normal`, `rng.normal`, and
-# `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
+# Fewest elements for which `rng.standard_normal`, `rng.normal`, `rng.uniform`,
+# `rng.standard_exponential`, `rng.exponential`, and `rng.random` take their fused
+# 4-way PCG64 loops (hook_random.c).
 STANDARD_NORMAL_MIN_N = 256
 NORMAL_MIN_N = 256
+UNIFORM_MIN_N = 256
+STANDARD_EXPONENTIAL_MIN_N = 256
+EXPONENTIAL_MIN_N = 256
 RANDOM_MIN_N = 256
-# Seed, sizes, and FMA-sensitive normal parameters for the random probes.
+# The same for `np.random.random_sample` and `np.random.standard_normal`, which
+# `np.random.rand` and `np.random.randn` call, on MT19937.
+LEGACY_RANDOM_SAMPLE_MIN_N = 256
+LEGACY_STANDARD_NORMAL_MIN_N = 256
+# Seed, sizes, and FMA-sensitive normal, uniform and exponential parameters for
+# the random probes.
 PROBE_RANDOM_SEED = 584
 PROBE_RANDOM_N = 1024
 PROBE_RANDOM_F32_N = 2048
@@ -262,6 +271,20 @@ PROBE_RANDOM_SHAPE = (16, 20)
 PROBE_RANDOM_TAIL = 16
 PROBE_NORMAL_LOC = 3.141592653589793
 PROBE_NORMAL_SCALE = 2.718281828459045
+PROBE_UNIFORM_LOW = -2.718281828459045
+PROBE_UNIFORM_HIGH = 3.141592653589793
+PROBE_EXPONENTIAL_SCALE = 2.718281828459045
+# Seed and size of an exponential draw whose values include the Ziggurat's tail,
+# which one draw in 2,200 reaches, on both element types.
+PROBE_EXPONENTIAL_SEED = 591
+PROBE_EXPONENTIAL_N = 2048
+# Odd sizes of the `integers` probe, so that its draws leave and find a cached
+# half word.
+PROBE_INTEGERS_N = 1025
+PROBE_INTEGERS_SHAPE = (15, 17)
+# Sizes of the `RandomState` probes: more than one block of 624 words, and an odd
+# number that leaves a normal value for the next draw.
+PROBE_LEGACY_SIZES = (1025, (16, 20), 1024)
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -2913,6 +2936,163 @@ def _random_random() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     return a, b, out, tail
 
 
+def _random_random_f32() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe `random.random` on float32 from both `has_uint32` states.
+
+    The odd draw leaves half a word cached, so the draw into `out=` starts from
+    `has_uint32 == 1`. The trailing draws are below RANDOM_MIN_N or of `integers`,
+    which is hooked after this one, so NumPy serves them and any drift in the
+    cached half word fails the probe.
+
+    Returns:
+        2D draw, odd 1D draw, `out=` buffer drawn from a cached half word,
+        trailing float32 draw, and trailing uint32 draw.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 4)
+    a = rng.random(PROBE_RANDOM_SHAPE, dtype=np.float32)
+    b = rng.random(PROBE_RANDOM_N + 1, dtype=np.float32)
+    out = np.empty(PROBE_RANDOM_SHAPE, dtype=np.float32)
+    rng.random(dtype=np.float32, out=out)
+    tail_f32 = rng.random(PROBE_RANDOM_TAIL, dtype=np.float32)
+    tail_u32 = rng.integers(0, 1000, size=PROBE_RANDOM_TAIL, dtype=np.uint32)
+    return a, b, out, tail_f32, tail_u32
+
+
+def _random_uniform() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the `random.uniform` hook with FMA-sensitive bounds and an empty range.
+
+    Returns:
+        1D draw, 2D draw, `low == high == -0.0` draw, and trailing NumPy draw.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 5)
+    a = rng.uniform(PROBE_UNIFORM_LOW, PROBE_UNIFORM_HIGH, size=PROBE_RANDOM_N)
+    b = rng.uniform(-2.0, 0.5, size=PROBE_RANDOM_SHAPE)
+    c = rng.uniform(-0.0, -0.0, size=PROBE_RANDOM_N)
+    tail = rng.uniform(1.0, 2.0, size=PROBE_RANDOM_TAIL)
+    return a, b, c, tail
+
+
+def _random_standard_exponential(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe `random.standard_exponential` with wedge and tail rejections.
+
+    The odd draw follows a single `uint32`, so on float32 it starts from a cached
+    half word. The trailing draws are below STANDARD_EXPONENTIAL_MIN_N or of
+    `integers`, which is hooked after this one, so NumPy serves them and any drift
+    in the state fails the probe.
+
+    Args:
+        dtype: `np.float64` or `np.float32`.
+
+    Returns:
+        1D draw, odd 1D draw after a `uint32`, `out=` buffer, trailing draw of
+        `dtype`, and trailing uint32 draw.
+    """
+    rng = np.random.default_rng(PROBE_EXPONENTIAL_SEED)
+    a = rng.standard_exponential(PROBE_EXPONENTIAL_N, dtype=dtype)
+    rng.integers(0, 1000, size=1, dtype=np.uint32)
+    b = rng.standard_exponential(PROBE_RANDOM_N + 1, dtype=dtype, method="zig")
+    out = np.empty(PROBE_RANDOM_SHAPE, dtype=dtype)
+    rng.standard_exponential(dtype=dtype, out=out)
+    tail = rng.standard_exponential(PROBE_RANDOM_TAIL, dtype=dtype)
+    tail_u32 = rng.integers(0, 1000, size=PROBE_RANDOM_TAIL, dtype=np.uint32)
+    return a, b, out, tail, tail_u32
+
+
+def _random_exponential() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the `random.exponential` hook with an inexact scale and a zero one.
+
+    Returns:
+        1D draw, 2D draw, `scale=0.0` draw, and trailing NumPy draw.
+    """
+    rng = np.random.default_rng(PROBE_EXPONENTIAL_SEED)
+    a = rng.exponential(PROBE_EXPONENTIAL_SCALE, size=PROBE_EXPONENTIAL_N)
+    b = rng.exponential(0.1, size=PROBE_RANDOM_SHAPE)
+    c = rng.exponential(0.0, size=PROBE_RANDOM_N)
+    tail = rng.exponential(2.0, size=PROBE_RANDOM_TAIL)
+    return a, b, c, tail
+
+
+def _random_integers(dtype: type) -> tuple[object, ...]:
+    """Probe `random.integers` on one integer type with each way it reads the stream.
+
+    A range of `2**(b - 1) + 1` values rejects nearly half of the units of `b`
+    bits, which is the most any range can. The whole range of the type rejects
+    none. The trailing draws are below the other methods' thresholds, so NumPy
+    serves them and any drift in the state fails the probe.
+
+    Args:
+        dtype: NumPy integer type to draw.
+
+    Returns:
+        Draws from a small range, a range with many rejections and the whole
+        range, on 64-bit types a second one with many rejections, which comes
+        from 32-bit units, then a scalar, and trailing float32 and float64 draws.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 6)
+    info = np.iinfo(dtype)
+    low = int(info.min)
+    draws = [
+        rng.integers(0, 10, size=PROBE_INTEGERS_N, dtype=dtype),
+        rng.integers(low, low + 2 ** (info.bits - 1) + 1, size=PROBE_INTEGERS_N, dtype=dtype),
+        rng.integers(low, int(info.max), size=PROBE_INTEGERS_SHAPE, dtype=dtype, endpoint=True),
+    ]
+    if info.bits == 64:
+        draws.append(rng.integers(low, low + 2**31 + 1, size=PROBE_INTEGERS_N, dtype=dtype))
+    draws.append(rng.integers(100, dtype=dtype))
+    return (*draws, rng.standard_normal(PROBE_RANDOM_TAIL, dtype=np.float32), rng.random(PROBE_RANDOM_TAIL))
+
+
+def _random_integers_bool() -> tuple[object, ...]:
+    """Probe `random.integers` on `bool`, from both `has_uint32` states.
+
+    Returns:
+        2D draw, which leaves half a word cached, 1D draw, scalar, and trailing
+        NumPy draws on float32 and float64.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 7)
+    a = rng.integers(0, 2, size=PROBE_INTEGERS_SHAPE, dtype=np.bool_)
+    b = rng.integers(0, 1, size=PROBE_INTEGERS_N, dtype=bool, endpoint=True)
+    c = rng.integers(2, dtype=np.bool_)
+    return a, b, c, rng.standard_normal(PROBE_RANDOM_TAIL, dtype=np.float32), rng.random(PROBE_RANDOM_TAIL)
+
+
+def _random_legacy(method: str) -> tuple[object, ...]:
+    """Probe a hooked method of the legacy `RandomState`, across several twists.
+
+    One generator starts at an even word of its state and one at an odd word, as
+    `np.random` itself does until it is seeded. Both are made here, so the global
+    `np.random` keeps its state. The trailing draws are below the hooks' minimum,
+    and `randint` is not hooked, so NumPy serves them.
+
+    Args:
+        method: `"rand"` or `"randn"`.
+
+    Returns:
+        For each generator the draws of PROBE_LEGACY_SIZES, a short draw of either
+        method, a draw of `randint`, and the words, position, and kept normal
+        value of the state.
+    """
+    results: list[object] = []
+    for generator in (np.random.RandomState(PROBE_RANDOM_SEED + 8),
+                      np.random.RandomState(np.random.MT19937(PROBE_RANDOM_SEED + 8))):
+        draw = getattr(generator, method)
+        for size in PROBE_LEGACY_SIZES:
+            results.append(draw(*size) if isinstance(size, tuple) else draw(size))
+        results.append(generator.rand(PROBE_RANDOM_TAIL))
+        results.append(generator.randn(PROBE_RANDOM_TAIL + 1))
+        results.append(generator.randint(0, 1000, size=PROBE_RANDOM_TAIL))
+        _, key, pos, has_gauss, gauss = generator.get_state()
+        results.extend((key, np.array([pos, has_gauss]), np.array([gauss])))
+    return tuple(results)
+
+
+# The integer types `rng.integers` draws, by the name of their kernel.
+INTEGERS_KERNELS: tuple[tuple[str, type], ...] = (
+    ("integers_i64", np.int64), ("integers_i32", np.int32), ("integers_i16", np.int16), ("integers_i8", np.int8),
+    ("integers_u64", np.uint64), ("integers_u32", np.uint32), ("integers_u16", np.uint16), ("integers_u8", np.uint8),
+)
+
+
 # Every hook, in the order install() applies them: the deepest first.
 HOOKS: tuple[Hook, ...] = (
     Hook("slot.argmax.f32", TYPE_SLOT, (Probe("argmax_f32", partial(_argext_method, np.float32, "argmax", 1.0)),)),
@@ -3373,7 +3553,28 @@ HOOKS: tuple[Hook, ...] = (
         Probe("standard_normal_f32", _random_standard_normal_f32),
     )),
     Hook("random.normal", FUNCTION, (Probe("normal_f64", _random_normal),)),
-    Hook("random.random", FUNCTION, (Probe("random_f64", _random_random),)),
+    Hook("random.random", FUNCTION, (
+        Probe("random_f64", _random_random),
+        Probe("random_f32", _random_random_f32),
+    )),
+    Hook("random.uniform", FUNCTION, (Probe("uniform_f64", _random_uniform),)),
+    Hook("random.standard_exponential", FUNCTION, (
+        Probe("standard_exponential_f64", partial(_random_standard_exponential, np.float64)),
+        Probe("standard_exponential_f32", partial(_random_standard_exponential, np.float32)),
+    )),
+    Hook("random.exponential", FUNCTION, (Probe("exponential_f64", _random_exponential),)),
+    # After the others, whose probes check their state with draws of `integers`.
+    Hook("random.integers", FUNCTION, (
+        *(Probe(kernel, partial(_random_integers, dtype)) for kernel, dtype in INTEGERS_KERNELS),
+        Probe("integers_bool", _random_integers_bool),
+    )),
+    # The same kind of hook on the legacy numpy.random.RandomState (MT19937).
+    Hook("random_state.random_sample", FUNCTION, (
+        Probe("legacy_random_sample_f64", partial(_random_legacy, "rand")),
+    )),
+    Hook("random_state.standard_normal", FUNCTION, (
+        Probe("legacy_standard_normal_f64", partial(_random_legacy, "randn")),
+    )),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -3767,4 +3968,21 @@ KERNELS: tuple[KernelInfo, ...] = (
                ("random.normal",), builtin=True),
     KernelInfo("random_f64", "rng.random", "float64", "random",
                ("random.random",), builtin=True),
+    KernelInfo("random_f32", "rng.random", "float32", "random",
+               ("random.random",), builtin=True),
+    KernelInfo("uniform_f64", "rng.uniform", "float64", "uniform",
+               ("random.uniform",), builtin=True),
+    KernelInfo("standard_exponential_f64", "rng.standard_exponential", "float64", "standard_exponential",
+               ("random.standard_exponential",), builtin=True),
+    KernelInfo("standard_exponential_f32", "rng.standard_exponential", "float32", "standard_exponential",
+               ("random.standard_exponential",), builtin=True),
+    KernelInfo("exponential_f64", "rng.exponential", "float64", "exponential",
+               ("random.exponential",), builtin=True),
+    *(KernelInfo(kernel, "rng.integers", np.dtype(dtype).name, "integers", ("random.integers",), builtin=True)
+      for kernel, dtype in (*INTEGERS_KERNELS, ("integers_bool", np.bool_))),
+    # Loops on MT19937, exact values and `get_state()`.
+    KernelInfo("legacy_random_sample_f64", "np.random.rand", "float64", "legacy_random_sample",
+               ("random_state.random_sample",), builtin=True),
+    KernelInfo("legacy_standard_normal_f64", "np.random.randn", "float64", "legacy_standard_normal",
+               ("random_state.standard_normal",), builtin=True),
 )

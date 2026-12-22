@@ -73,10 +73,20 @@ const FFT_RFFT_MIN_N = 4;
 // Largest |k| routed to pow_int_inexact_f64 (POW_INT_MAX_ABS_K in hook_loop.c).
 const POW_INT_MAX_ABS_K = 16;
 // Fewest elements routed to standard_normal_f64 / standard_normal_f32,
-// normal_f64, and random_f64 (hook_random.c).
+// normal_f64, uniform_f64, standard_exponential_f64 / standard_exponential_f32,
+// exponential_f64, random_f64 / random_f32, and the integers_* loops
+// (hook_random.c).
 const STANDARD_NORMAL_MIN_N = 256;
 const NORMAL_MIN_N = 256;
+const UNIFORM_MIN_N = 256;
+const STANDARD_EXPONENTIAL_MIN_N = 256;
+const EXPONENTIAL_MIN_N = 256;
 const RANDOM_MIN_N = 256;
+const INTEGERS_MIN_N = 1;
+// Fewest elements routed to legacy_random_sample_f64 and
+// legacy_standard_normal_f64 (hook_random.c).
+const LEGACY_RANDOM_SAMPLE_MIN_N = 256;
+const LEGACY_STANDARD_NORMAL_MIN_N = 256;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
@@ -1664,14 +1674,82 @@ const STATEMENTS = [
         given: ["exact numpy.random.Generator backed by exact PCG64", "finite scalar loc and scale with non-negative sign bit (scale=-0.0 goes to NumPy)", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
     ],
   },
-  { // hook_random.c call_random and random_pcg64_f64.
+  { // hook_random.c call_uniform and uniform_words_f64.
+    family: ELEM, code: "rng.uniform(low, high, size)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("uniform_f64")), OTHER], typeText: "scalar low and high",
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${UNIFORM_MIN_N} elements`, ok: (n) => n >= UNIFORM_MIN_N },
+        layout: "new float64 array (size must be an int or non-empty tuple of ints)",
+        given: ["exact numpy.random.Generator backed by exact PCG64", "high - low is finite and not negative (-0.0 counts as negative): NumPy raises its error otherwise", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
+    ],
+  },
+  { // hook_random.c call_standard_exponential and standard_exponential_pcg64_{f64,f32}.
+    family: ELEM, code: "rng.standard_exponential(size)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("standard_exponential_f64")), T("float32", builtin("standard_exponential_f32")), OTHER],
+    typeText: "dtype is float64 (or omitted) or float32",
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${STANDARD_EXPONENTIAL_MIN_N} elements`, ok: (n) => n >= STANDARD_EXPONENTIAL_MIN_N },
+        layout: "new array, or writable aligned C- or F-contiguous out= of matching shape",
+        given: ["exact numpy.random.Generator backed by exact PCG64", "method left out or \"zig\" (\"inv\" goes to NumPy)", "matches NumPy's bit stream and post-call PCG64 state bit for bit (including has_uint32/uinteger on float32)"] }) },
+    ],
+  },
+  { // hook_random.c call_exponential and exponential_pcg64_f64.
+    family: ELEM, code: "rng.exponential(scale, size)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("exponential_f64")), OTHER], typeText: "finite scalar scale >= 0 (+0.0)",
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${EXPONENTIAL_MIN_N} elements`, ok: (n) => n >= EXPONENTIAL_MIN_N },
+        layout: "new float64 array (size must be an int or non-empty tuple of ints)",
+        given: ["exact numpy.random.Generator backed by exact PCG64", "finite scalar scale with a non-negative sign bit (scale=-0.0 goes to NumPy, which raises)", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
+    ],
+  },
+  { // hook_random.c try_integers and the loops of random_integers.h.
+    family: ELEM, code: "rng.integers(low, high, size)", array: "out", fallback: "NumPy",
+    types: [T("int64", builtin("integers_i64")), T("int32", builtin("integers_i32")), T("int16", builtin("integers_i16")),
+      T("int8", builtin("integers_i8")), T("uint64", builtin("integers_u64")), T("uint32", builtin("integers_u32")),
+      T("uint16", builtin("integers_u16")), T("uint8", builtin("integers_u8")), T("bool", builtin("integers_bool")), OTHER],
+    typeText: "dtype is int64 (or omitted), another integer type or bool",
+    layouts: [{ label: "new array or scalar", ok: true }],
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${INTEGERS_MIN_N} element, or no size`, ok: (n) => n >= INTEGERS_MIN_N },
+        layout: "new array (size must be an int or a tuple of ints), or a scalar",
+        given: ["exact numpy.random.Generator backed by exact PCG64", "low and high are Python ints or NumPy integer scalars, with at least two values between them that dtype holds", "matches NumPy's values and post-call PCG64 state (including has_uint32/uinteger)", "rng.choice(a, size) with replacement reaches this hook from inside NumPy"] }) },
+    ],
+  },
+  { // hook_random.c call_random and random_words_{f64,f32}.
     family: ELEM, code: "rng.random(size)", array: "out", fallback: "NumPy",
-    types: [T("float64", builtin("random_f64")), OTHER], typeText: "dtype is float64 (or omitted)",
+    types: [T("float64", builtin("random_f64")), T("float32", builtin("random_f32")), OTHER],
+    typeText: "dtype is float64 (or omitted) or float32",
     path: [
       { hook: "function", checks: (c) => common(c, {
         size: { text: `at least ${RANDOM_MIN_N} elements`, ok: (n) => n >= RANDOM_MIN_N },
         layout: "new array, or writable aligned C- or F-contiguous out= of matching shape",
-        given: ["exact numpy.random.Generator backed by exact PCG64", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
+        given: ["exact numpy.random.Generator backed by exact PCG64", "matches NumPy's bit stream and post-call PCG64 state bit for bit (including has_uint32/uinteger on float32)"] }) },
+    ],
+  },
+  { // hook_random.c call_legacy_random_sample and hk_mt_fill_doubles (mt19937.h).
+    family: ELEM, code: "np.random.rand(n)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("legacy_random_sample_f64"))], typeText: "always float64",
+    layouts: [{ label: "new array", ok: true }],
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${LEGACY_RANDOM_SAMPLE_MIN_N} elements`, ok: (n) => n >= LEGACY_RANDOM_SAMPLE_MIN_N },
+        layout: "new float64 array (the sizes must be ints)",
+        given: ["the hook is on RandomState.random_sample, which rand calls inside NumPy, and so do np.random.random, ranf and sample", "an exact numpy.random.RandomState, as the global generator is, that draws from an exact MT19937", "matches NumPy's values and get_state()"] }) },
+    ],
+  },
+  { // hook_random.c call_legacy_standard_normal and hk_mt_fill_normals (mt19937.h).
+    family: ELEM, code: "np.random.randn(n)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("legacy_standard_normal_f64"))], typeText: "always float64",
+    layouts: [{ label: "new array", ok: true }],
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${LEGACY_STANDARD_NORMAL_MIN_N} elements`, ok: (n) => n >= LEGACY_STANDARD_NORMAL_MIN_N },
+        layout: "new float64 array (the sizes must be ints)",
+        given: ["the hook is on RandomState.standard_normal, which randn calls inside NumPy (np.random.normal does not)", "an exact numpy.random.RandomState, as the global generator is, that draws from an exact MT19937", "matches NumPy's values and get_state(), with the kept second value of a pair"] }) },
     ],
   },
 ];
@@ -1701,6 +1779,7 @@ export const css = `
 .rt-out .title code { font-size: .95em; }
 .rt-arrow { align-self: center; color: var(--muted); font-size: 1rem; line-height: 1; padding: .3rem 0; }
 .rt-select { max-width: 100%; }
+.rt-controls .w-seg { flex-wrap: wrap; max-width: 100%; }
 `;
 
 // The layouts a statement offers.
