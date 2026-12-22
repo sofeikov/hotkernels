@@ -393,6 +393,90 @@ There are no x86-64 timings, because the native machine could not be reached. Th
 - **The tables.** A test reads every table from `ziggurat_tables.h`, checks its digest, and finds its bytes in the `libnpyrandom.a` of the NumPy that is installed.
 - **On x86-64.** The machine used runs no x86-64 code. The AVX2 branches were run there with scalar functions in place of the intrinsics, and the compiled assembly holds no fused multiply-add. The compiled AVX2 code itself runs in the Linux jobs of CI, which make the comparisons through NumPy.
 
+## `integers`, and what `choice` gets from it
+
+`Generator.integers(low, high, size, dtype, endpoint)` with scalar bounds runs on the same four lanes, for all nine element types that NumPy draws: `int64`, `int32`, `int16`, `int8`, the four unsigned types, and `bool` (kernels `integers_i64` to `integers_bool`). It is part of [issue 643](https://github.com/sofeikov/hotkernels/issues/643). `Generator.choice` has no hook of its own. With replacement it calls `integers` or `random` itself, so it gets faster through those hooks.
+
+### What NumPy computes
+
+NumPy makes both bounds Python integers and subtracts 1 from `high` unless `endpoint=True`. It then draws from the closed interval from `low` to `low + rng`, where `rng = high - low` [[6]](#ref-6). The element type and `rng` decide which part of the stream supplies the draws [[5]](#ref-5):
+
+| Element type | `rng` | One unit of the stream | Value |
+|---|---|---|---|
+| Any | 0 | None is used | `low` |
+| 64-bit | Below 2^32 - 1 | `next_uint32` | Lemire's method |
+| 64-bit | 2^32 - 1 | `next_uint32` | `low + u` |
+| 64-bit | Above that, below 2^64 - 1 | `next_uint64` | Lemire's method |
+| 64-bit | 2^64 - 1 | `next_uint64` | `low + u`, modulo 2^64 |
+| 32-bit | Below 2^32 - 1, or equal to it | `next_uint32` | Lemire's method, or `low + u` |
+| 16-bit, 8-bit | Below the type's full range, or equal to it | A half or a quarter of a `next_uint32`, lowest part first | Lemire's method, or `low + u` |
+| `bool` | 1 | One bit of a `next_uint32`, lowest first | The bit |
+
+Lemire's method [[7]](#ref-7) turns a unit `u` of `b` bits into a number below $R = rng + 1$ with one multiplication:
+
+$$
+m = u R, \qquad \text{accept if } m \bmod 2^b \ge T, \qquad T = 2^b \bmod R, \qquad \text{value} = low + \lfloor m / 2^b \rfloor
+$$
+
+A rejected unit is dropped, and the next one is tried. For example, `integers(0, 10, dtype=np.uint8)` has $R = 10$ and $T = 256 \bmod 10 = 6$. The unit 77 gives $m = 770 = 3 \cdot 256 + 2$. Since $2 < 6$, it is rejected. The unit 78 gives $m = 780 = 3 \cdot 256 + 12$, which is the value 3.
+
+### A rejection only closes a gap
+
+In the Ziggurat draws a rejection uses extra words, and the lanes have to start again behind them. Here it does not. NumPy takes **the next unit of the same stream**, so the output is the accepted units in order, with nothing between them:
+
+```
+units      u0  u1  u2  u3  u4  u5  u6  u7
+accepted   yes yes no  yes yes yes no  yes
+output     v0  v1  v3  v4  v5  v7
+```
+
+So the loop never moves its lanes. Each step does the same work whatever is rejected:
+
+1. Take four words from the lanes: 4, 8, 16 or 32 units.
+2. Multiply them all, and compare the low halves with `T`.
+3. Move the accepted values to the front with a table lookup and a byte shuffle, and store the whole vector.
+4. Move the output on by the number accepted.
+
+The next step overwrites what step 3 stored behind the accepted values. A step only starts when all its units fit in the output, so nothing is written past the end. The last elements are drawn one unit at a time.
+
+When rejections are rare, a test that finds none skips step 3. When more than about one step in 32 has a rejection, the processor starts to guess that test wrong, and the loop then always does step 3. `T` and the number of units in a step decide this before the loop starts.
+
+The 64-bit method needs the high half of a 128-bit product, which neither NEON nor AVX2 has. It multiplies one lane at a time and moves the output on by `m mod 2^64 >= T`, without a branch.
+
+### The state after the call
+
+- **The cached half word.** The 32-bit stream starts with the half word in `uinteger` if `has_uint32` is set. That is one unit of 32 bits, two of 16, four of 8 or 32 of one bit. The loop takes it first and then has whole words. The 64-bit stream does not touch the two fields.
+- **`uinteger` after whole words** is the high half of the last word, with `has_uint32 = 0`, as for [`random` on `float32`](#what-numpy-computes).
+- **What is left of a 32-bit unit is dropped.** NumPy's buffer of 16-bit, 8-bit and one-bit pieces belongs to one call. `integers(0, 10, size=3, dtype=np.uint8)` uses three quarters of a unit, and the next call starts with a new one.
+- **`rng = 0` draws nothing.** NumPy fills the array with `low`, and the state stays as it is. The hook leaves these calls to NumPy.
+
+### Which calls are taken
+
+- **Bounds:** a Python `int` or a NumPy integer scalar for each. `high` may be absent or `None`, as in `integers(10)`. Everything else that NumPy accepts goes to NumPy: arrays and sequences, which it broadcasts, zero-dimensional arrays, floats, which it truncates, and `bool`.
+- **Bounds NumPy raises on** go to NumPy: outside the element type, or `low > high`.
+- **`dtype`:** absent, `int`, `bool`, a NumPy integer or boolean type, a native descriptor of one, or its usual name, such as `"int32"` or `"i4"`. `dtype=None` means `float64` to NumPy, which raises, so it is not the same as leaving it out.
+- **`endpoint`:** absent, `True` or `False`.
+- **`size`:** an `int` or a tuple of them, with **at least one element**, or no size.
+- The generator must be an exact `Generator` on an exact `PCG64`, as for the other random hooks.
+
+**There is no minimum of 256 elements.** NumPy calls `np.prod(size)` before it draws, in Python, so `rng.integers(0, 10, size=1)` takes about 2.3 µs, against about 0.5 µs for `rng.random(1)`. The hook replaces this work and not only the loop. The gain at one element therefore does not depend on the processor's vector unit, and the threshold does not have to wait for timings on x86-64 as it does for [`uniform`](#results-on-arm64).
+
+**A call without a size is served too.** `rng.integers(10)` in a Python loop is common, and most of its time also goes to the bounds, which NumPy turns into two arrays and back. The hook draws one unit and returns what NumPy returns: a NumPy scalar, or a Python `int` or `bool` when `dtype` is the type `int` or `bool` itself. It keeps the interpreter lock, since releasing it costs more than the draw.
+
+### `choice`
+
+| Call | What NumPy does | Served by |
+|---|---|---|
+| `choice(a, size)` | `self.integers(0, n, size=size, dtype=np.int64)`, then `a.take` if `a` is an array | The `integers` hook, and the hooks of `take` |
+| `choice(a)` | The same with `size=()` | The `integers` hook |
+| `choice(a, size, p=p)` | `self.random(size)`, `p.cumsum()`, `searchsorted` | The hooks of those three |
+| `choice(a, size, replace=False, p=p)` | `self.random` for what is still missing, again until nothing is | The same, for rounds of 256 elements or more |
+| `choice(a, size, replace=False)` | A loop in C that draws one index at a time and keeps a hash set or swaps | Nothing |
+
+These inner calls go through the same vectorcall pointers as a call from Python, which is why the hooks see them. `Generator.bytes` calls `integers` in the same way.
+
+The last row stays with NumPy. A prototype wrote both of its algorithms anew in C with the draws of the loop above. It gave NumPy's indices and gained 1.14x at 256 of 512 elements, 1.22x at 4,096 of 8,192 and 1.55x at 1,048,576 of 2,097,152. The hash set and the swaps take most of the time, and the draws do not.
+
 ## References
 
 <a id="ref-1"></a>1. Melissa E. O'Neill (2014). *PCG: A Family of Simple Fast Space-Efficient Statistically Good Algorithms for Random Number Generation*. Harvey Mudd College Technical Report HMC-CS-2014-0905. <https://www.pcg-random.org/pdf/hmc-cs-2014-0905.pdf>.
@@ -408,7 +492,10 @@ Documents the double-precision 256-layer Ziggurat formulation and table construc
 Establishes NumPy's stream-compatibility guarantee for `Generator` and `PCG64`.
 
 <a id="ref-5"></a>5. NumPy developers (2026). `numpy/random/src/distributions/distributions.c`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/src/distributions/distributions.c>.
-The C expressions of `random_uniform` and `next_float`, which the fills reproduce bit for bit.
+The C expressions of `random_uniform` and `next_float`, and the bounded integers of the `random_bounded_*_fill` functions, which the fills reproduce bit for bit.
 
 <a id="ref-6"></a>6. NumPy developers (2026). `numpy/random/_generator.pyx`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/_generator.pyx>.
-`Generator.uniform`: how the range is computed and which bounds raise, with the checks themselves in `_common.pyx` beside it.
+`Generator.uniform`: how the range is computed and which bounds raise, with the checks themselves in `_common.pyx` beside it. `Generator.integers` and `Generator.choice`: which function draws, with the bounds of `integers` handled in `_bounded_integers.pyx.in`.
+
+<a id="ref-7"></a>7. Daniel Lemire (2019). Fast Random Integer Generation in an Interval. *ACM Transactions on Modeling and Computer Simulation*, 29(1), 1–12. <https://doi.org/10.1145/3230636>.
+The multiplication with rejection that NumPy uses for bounded integers, and why its result has no bias.
