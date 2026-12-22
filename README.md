@@ -26,7 +26,7 @@
 `hotkernels` accelerates NumPy in two complementary ways:
 
 1. **Single-call kernels (`hotkernels.install()`):** patches NumPy in place so 40 NumPy operations, 4 `bottleneck` functions, and 3 `scipy.special` functions run 106 hand-tuned assembly or fast C kernels. Any call a kernel does not handle falls back to NumPy with ~1 ns overhead.
-2. **Whole-expression fusion and PEP 523 replay:** runs multi-operation expressions in a single pass over memory using **125 judged fused kernels** (`float64` and `float32`, strided/channel layouts, `floor`/`x % 1.0`, and compressed bitmasks/dict/RLE) — either automatically on unmodified loops via `hotkernels.install(replay=True)` or explicitly via `hotkernels.get_lazy()` + `hotkernels.fuse.enable()`.
+2. **Whole-expression fusion and PEP 523 replay:** runs multi-operation expressions in a single pass over memory using **125 judged fused kernels** (`float64` and `float32`, strided/channel layouts, `floor`/`x % 1.0`, and compressed bitmasks/dict/RLE) — plus 25 L1-tiled inexact math steps under `inexact=True` — either automatically on unmodified loops via `hotkernels.install(replay=True)` (both `float64` and `float32`) or explicitly via `hotkernels.get_lazy()` + `hotkernels.fuse.enable()`.
 
 ## Install & quickstart
 
@@ -75,8 +75,8 @@ hotkernels.fuse.disable()
 
 - **Run unmodified scripts or test suites:** `python -m hotkernels script.py` (or `-m pytest`, `--replay`, `--threads 4`, `--report`, `--profile usage.json`).
 - **Opt-in multi-core execution:** `hotkernels.install(threads=4)` (or `threads=0` / `HOTKERNELS_THREADS=auto`, capped at 4 and by BLAS/OpenMP thread env vars) runs large compute-bound eager calls across a shared persistent POSIX worker pool with bit-identical results and FP exception flags. Default `threads=1` has zero pool overhead.
-- **Opt-in PEP 523 replay:** `hotkernels.install(replay=True)` enables trace replay, loop-IR lowering, and AOT fused-kernel execution for unmodified NumPy loops on CPython 3.12–3.14 GIL builds (clean no-op on 3.11 and unsupported platforms).
-- **Opt-in inexact kernels:** `hotkernels.install(inexact=True)` adds 30 within-tolerance kernels (float32/float64 `np.cumsum`, clean-room float64 `arctan2`/`cos`/`sin`/`exp`/`cbrt`/`tanh`/`log`/`log1p`/`tan`/`hypot`/`power` and float32 `cos`/`sin`/`exp`/`log`/`tanh`/`arctan2` within 1 ULP, clean-room `scipy.special.erf`/`erfc`/`expit` on float64 and float32 when `scipy.special` is imported, and power-of-two/smooth `np.fft.fft`/`ifft`/`rfft`/`irfft`).
+- **Opt-in PEP 523 replay:** `hotkernels.install(replay=True)` enables trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is active) for unmodified NumPy loops on CPython 3.12–3.14 GIL builds (clean no-op on 3.11 and unsupported platforms).
+- **Opt-in inexact kernels:** `hotkernels.install(inexact=True)` adds 30 within-tolerance kernels (float32/float64 `np.cumsum`, clean-room float64 `arctan2`/`cos`/`sin`/`exp`/`cbrt`/`tanh`/`log`/`log1p`/`tan`/`hypot`/`power` and float32 `cos`/`sin`/`exp`/`log`/`tanh`/`arctan2` within 1 ULP, clean-room `scipy.special.erf`/`erfc`/`expit` on float64 and float32 when `scipy.special` is imported, and power-of-two/smooth `np.fft.fft`/`ifft`/`rfft`/`irfft`), and unlocks 25 L1-tiled inexact math steps in `_fused` so fused expressions keep transcendental calls in L1 cache.
 - **Scoped activation:** `with hotkernels.enabled():` installs kernels for one block and restores the prior state on exit.
 - **Portable everywhere:** Prebuilt wheels target macOS Apple Silicon (ARM64) and Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI1/2, LZCNT, MOVBE, POPCNT). On older CPUs or other platforms, `install()` is a safe no-op and `report()` explains why.
 
@@ -159,7 +159,7 @@ print(p)
 
 ## Whole-expression fusion
 
-`hotkernels` ships the full lazy graph engine (`hotkernels._core`), **125 judged fused kernels** (`hotkernels._fused`), and the PEP 523 replay engine (`hotkernels._replay`). Expressions over large `float64` and `float32` arrays — including strided/channel views, `floor`, `x % 1.0`, and compressed bitmasks/dictionary/RLE arrays — run in one pass over memory while keeping NumPy's bits, and any call fusion cannot take falls back to `hotkernels.install()` kernels or NumPy.
+`hotkernels` ships the full lazy graph engine (`hotkernels._core`), **125 judged fused kernels** (`hotkernels._fused`, plus 25 L1-tiled inexact math steps under `inexact=True`), and the PEP 523 replay engine (`hotkernels._replay`). Expressions over large `float64` and `float32` arrays — including strided/channel views, `floor`, `x % 1.0`, and compressed bitmasks/dictionary/RLE arrays — run in one pass over memory while keeping NumPy's bits, and any call fusion cannot take falls back to `hotkernels.install()` kernels or NumPy.
 
 | Program | M1 Pro: fused | M1 Pro: `install()` alone | i5-14600KF: fused | i5-14600KF: `install()` alone |
 |---|---|---|---|---|

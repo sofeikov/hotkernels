@@ -73,7 +73,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 53
+#define CORE_VERSION 54
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -8721,6 +8721,12 @@ static Py_ssize_t f_most_depth;      /* `fuse.MOST_DEPTH` */
 static Py_ssize_t f_most_shared_paths; /* `fuse.MOST_SHARED_PATHS` */
 static Py_ssize_t f_short_row, f_slight_row; /* `fuse.SHORT_ROW`, `fuse.SLIGHT_ROW` */
 static PyObject *f_row_operations;           /* `fuse.ROW_OPERATIONS` */
+static int f_inexact = 0;                    /* Runtime gate mirroring `fuse._inexact_enabled`. */
+static PyObject *f_inexact_f64;              /* `fuse.INEXACT_F64` */
+static PyObject *f_inexact_f32;              /* `fuse.INEXACT_F32` */
+static PyObject *f_inexact_ops;              /* tuple of `fuse.INEXACT_OPS` */
+static PyObject *f_pow_op;                   /* `fuse.Op.POW` */
+static PyObject *f_pow_exact_exponents;      /* tuple of `fuse.POW_EXACT_EXPONENTS` */
 static PyObject *s_isnative;
 static PyObject *s_active, *s_caught, *s_found, *s_note, *s_issue; /* The names of `evaluate._Quiet` */
 
@@ -9016,6 +9022,46 @@ operation_of(PyObject *node, PyObject **name, PyObject ***items, Py_ssize_t *cou
                 *name = f_frac;
                 *count = 1;
                 return 1;
+            }
+        }
+    }
+    if (f_inexact && f_inexact_f64 != NULL && f_inexact_f32 != NULL) {
+        if (dtype_is(node_dtype, f_float64)) {
+            if ((operation == f_power || operation == f_pow) && *count == 2) {
+                PyObject *exponent = (*items)[1];
+                int is_exact = 0;
+                if (PyBool_Check(exponent) || Py_TYPE(exponent) == &PyBoolArrType_Type) {
+                    is_exact = 1;
+                } else if (PyLong_CheckExact(exponent) || PyFloat_CheckExact(exponent)
+                           || Py_TYPE(exponent) == &PyDoubleArrType_Type || whole_scalar(exponent)) {
+                    int found_exp = PySequence_Contains(f_pow_exact_exponents, exponent);
+                    if (found_exp < 0) {
+                        return -1;
+                    }
+                    is_exact = found_exp;
+                }
+                if (!is_exact) {
+                    *name = f_pow_op;
+                    return 1;
+                }
+                return 0;
+            }
+            PyObject *inex = PyDict_GetItemWithError(f_inexact_f64, operation);
+            if (inex != NULL) {
+                *name = inex;
+                return 1;
+            }
+            if (PyErr_Occurred()) {
+                return -1;
+            }
+        } else if (dtype_is(node_dtype, f_float32)) {
+            PyObject *inex = PyDict_GetItemWithError(f_inexact_f32, operation);
+            if (inex != NULL) {
+                *name = inex;
+                return 1;
+            }
+            if (PyErr_Occurred()) {
+                return -1;
             }
         }
     }
@@ -9719,6 +9765,32 @@ read_store(Finder *finder, PyObject *root, PyObject *operands)
         if (name == NULL && !PyErr_Occurred()) {
             name = PyDict_GetItemWithError(f_unary, function);
         }
+        if (name == NULL && !PyErr_Occurred() && f_inexact && f_inexact_f64 != NULL && f_inexact_f32 != NULL) {
+            if (dtype == f_float64) {
+                if (function == f_power && given >= 3) {
+                    PyObject *exponent = PyTuple_GET_ITEM(args, 2);
+                    int is_exact = 0;
+                    if (PyBool_Check(exponent) || Py_TYPE(exponent) == &PyBoolArrType_Type) {
+                        is_exact = 1;
+                    } else if (PyLong_CheckExact(exponent) || PyFloat_CheckExact(exponent)
+                               || Py_TYPE(exponent) == &PyDoubleArrType_Type || whole_scalar(exponent)) {
+                        int found_exp = PySequence_Contains(f_pow_exact_exponents, exponent);
+                        if (found_exp < 0) {
+                            PyErr_Clear();
+                        } else {
+                            is_exact = found_exp;
+                        }
+                    }
+                    if (!is_exact) {
+                        name = f_pow_op;
+                    }
+                } else {
+                    name = PyDict_GetItemWithError(f_inexact_f64, function);
+                }
+            } else if (dtype == f_float32) {
+                name = PyDict_GetItemWithError(f_inexact_f32, function);
+            }
+        }
         count = given - 1;
         for (Py_ssize_t place = 0; place < count; place++) {
             written[place] = PyTuple_GET_ITEM(args, place + 1);
@@ -9832,8 +9904,19 @@ worth_alone(PyObject *expression)
     if (!same_text(SLOT(expression, expression_at[E_RESULT]), f_array)) {
         return 0;
     }
-    if (Py_TYPE(term) == FTerm && same_text(SLOT(term, term_at[T_OP]), f_frac)) {
-        return 1;
+    if (Py_TYPE(term) == FTerm) {
+        PyObject *op = SLOT(term, term_at[T_OP]);
+        if (same_text(op, f_frac)) {
+            return 1;
+        }
+        if (f_inexact_ops != NULL) {
+            int is_math = PySequence_Contains(f_inexact_ops, op);
+            if (is_math < 0) {
+                PyErr_Clear();
+            } else if (is_math) {
+                return 1;
+            }
+        }
     }
     if (!PyTuple_CheckExact(shape) || PyTuple_GET_SIZE(shape) < 2 || !PyList_CheckExact(operands)) {
         return 0;
@@ -10722,7 +10805,12 @@ module_find_setup(PyObject *module, PyObject *args, PyObject *given)
         || take(given, "is_basic_index", NULL, &f_is_basic_index)
         || take(given, "whole_scalars", &PyFrozenSet_Type, &f_whole_scalars)
         || take(given, "whole_scalars_f32", &PyFrozenSet_Type, &f_whole_scalars_f32)
-        || take(given, "scaled", &PyDict_Type, &f_scaled)) {
+        || take(given, "scaled", &PyDict_Type, &f_scaled)
+        || take(given, "inexact_f64", &PyDict_Type, &f_inexact_f64)
+        || take(given, "inexact_f32", &PyDict_Type, &f_inexact_f32)
+        || take(given, "inexact_ops", &PyTuple_Type, &f_inexact_ops)
+        || take(given, "pow_op", &PyUnicode_Type, &f_pow_op)
+        || take(given, "pow_exact_exponents", &PyTuple_Type, &f_pow_exact_exponents)) {
         Py_XDECREF(expression);
         Py_XDECREF(term);
         Py_XDECREF(leaf);
@@ -12051,7 +12139,21 @@ module_place_leave(PyObject *module, PyObject *token)
 
 #endif
 
+static PyObject *
+module_set_inexact(PyObject *module, PyObject *arg)
+{
+    (void)module;
+    int flag = PyObject_IsTrue(arg);
+    if (flag < 0) {
+        return NULL;
+    }
+    f_inexact = flag ? 1 : 0;
+    return PyBool_FromLong(f_inexact);
+}
+
 static PyMethodDef methods[] = {
+    {"set_inexact", module_set_inexact, METH_O,
+     "Enable or disable reading clean-room inexact math operations in find()."},
     {"place_enter", module_place_enter, METH_NOARGS,
      "Install the 512-byte result-placement PyDataMem_Handler when NumPy's default allocator is active; return previous handler or False."},
     {"place_leave", module_place_leave, METH_O,

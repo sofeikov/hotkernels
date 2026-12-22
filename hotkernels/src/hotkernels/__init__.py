@@ -506,6 +506,18 @@ def _remove_all(binding) -> list[str]:
     return problems
 
 
+def _set_fused_inexact(inexact: bool) -> None:
+    """Update `_fused`'s inexact math gate if the extension is loaded."""
+    fused = sys.modules.get("hotkernels._fused")
+    if fused is not None and hasattr(fused, "set_inexact"):
+        fused.set_inexact(bool(inexact))
+
+
+def _is_inexact() -> bool:
+    """Return True when `install(inexact=True)` is currently active."""
+    return bool(_state.installed and _state.inexact)
+
+
 def _set_fused_threads(threads: int) -> None:
     """Update `_fused`'s configured thread count if the extension is loaded."""
     fused = sys.modules.get("hotkernels._fused")
@@ -644,6 +656,7 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
             _add_finder(waiting_targets)
         replay_owned = _state.replay_owned
         replay_prev_fused_threads = _state.replay_prev_fused_threads
+        prev_inexact = _state.inexact
         replay_reason = None
         if replay:
             if replay_mod.supported():
@@ -661,6 +674,9 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
                 _set_fused_threads(replay_prev_fused_threads)
             replay_owned = False
             replay_prev_fused_threads = None
+        _set_fused_inexact(inexact)
+        if prev_inexact != inexact and (replay_owned or replay_mod.is_enabled()):
+            replay_mod.clear()
         binding.reset_counters()
         _state = _State(installed=True, inexact=inexact, bottleneck=bottleneck, replay=replay,
                         replay_owned=replay_owned, replay_prev_fused_threads=replay_prev_fused_threads,
@@ -684,7 +700,10 @@ def uninstall() -> None:
         _drop_finder()
         problems = _remove_all(binding)
         binding.set_inexact(False)
+        _set_fused_inexact(False)
         binding.set_threads(DEFAULT_THREADS)
+        if _state.inexact and (_state.replay_owned or replay_mod.is_enabled()):
+            replay_mod.clear()
         if _state.replay_owned:
             replay_mod.disable()
             if _state.replay_prev_fused_threads is not None:

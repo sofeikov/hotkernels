@@ -30,8 +30,49 @@ FUSED_SHORTEST_CALL = 2
 FUSED_FEWEST_READ = 3
 # Stack descriptor limit in `_replay_exec.c`'s `OP_FUSED_PROGRAM` handler (`descs_stack[257]`).
 FUSED_MAX_DESCS = 257
-# Element byte width for float64 (`double`).
+# Element byte widths for float64 (`double`) and float32 (`float`).
 FUSED_ELEMENT_BYTES = 8
+FUSED_ELEMENT_BYTES_F32 = 4
+
+
+def _is_fusible_float_typenum(typenum: int) -> bool:
+    """Return True when `typenum` is `NPY_DOUBLE` or `NPY_FLOAT`."""
+    return typenum == _replay.NPY_DOUBLE or typenum == _replay.NPY_FLOAT
+
+
+def _elem_bytes_for(typenum: int) -> int:
+    """Return element size in bytes for `NPY_FLOAT` (4) or `NPY_DOUBLE` (8)."""
+    return FUSED_ELEMENT_BYTES_F32 if typenum == _replay.NPY_FLOAT else FUSED_ELEMENT_BYTES
+
+
+def _active_inexact() -> bool:
+    """Return whether inexact clean-room math steps are currently enabled."""
+    import sys
+
+    pkg = sys.modules.get("hotkernels")
+    if pkg is not None:
+        state = getattr(pkg, "_state", None)
+        if state is not None and getattr(state, "installed", False) and getattr(state, "inexact", False):
+            return True
+    from . import fuse
+
+    return bool(getattr(fuse, "_inexact_enabled", False))
+
+
+def _is_c_contiguous_typed(b: _BufInfo, typenum: int) -> bool:
+    """Return True when `b` holds static C-contiguous elements of `typenum`."""
+    if b.kind == _replay.BUF_BITMASK or b.len_dyn_idx >= 0 or b.typenum != typenum:
+        return False
+    if b.contiguous:
+        return True
+    if not b.shape:
+        return True
+    expected = _elem_bytes_for(typenum)
+    for dim, stride in zip(reversed(b.shape), reversed(b.strides)):
+        if dim > 1 and stride != expected:
+            return False
+        expected *= dim
+    return True
 
 
 def _is_c_contiguous_f64(b: _BufInfo) -> bool:
@@ -43,18 +84,7 @@ def _is_c_contiguous_f64(b: _BufInfo) -> bool:
     Returns:
         True if `b` holds contiguous static float64 elements in C order.
     """
-    if b.kind == _replay.BUF_BITMASK or b.len_dyn_idx >= 0 or b.typenum != _replay.NPY_DOUBLE:
-        return False
-    if b.contiguous:
-        return True
-    if not b.shape:
-        return True
-    expected = FUSED_ELEMENT_BYTES
-    for dim, stride in zip(reversed(b.shape), reversed(b.strides)):
-        if dim > 1 and stride != expected:
-            return False
-        expected *= dim
-    return True
+    return _is_c_contiguous_typed(b, _replay.NPY_DOUBLE)
 
 
 def _is_f64_contig(bufs: list[_BufInfo], bid: int) -> bool:
@@ -62,6 +92,17 @@ def _is_f64_contig(bufs: list[_BufInfo], bid: int) -> bool:
     if bid < 0 or bid >= len(bufs):
         return False
     return _is_c_contiguous_f64(bufs[bid])
+
+
+def _is_same_contig_typed(bufs: list[_BufInfo], out_bid: int, in_bids: list[int], typenum: int) -> bool:
+    """Return True when `out_bid` and every buffer in `in_bids` are contiguous `typenum` of one shape."""
+    if out_bid < 0 or out_bid >= len(bufs) or not _is_c_contiguous_typed(bufs[out_bid], typenum):
+        return False
+    shape = bufs[out_bid].shape
+    return all(
+        0 <= bid < len(bufs) and _is_c_contiguous_typed(bufs[bid], typenum) and bufs[bid].shape == shape
+        for bid in in_bids
+    )
 
 
 def _fused_program_layout_ok(
@@ -95,6 +136,7 @@ def _fused_program_layout_ok(
     if total_descs > FUSED_MAX_DESCS:
         return False
     out_info = bufs[out_b]
+    elem_bytes = _elem_bytes_for(out_info.typenum)
     dimensions = len(out_info.shape)
     if not (1 <= dimensions <= FUSED_MOST_DIMENSIONS):
         return False
@@ -157,7 +199,7 @@ def _fused_program_layout_ok(
             return None
         inner = r_strides[dimensions - 1]
         if vector:
-            is_stepped = inner != FUSED_ELEMENT_BYTES and inner != 0 and walk_shape[dimensions - 1] != 1
+            is_stepped = inner != elem_bytes and inner != 0 and walk_shape[dimensions - 1] != 1
             return r_strides, is_stepped
         if inner != 0:
             return None
@@ -202,13 +244,13 @@ def _fused_program_layout_ok(
         joined = True
         repeats = [0] * n_arrays
         if walk_shape[axis] != 1:
-            joined = target_strides[axis] == run * FUSED_ELEMENT_BYTES
+            joined = target_strides[axis] == run * elem_bytes
             for place in range(n_arrays):
                 if not joined:
                     break
                 if period[place]:
                     joined = arr_strides_list[place][axis] == 0
-                elif arr_strides_list[place][axis] != run * FUSED_ELEMENT_BYTES:
+                elif arr_strides_list[place][axis] != run * elem_bytes:
                     if arr_strides_list[place][axis] == 0 and run <= FUSED_LONGEST_PERIOD:
                         repeats[place] = run
                     else:
@@ -243,60 +285,115 @@ def _fused_program_layout_ok(
     return True
 
 
-def _is_f64_buf(bufs: list[_BufInfo], bid: int) -> bool:
-    """Return True when `bufs[bid]` is a static float64 buffer with rank 1..8 and non-zero size."""
+def _is_float_buf(bufs: list[_BufInfo], bid: int, typenum: int | None = None) -> bool:
+    """Return True when `bufs[bid]` is a static float64/float32 buffer with rank 1..8 and non-zero size."""
     if bid < 0 or bid >= len(bufs):
         return False
     b = bufs[bid]
     if b.kind == _replay.BUF_BITMASK or b.len_dyn_idx >= 0:
         return False
-    if b.typenum != _replay.NPY_DOUBLE or not (1 <= len(b.shape) <= 8):
+    if typenum is None:
+        if not _is_fusible_float_typenum(b.typenum):
+            return False
+    elif b.typenum != typenum:
+        return False
+    if not (1 <= len(b.shape) <= 8):
         return False
     return all(d > 0 for d in b.shape)
 
 
+def _is_f64_buf(bufs: list[_BufInfo], bid: int) -> bool:
+    """Return True when `bufs[bid]` is a float64 buffer with rank 1..8 and non-zero size."""
+    return _is_float_buf(bufs, bid, _replay.NPY_DOUBLE)
+
+
 def _is_f64_same_contig(bufs: list[_BufInfo], out_bid: int, in_bids: list[int]) -> bool:
     """Return True when `out_bid` and every buffer in `in_bids` are contiguous float64 of one shape."""
-    if not _is_f64_contig(bufs, out_bid):
-        return False
-    shape = bufs[out_bid].shape
-    return all(_is_f64_contig(bufs, bid) and bufs[bid].shape == shape for bid in in_bids)
+    return _is_same_contig_typed(bufs, out_bid, in_bids, _replay.NPY_DOUBLE)
 
 
-def _is_elementwise_fusable(op: dict[str, Any], bufs: list[_BufInfo], fuse: Any) -> bool:
-    """Return True when `op` can participate in a float64 `fuse.py` elementwise DAG."""
+def _is_elementwise_fusable(op: dict[str, Any], bufs: list[_BufInfo], fuse: Any, inexact: bool = False) -> bool:
+    """Return True when `op` can participate in a float64 or float32 `fuse.py` elementwise DAG."""
     oc = op["opcode"]
     if oc == _replay.OP_UFUNC_UNARY:
-        return (
-            op.get("ufunc") in fuse.UNARY
-            and _is_f64_buf(bufs, op["in_bufs"][0])
-            and _is_f64_buf(bufs, op["out"])
-        )
+        out_b = op["out"]
+        in_b = op["in_bufs"][0]
+        if not _is_float_buf(bufs, out_b):
+            return False
+        tn = bufs[out_b].typenum
+        if not _is_float_buf(bufs, in_b, tn):
+            return False
+        uf = op.get("ufunc")
+        if uf in fuse.UNARY:
+            return True
+        if tn == _replay.NPY_DOUBLE and uf in fuse.SCALED:
+            return True
+        if inexact:
+            if tn == _replay.NPY_DOUBLE and uf in fuse.INEXACT_UNARY_F64:
+                return True
+            if tn == _replay.NPY_FLOAT and uf in fuse.INEXACT_UNARY_F32:
+                return True
+        return False
     if oc == _replay.OP_UFUNC_BINARY:
         uf = op.get("ufunc")
-        if uf not in fuse.ARITHMETIC and uf not in fuse.COMPARISONS:
-            return False
         out_b = op["out"]
+        sub = op.get("subop")
+        in_bufs = op.get("in_bufs", ())
         if uf in fuse.COMPARISONS:
             if not (0 <= out_b < len(bufs) and bufs[out_b].typenum == _replay.NPY_BOOL
                     and bufs[out_b].kind != _replay.BUF_BITMASK and bufs[out_b].len_dyn_idx < 0):
                 return False
-        elif not _is_f64_buf(bufs, out_b):
-            return False
-        sub = op.get("subop")
-        in_bufs = op.get("in_bufs", ())
+            tn = _replay.NPY_DOUBLE
+        else:
+            if not _is_float_buf(bufs, out_b):
+                return False
+            tn = bufs[out_b].typenum
+            is_pow = uf is np.power
+            is_rem = uf is np.remainder
+            if uf not in fuse.ARITHMETIC:
+                if is_pow:
+                    if sub == _replay.BCAST_SCALAR_R or (len(in_bufs) >= 2 and in_bufs[1] < 0):
+                        k, _s, cv = _scalar_desc_of(op, 1)
+                        c_tn = op.get("c1_typenum", tn)
+                        is_bool_c = c_tn == _replay.NPY_BOOL
+                        if k == 0 and not is_bool_c and cv in fuse.SQUARE_EXPONENTS:
+                            pass
+                        elif inexact and tn == _replay.NPY_DOUBLE:
+                            if k == 0 and (is_bool_c or cv in fuse.POW_EXACT_EXPONENTS):
+                                return False
+                        else:
+                            return False
+                    elif not (inexact and tn == _replay.NPY_DOUBLE):
+                        return False
+                elif is_rem:
+                    if sub == _replay.BCAST_SCALAR_R or (len(in_bufs) >= 2 and in_bufs[1] < 0):
+                        k, _s, cv = _scalar_desc_of(op, 1)
+                        c_tn = op.get("c1_typenum", tn)
+                        if k != 0 or c_tn == _replay.NPY_BOOL or cv not in fuse.MOD_ONE_DIVISORS:
+                            return False
+                    else:
+                        return False
+                elif inexact:
+                    if tn == _replay.NPY_DOUBLE and uf in fuse.INEXACT_BINARY_F64:
+                        pass
+                    elif tn == _replay.NPY_FLOAT and uf in fuse.INEXACT_BINARY_F32:
+                        pass
+                    else:
+                        return False
+                else:
+                    return False
         if sub == _replay.BCAST_SCALAR_L:
-            return len(in_bufs) >= 2 and _is_f64_buf(bufs, in_bufs[1])
+            return len(in_bufs) >= 2 and _is_float_buf(bufs, in_bufs[1], tn)
         if sub == _replay.BCAST_SCALAR_R:
-            return len(in_bufs) >= 1 and _is_f64_buf(bufs, in_bufs[0])
+            return len(in_bufs) >= 1 and _is_float_buf(bufs, in_bufs[0], tn)
         if len(in_bufs) < 2:
             return False
         b0, b1 = in_bufs[0], in_bufs[1]
         if b0 < 0 and b1 >= 0:
-            return _is_f64_buf(bufs, b1)
+            return _is_float_buf(bufs, b1, tn)
         if b1 < 0 and b0 >= 0:
-            return _is_f64_buf(bufs, b0)
-        return _is_f64_buf(bufs, b0) and _is_f64_buf(bufs, b1)
+            return _is_float_buf(bufs, b0, tn)
+        return _is_float_buf(bufs, b0, tn) and _is_float_buf(bufs, b1, tn)
     if oc == _replay.OP_WHERE:
         in_bufs = op.get("in_bufs", ())
         if len(in_bufs) < 3 or not _is_f64_buf(bufs, op["out"]):
@@ -348,8 +445,12 @@ def _fuse_elementwise_dags(
 
     from . import fuse, rules
 
+    inexact = _active_inexact()
+    if hasattr(_fused, "set_inexact"):
+        _fused.set_inexact(inexact)
+
     # Fast check: skip importing/running planner if no eligible op exists.
-    if not any(_is_elementwise_fusable(op, bufs, fuse) for op in ops):
+    if not any(_is_elementwise_fusable(op, bufs, fuse, inexact=inexact) for op in ops):
         return ops
 
     out_ops: list[dict[str, Any]] = []
@@ -408,14 +509,14 @@ def _fuse_elementwise_dags(
         def_pos: dict[int, int] = {}
         const_floats: set[float] = set()
         for idx, op in enumerate(seg):
-            if _is_elementwise_fusable(op, bufs, fuse):
+            if _is_elementwise_fusable(op, bufs, fuse, inexact=inexact):
                 for side in (0, 1, 2):
                     if f"in_scalar{side}" in op or f"c{side}" in op or f"c{side}v" in op:
                         k, _s, cv = _scalar_desc_of(op, side)
                         if k == 0:
                             const_floats.add(cv)
             _, w = _op_reads_writes(op)
-            if w is not None and _is_elementwise_fusable(op, bufs, fuse):
+            if w is not None and _is_elementwise_fusable(op, bufs, fuse, inexact=inexact):
                 def_pos[w] = idx
             elif w is not None:
                 def_pos.pop(w, None)
@@ -436,11 +537,20 @@ def _fuse_elementwise_dags(
             return cand
 
         def _can_inline(bid: int, consumer_idx: int) -> bool:
-            """Return True when `bid` is a single-write, single-read scratch op safe to inline."""
+            """Return True when `bid` is a single-write, single-read same-shape scratch op safe to inline."""
             if bid not in def_pos:
                 return False
             p = def_pos[bid]
             if p >= consumer_idx:
+                return False
+            consumer_op = seg[consumer_idx]
+            consumer_out = consumer_op["out"]
+            if bufs[bid].shape != bufs[consumer_out].shape:
+                return False
+            if consumer_op["opcode"] == _replay.OP_WHERE and consumer_op.get("in_bufs", (None,))[0] == bid:
+                if bufs[bid].typenum != _replay.NPY_BOOL:
+                    return False
+            elif bufs[bid].typenum != bufs[consumer_out].typenum and bufs[consumer_out].typenum != _replay.NPY_BOOL:
                 return False
             if (bid in output_buf_ids or bid in view_parents
                     or bufs[bid].mutated or bufs[bid].kind != _replay.BUF_SCRATCH
@@ -468,16 +578,16 @@ def _fuse_elementwise_dags(
                 copy_dst_b = root_op["out"]
                 if (not _can_inline(copy_src_b, root_idx)
                         or def_pos[copy_src_b] in consumed
-                        or not _is_f64_buf(bufs, copy_src_b)
-                        or not _is_f64_buf(bufs, copy_dst_b)
+                        or not _is_float_buf(bufs, copy_src_b)
+                        or not _is_float_buf(bufs, copy_dst_b, bufs[copy_src_b].typenum)
                         or bufs[copy_src_b].shape != bufs[copy_dst_b].shape):
                     continue
                 trailing_copy = True
                 dag_root_idx = def_pos[copy_src_b]
                 out_b = copy_dst_b
-            elif _is_elementwise_fusable(root_op, bufs, fuse):
+            elif _is_elementwise_fusable(root_op, bufs, fuse, inexact=inexact):
                 out_b = root_op["out"]
-                if bufs[out_b].typenum != _replay.NPY_DOUBLE:
+                if not _is_fusible_float_typenum(bufs[out_b].typenum):
                     continue
             else:
                 continue
@@ -622,7 +732,7 @@ def _fuse_elementwise_dags(
             if blocked:
                 continue
 
-            planned = fuse.plan_for_outer(todo)
+            planned = fuse.plan_for_outer(todo, inexact=inexact)
             if planned is None or len(planned.groups) != 1:
                 continue
             root_node = todo[0]
@@ -645,7 +755,11 @@ def _fuse_elementwise_dags(
                         break
                     array_bufs.append(leaf_bufs[id(src)])
                 else:
-                    if isinstance(src, (int, float)):
+                    if type(src) is fuse.Node and id(src) in leaf_bufs:
+                        scalar_kinds.append(2)
+                        scalar_slots.append(leaf_bufs[id(src)])
+                        scalar_consts.append(0.0)
+                    elif isinstance(src, (int, float)):
                         fv = float(src)
                         if fv in placeholder_to_desc:
                             k, s, cv = placeholder_to_desc[fv]
@@ -662,23 +776,29 @@ def _fuse_elementwise_dags(
             if not ok:
                 continue
 
+            out_tn = bufs[out_b].typenum
+            out_is_f32 = out_tn == _replay.NPY_FLOAT
             nelems = int(np.prod(bufs[out_b].shape)) if bufs[out_b].shape else 1
-            # Small single-kernel contiguous fast path: invoke kernel directly via OP_FUSED_ELEM.
+            # Small single-kernel contiguous fast path: invoke exact kernel directly via OP_FUSED_ELEM.
             if (not need_copy_out
                     and len(group.steps) == 1
                     and nelems <= fuse.BLOCK_ELEMENTS
                     and len(array_bufs) <= 4
                     and len(scalar_kinds) <= 2
-                    and _is_f64_same_contig(bufs, out_b, array_bufs)):
+                    and not any(k == 2 for k in scalar_kinds)
+                    and _is_same_contig_typed(bufs, out_b, array_bufs, out_tn)):
                 step = group.steps[0]
                 k_ref = step[0]
                 fused_meta = _fused.kernels()
                 kname = fused_meta[k_ref][0] if isinstance(k_ref, int) and 0 <= k_ref < len(fused_meta) else k_ref
                 if isinstance(kname, str) and kname in fused:
-                    cap, n_vecs, n_scals, _ = fused[kname]
+                    cap, n_vecs, n_scals, _reduces, k_is_f32, k_is_inexact = fused[kname]
                     read_idxs = step[2 : 2 + n_vecs]
                     scal_idxs = step[2 + n_vecs : 2 + n_vecs + n_scals]
-                    if (n_vecs == len(array_bufs) and n_scals == len(scalar_kinds)
+                    if (not k_is_inexact
+                            and bool(k_is_f32) == out_is_f32
+                            and n_vecs == len(array_bufs)
+                            and n_scals == len(scalar_kinds)
                             and all(0 <= ri < len(array_bufs) for ri in read_idxs)
                             and all(0 <= si < len(scalar_kinds) for si in scal_idxs)):
                         new_op: dict[str, Any] = {
@@ -726,15 +846,16 @@ def _fuse_elementwise_dags(
                 tmp_b = len(bufs)
                 bufs.append(_BufInfo(
                     kind=_replay.BUF_SCRATCH,
-                    typenum=_replay.NPY_DOUBLE,
+                    typenum=out_tn,
                     shape=shape,
-                    strides=_c_strides(shape),
+                    strides=_c_strides(shape, _elem_bytes_for(out_tn)),
                     contiguous=True,
                 ))
                 target_b = tmp_b
+            scalar_arr_bufs = tuple(slot for k, slot in zip(scalar_kinds, scalar_slots) if k == 2)
             prog_op = {
                 "opcode": _replay.OP_FUSED_PROGRAM,
-                "in_bufs": tuple(array_bufs),
+                "in_bufs": tuple(array_bufs) + scalar_arr_bufs,
                 "out": target_b,
                 "fused_prog": {
                     "prog_cap": prog_cap,
@@ -830,8 +951,14 @@ def _remap_op_bufs(op: dict[str, Any], remap: dict[int, int], remap_writes: bool
             op["out"] = _resolve_remap(remap, written)
     if op["opcode"] == _replay.OP_FUSED_PROGRAM:
         fp = op.get("fused_prog")
-        if fp is not None and "array_bufs" in fp:
-            fp["array_bufs"] = tuple(_resolve_remap(remap, b) if b >= 0 else b for b in fp["array_bufs"])
+        if fp is not None:
+            if "array_bufs" in fp:
+                fp["array_bufs"] = tuple(_resolve_remap(remap, b) if b >= 0 else b for b in fp["array_bufs"])
+            if "scalar_kinds" in fp and "scalar_slots" in fp:
+                fp["scalar_slots"] = tuple(
+                    _resolve_remap(remap, s) if (k == 2 and s >= 0) else s
+                    for k, s in zip(fp["scalar_kinds"], fp["scalar_slots"])
+                )
     if op["opcode"] == _replay.OP_ROTATE:
         if "from_bufs" in op:
             op["from_bufs"] = tuple(_resolve_remap(remap, b) if b >= 0 else b for b in op["from_bufs"])
@@ -1631,7 +1758,7 @@ def _optimize_tape(
             and read_counts.get(op["out"], 0) == 1
             and "fuse_sum_squares_f64" in fused
         ):
-            cap, n_vecs, n_scals, _ = fused["fuse_sum_squares_f64"]
+            cap, n_vecs, n_scals, *_ = fused["fuse_sum_squares_f64"]
             nelems = int(np.prod(bufs[op["in_bufs"][0]].shape)) if bufs[op["in_bufs"][0]].shape else 1
             fused_ops.append({
                 "opcode": _replay.OP_FUSED_REDUCE,

@@ -7,7 +7,7 @@ import hotkernels
 hotkernels.install()
 ```
 
-`install()` points NumPy at hand-written assembly kernels, ARM64 NEON or x86-64 AVX2, for the calls where NumPy is slowest. `install(replay=True)` adds PEP 523 trace replay and loop lowering on unmodified NumPy loops (CPython 3.12–3.14 GIL builds). `hotkernels.get_lazy()` and `hotkernels.fuse.enable()` fuse whole `float64` and `float32` expressions into one pass over memory using 125 judged fused kernels. Every kernel is checked against NumPy's own output, including NaN, infinities, signed zeros and ties, and is memory-safe by test. A call no kernel handles goes to NumPy exactly as it was written.
+`install()` points NumPy at hand-written assembly kernels, ARM64 NEON or x86-64 AVX2, for the calls where NumPy is slowest. `install(replay=True)` adds PEP 523 trace replay and loop lowering on unmodified NumPy loops (CPython 3.12–3.14 GIL builds), including all 42 `float32` fused kernels alongside `float64`. `hotkernels.get_lazy()` and `hotkernels.fuse.enable()` fuse whole `float64` and `float32` expressions into one pass over memory using 125 judged fused kernels, plus 25 L1-tiled inexact math steps when `inexact=True` is active. Every kernel is checked against NumPy's own output, including NaN, infinities, signed zeros and ties, and is memory-safe by test. A call no kernel handles goes to NumPy exactly as it was written.
 
 ## Install
 
@@ -49,14 +49,14 @@ hotkernels.uninstall()          # NumPy is exactly as it was
   - **`np.diff` no longer gives `x` back.** On `float32` values in [0.5, 1.5) `np.diff(np.cumsum(x))` is off from `x` by 0.28 at 100,000 elements and 10 at a million; NumPy's is within one unit in the last place.
 
   The sums are as accurate as NumPy's on most data, up to 3x less accurate on some, such as values that grow by a constant factor of 1.7 to 10 or data whose sequential sums are exact. Arrays shorter than 20 `float32` or 32 `float64` elements are summed in NumPy's order.
-- `hotkernels.install(replay=True)` also enables PEP 523 trace replay, loop-IR lowering, and AOT fused-kernel execution on unmodified NumPy code (CPython 3.12–3.14 GIL builds). On CPython 3.11, free-threaded builds, and unsupported platforms, it keeps the standard hooks active and records why replay is inactive in `report()`. Direct controls live on `hotkernels.replay` (`supported()`, `enable(warmup=2)`, `disable()`, `is_enabled()`, `clear()`, `stats()`).
+- `hotkernels.install(replay=True)` also enables PEP 523 trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is also set) on unmodified NumPy code (CPython 3.12–3.14 GIL builds). On CPython 3.11, free-threaded builds, and unsupported platforms, it keeps the standard hooks active and records why replay is inactive in `report()`. Direct controls live on `hotkernels.replay` (`supported()`, `enable(warmup=2)`, `disable()`, `is_enabled()`, `clear()`, `stats()`).
 - `hotkernels.install(threads=N)` enables opt-in multi-core execution for compute-bound calls (math ufuncs, 2D axis and `bottleneck` reductions, deterministic 1D pairwise reductions, radix `argsort`/`sort`/`lexsort`/`unique`, batched FFTs, `searchsorted`/`digitize`, `interp`, and the `PCG64` draws `rng.random` and `rng.uniform`) using a shared persistent worker pool. Pass a positive integer, `0` for auto (capped at 4 and by `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`), or leave `None` to consult `HOTKERNELS_THREADS` (default `1`). Results, FP exception flags, and rollbacks match `threads=1` bit for bit. `hotkernels.set_threads(N)` and `hotkernels.get_threads()` update or read the count; changing only `threads` keeps `report()` counters intact.
 - `hotkernels.install(bottleneck=False)` leaves bottleneck's functions alone.
 - `with hotkernels.enabled():` installs for the duration of a block, and puts hotkernels back as it found it when the block ends; it takes the same arguments as `install()`.
 
 ## Whole-expression fusion
 
-Use `hotkernels.get_lazy()` with `hotkernels.fuse.enable()` to record `float64` and `float32` NumPy expressions into a graph and run them in one pass over memory with 125 judged fused kernels (strided/channel views, `floor`, `x % 1.0`, and compressed bitmasks, dictionary, and RLE arrays included). Calls fusion cannot take still reach `hotkernels.install()` kernels or NumPy.
+Use `hotkernels.get_lazy()` with `hotkernels.fuse.enable()` to record `float64` and `float32` NumPy expressions into a graph and run them in one pass over memory with 125 judged fused kernels (strided/channel views, `floor`, `x % 1.0`, and compressed bitmasks, dictionary, and RLE arrays included). With `inexact=True` (inherited from `hotkernels.install(inexact=True)` when `inexact=None`), 25 L1-tiled math step entries invoke the clean-room `float64` and `float32` transcendental kernels directly on 4,096-element tile buffers, matching `install(inexact=True)` bit for bit. Calls fusion cannot take still reach `hotkernels.install()` kernels or NumPy.
 
 ```python
 import numpy

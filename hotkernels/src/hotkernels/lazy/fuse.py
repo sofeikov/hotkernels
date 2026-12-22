@@ -206,6 +206,18 @@ class Op(enum.StrEnum):
     SQ = enum.auto()
     FLOOR = enum.auto()
     FRAC = enum.auto()
+    # Clean-room inexact transcendental/math steps (enabled only when `inexact=True`).
+    COS = enum.auto()
+    SIN = enum.auto()
+    EXP = enum.auto()
+    LOG = enum.auto()
+    TANH = enum.auto()
+    CBRT = enum.auto()
+    TAN = enum.auto()
+    LOG1P = enum.auto()
+    ARCTAN2 = enum.auto()
+    POW = enum.auto()
+    HYPOT = enum.auto()
     # Comparisons, whose result is a mask.
     GT = enum.auto()
     GE = enum.auto()
@@ -277,6 +289,25 @@ MASKS = frozenset(COMPARISONS.values())
 COMMUTATIVE = frozenset(ARITHMETIC[ufunc] for ufunc in laws.members(laws.Table.COMMUTATIVE))
 # Every such operation by the callable a node holds for it.
 OPERATIONS = {**ARITHMETIC, **UNARY, **COMPARISONS, np.where: Op.WHERE}
+# Clean-room SIMD math operations allowed inside fused programs only when `inexact=True`.
+INEXACT_UNARY_F64 = {
+    np.cos: Op.COS, np.sin: Op.SIN, np.exp: Op.EXP, np.log: Op.LOG,
+    np.tanh: Op.TANH, np.cbrt: Op.CBRT, np.tan: Op.TAN, np.log1p: Op.LOG1P,
+}
+INEXACT_BINARY_F64 = {
+    np.arctan2: Op.ARCTAN2, np.power: Op.POW, operator.pow: Op.POW, np.hypot: Op.HYPOT,
+}
+INEXACT_UNARY_F32 = {
+    np.cos: Op.COS, np.sin: Op.SIN, np.exp: Op.EXP, np.log: Op.LOG, np.tanh: Op.TANH,
+}
+INEXACT_BINARY_F32 = {
+    np.arctan2: Op.ARCTAN2,
+}
+INEXACT_F64 = {**INEXACT_UNARY_F64, **INEXACT_BINARY_F64}
+INEXACT_F32 = {**INEXACT_UNARY_F32, **INEXACT_BINARY_F32}
+INEXACT_OPS = frozenset(INEXACT_F64.values())
+# Literal scalar exponents that `hook_loop.c` leaves to NumPy's exact fast paths.
+POW_EXACT_EXPONENTS = frozenset({-1.0, 0.0, 0.5, 1.0})
 # The ufunc an in-place operator applies, by the name `array.py` gives its write: the four laws `operator-write-*`.
 IN_PLACE = laws.mapping(laws.Table.IN_PLACE)
 # The largest whole number a float64 or float32 holds exactly: a Python integer up to it is the same number as a float.
@@ -606,11 +637,30 @@ def call_of(node: Node) -> tuple[Any, tuple] | None:
     return None
 
 
-def operation_of(node: Node) -> tuple[str, tuple] | None:
+def _is_exact_pow_exponent(arg: Any) -> bool:
+    """Return True when `arg` is a literal scalar exponent `hook_loop.c` leaves to NumPy."""
+    kind = type(arg)
+    if kind is bool or kind is np.bool_:
+        return True
+    if kind in (int, float, np.float64) or kind in WHOLE_SCALARS:
+        return arg in POW_EXACT_EXPONENTS
+    return False
+
+
+def _package_inexact() -> bool:
+    """Return whether `hotkernels.install(inexact=True)` is currently active without importing it."""
+    pkg = sys.modules.get("hotkernels")
+    state = getattr(pkg, "_state", None) if pkg is not None else None
+    return bool(getattr(state, "installed", False) and getattr(state, "inexact", False))
+
+
+def operation_of(node: Node, inexact: bool | None = None) -> tuple[str, tuple] | None:
     """Read a node as one operation of an expression, if it is one a kernel can make.
 
     Args:
         node: A pending node.
+        inexact: Whether clean-room inexact math steps are eligible. Defaults
+            to `_inexact_enabled` when None.
 
     Returns:
         (the operation's name in a pattern, its operands as written), or None.
@@ -637,6 +687,20 @@ def operation_of(node: Node) -> tuple[str, tuple] | None:
             and (type(args[1]) in (int, float, np.float64, np.float32) or type(args[1]) in WHOLE_SCALARS) \
             and args[1] in MOD_ONE_DIVISORS:
         return Op.FRAC, args[:1]
+    use_inexact = _inexact_enabled if inexact is None else bool(inexact)
+    if use_inexact:
+        if node.dtype == FLOAT64:
+            if (operation is np.power or operation is operator.pow) and len(args) == 2:
+                if not _is_exact_pow_exponent(args[1]):
+                    return Op.POW, args
+                return None
+            inexact_op = INEXACT_F64.get(operation)
+            if inexact_op is not None:
+                return inexact_op, args
+        elif node.dtype == FLOAT32:
+            inexact_op = INEXACT_F32.get(operation)
+            if inexact_op is not None:
+                return inexact_op, args
     return None
 
 
@@ -761,7 +825,7 @@ class _Finder:
     """Reads the expressions off the nodes of one computation."""
 
     def __init__(self, todo: list[Node], fewest: int, skip: set[int] | None = None,
-                 held: set[int] | None = None) -> None:
+                 held: set[int] | None = None, inexact: bool | None = None) -> None:
         """Start on one computation.
 
         Args:
@@ -769,11 +833,14 @@ class _Finder:
             fewest: The fewest elements an expression's operations run over for it to be read.
             skip: Node numbers already planned in an earlier pass of this computation, or None.
             held: Optional explicit set of held node numbers instead of refcount inspection.
+            inexact: Whether clean-room inexact math steps are eligible. Defaults to `_inexact_enabled`.
         """
         # The numbers of the nodes about to be computed.
         self.taking = {node.number for node in todo}
         # Node numbers already planned in an earlier pass, never re-planned or absorbed as inner nodes.
         self.skip: set[int] | tuple[()] = skip or ()
+        # Whether clean-room inexact math steps may be read into expressions.
+        self.inexact: bool = _inexact_enabled if inexact is None else bool(inexact)
         # How often each node is read by the nodes of the computation.
         # How often each is kept, unread, as the old contents of an array a rewritten write gives the whole of.
         self.unread: dict[int, int] = {}
@@ -891,7 +958,17 @@ class _Finder:
             return None
         target = ViewOf(old, steps)
         if type(perform) is array._Into:
-            name, written = ARITHMETIC.get(perform.function) or UNARY.get(perform.function), root.args[1:]
+            fn = perform.function
+            name = ARITHMETIC.get(fn) or UNARY.get(fn)
+            if name is None and self.inexact:
+                if dtype == FLOAT64:
+                    if fn is np.power and len(root.args) >= 3 and _is_exact_pow_exponent(root.args[2]):
+                        name = None
+                    else:
+                        name = INEXACT_F64.get(fn)
+                elif dtype == FLOAT32:
+                    name = INEXACT_F32.get(fn)
+            written = root.args[1:]
         else:
             name, written = ARITHMETIC.get(IN_PLACE.get(root.name)), (target,) + root.args[1:]
         if name is None:
@@ -929,7 +1006,7 @@ class _Finder:
         Returns:
             The tree, or None when the node is not an operation a kernel can make on these operands.
         """
-        read = operation_of(node)
+        read = operation_of(node, inexact=self.inexact)
         if read is None:
             return None
         term = self._operation(node, read[0], read[1], shape, operands, dtype=dtype)
@@ -987,7 +1064,7 @@ class _Finder:
         if mask and dtype != FLOAT64:
             return None
         if type(arg) is Node and self.depth < MOST_DEPTH and self._is_inner(arg, shape):
-            read = operation_of(arg)
+            read = operation_of(arg, inexact=self.inexact)
             if read is not None and (read[0] in MASKS) == mask and arg.dtype == (BOOLEAN if mask else dtype):
                 self.depth += 1
                 term = self._operation(arg, read[0], read[1], shape, operands, dtype=dtype)
@@ -1038,7 +1115,10 @@ def _reading_core() -> Any:
                         most_depth=MOST_DEPTH, most_shared_paths=MOST_SHARED_PATHS,
                         whole_scalars=WHOLE_SCALARS, whole_scalars_f32=WHOLE_SCALARS_F32, scaled=SCALED,
                         short_row=SHORT_ROW, slight_row=SLIGHT_ROW,
-                        row_operations=ROW_OPERATIONS)
+                        row_operations=ROW_OPERATIONS,
+                        inexact_f64=INEXACT_F64, inexact_f32=INEXACT_F32,
+                        inexact_ops=tuple(INEXACT_OPS), pow_op=Op.POW,
+                        pow_exact_exponents=tuple(POW_EXACT_EXPONENTS))
         _told_core = core
     return core
 
@@ -1083,7 +1163,8 @@ def worth_alone(expression: Expression) -> bool:
         rows, which the module finds out and walks as one run if it does
         not, and anything else as lying in one run.
     """
-    if expression.result == Result.ARRAY and type(expression.term) is Term and expression.term.op == Op.FRAC:
+    if expression.result == Result.ARRAY and type(expression.term) is Term and (
+            expression.term.op == Op.FRAC or expression.term.op in INEXACT_OPS):
         return True
     shape = expression.shape
     if expression.result != Result.ARRAY or len(shape) < 2 or not 0 < shape[-1] < SHORT_ROW:
@@ -1114,7 +1195,7 @@ def worth_alone(expression: Expression) -> bool:
 
 def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = False,
                  in_one_run: bool = True, skip: set[int] | None = None,
-                 held: set[int] | None = None) -> tuple[list[Expression], set[int]]:
+                 held: set[int] | None = None, inexact: bool | None = None) -> tuple[list[Expression], set[int]]:
     """Read the expressions off `todo` using Python's `_Finder`, optionally skipping already-planned nodes.
 
     Args:
@@ -1125,11 +1206,12 @@ def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: 
         in_one_run: When `share` is True, whether sharing is limited to expressions in one run of memory.
         skip: Node numbers already planned in an earlier pass of this computation, or None.
         held: Optional explicit set of held node numbers instead of refcount inspection.
+        inexact: Whether clean-room inexact math steps are eligible. Defaults to `_inexact_enabled`.
 
     Returns:
         (the expressions found, the numbers of the nodes inside them).
     """
-    finder = _Finder(todo, fewest, skip=skip, held=held)
+    finder = _Finder(todo, fewest, skip=skip, held=held, inexact=inexact)
     found = []
     for node in todo:
         if node.number in finder.inside or node.number in finder.skip:
@@ -1820,16 +1902,25 @@ def _place_of(argument: Any, read: list, by_identity: bool) -> int:
 # The module that calls the kernels, once `enable` has imported it.
 _fused: Any = None
 # The libraries in use: shape name -> kernel. Empty until `enable` has loaded them.
+# `LIBRARY` and `LIBRARY_F32` hold strictly bit-exact kernels only; the `_INEXACT`
+# tables add the clean-room SIMD math steps enabled under `inexact=True`.
 LIBRARY: dict[str, Kernel] = {}
 LIBRARY_F32: dict[str, Kernel] = {}
+LIBRARY_INEXACT: dict[str, Kernel] = {}
+LIBRARY_F32_INEXACT: dict[str, Kernel] = {}
 # The same arranged for `tile`.
 _BY_TOP: dict[str, list[Entry]] = {}
 _BY_TOP_F32: dict[str, list[Entry]] = {}
+_BY_TOP_INEXACT: dict[str, list[Entry]] = {}
+_BY_TOP_F32_INEXACT: dict[str, list[Entry]] = {}
 # The calls that wait for a kernel, worked out once when the library is loaded and handed to the core at every
 # `enable`: (the callables a kernel makes, those of them that are comparisons a kernel selects by). `enable` is
 # called for every run of a program that is timed, and reading the comparisons off the library's eighty names
 # took 0.26 ms each time, which was a fifth of a program that takes 1.3 ms.
 _WAITS: tuple[frozenset, frozenset] = (frozenset(), frozenset())
+_WAITS_INEXACT: tuple[frozenset, frozenset] = (frozenset(), frozenset())
+# Runtime flag mirroring `enable(inexact=...)`.
+_inexact_enabled: bool = False
 
 
 def _load_fused_metadata() -> list[dict[str, Any]] | None:
@@ -1851,7 +1942,7 @@ def _load_fused_metadata() -> list[dict[str, Any]] | None:
     return None
 
 
-def load_library(module: Any, dtype: str = "f64") -> dict[str, Kernel]:
+def load_library(module: Any, dtype: str = "f64", include_inexact: bool = False) -> dict[str, Kernel]:
     """Read the shape of every kernel of `dtype` that the built module has.
 
     Prefers the precomputed `hotkernels/fused_kernels.json` table shipped in
@@ -1860,6 +1951,7 @@ def load_library(module: Any, dtype: str = "f64") -> dict[str, Kernel]:
     Args:
         module: `_fused`, built from the kernels' directories.
         dtype: Element type tag to load (`"f64"` or `"f32"`).
+        include_inexact: When True, also include inexact clean-room math step entries.
 
     Returns:
         Shape name -> kernel. A kernel that sums has a second entry for the
@@ -1871,6 +1963,8 @@ def load_library(module: Any, dtype: str = "f64") -> dict[str, Kernel]:
     if meta is not None:
         for entry in meta:
             if entry["dtype"] != dtype or entry["name"] not in table:
+                continue
+            if entry.get("inexact", False) and not include_inexact:
                 continue
             name = entry["pattern"]
             vectors = tuple(entry["vector_order"])
@@ -1969,6 +2063,17 @@ _OP_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     Op.MUL: ("invalid", "over", "under"),
     Op.SQ: ("invalid", "over", "under"),
     Op.DIV: ("invalid", "divide", "over", "under"),
+    Op.COS: ("invalid", "under"),
+    Op.SIN: ("invalid", "under"),
+    Op.EXP: ("invalid", "over", "under"),
+    Op.LOG: ("invalid", "divide"),
+    Op.TANH: (),
+    Op.CBRT: ("invalid", "under"),
+    Op.TAN: ("invalid", "under"),
+    Op.LOG1P: ("invalid", "divide", "under"),
+    Op.ARCTAN2: ("invalid", "under"),
+    Op.POW: ("invalid", "divide", "over", "under"),
+    Op.HYPOT: ("invalid", "over", "under"),
     Op.SUM: ("invalid", "over", "under"),
     Op.MEAN: ("invalid", "over", "under"),
 }
@@ -5726,7 +5831,7 @@ def ensure_library() -> bool:
     Returns:
         True when `_fused` and its kernel tables are loaded, False otherwise.
     """
-    global _fused, _WAITS
+    global _fused, _WAITS, _WAITS_INEXACT
     if _fused is not None:
         return True
     try:
@@ -5736,9 +5841,11 @@ def ensure_library() -> bool:
         return False
     _fused = module
     _EXCEPTIONS.update(invalid=module.INVALID, divide=module.DIVIDE, over=module.OVER, under=module.UNDER)
-    LIBRARY.update(load_library(module, dtype="f64"))
-    LIBRARY_F32.update(load_library(module, dtype="f32"))
-    all_kernels = (*LIBRARY.items(), *LIBRARY_F32.items())
+    LIBRARY.update(load_library(module, dtype="f64", include_inexact=False))
+    LIBRARY_F32.update(load_library(module, dtype="f32", include_inexact=False))
+    LIBRARY_INEXACT.update(load_library(module, dtype="f64", include_inexact=True))
+    LIBRARY_F32_INEXACT.update(load_library(module, dtype="f32", include_inexact=True))
+    all_kernels = (*LIBRARY_INEXACT.items(), *LIBRARY_F32_INEXACT.items())
     LIBRARY_VECTORS.update({kernel.index: len(kernel.vectors) for _, kernel in all_kernels})
     for shape_name, kernel in all_kernels:
         LIBRARY_RAISES[kernel.index] = LIBRARY_RAISES.get(kernel.index, 0) | _pattern_raises(shape_name)
@@ -5750,33 +5857,42 @@ def ensure_library() -> bool:
                 LIBRARY_NON_TEMPORAL.add(by_name[entry["name"]])
     _BY_TOP.update(index(LIBRARY))
     _BY_TOP_F32.update(index(LIBRARY_F32))
+    _BY_TOP_INEXACT.update(index(LIBRARY_INEXACT))
+    _BY_TOP_F32_INEXACT.update(index(LIBRARY_F32_INEXACT))
+    if hasattr(module, "set_inexact"):
+        module.set_inexact(_inexact_enabled or _package_inexact())
     # What may wait for a kernel: the arithmetic a kernel makes, on float64 or float32, and the comparisons a kernel
     # selects by. Everything else on arrays that have their values is made at once, whatever its size.
     # `np.dstack` waits too: a sum along rows of a product with it reads its arrays themselves (`_StackedRowSum`).
-    _WAITS = (frozenset(ARITHMETIC) | frozenset(UNARY) | frozenset(SCALED)
-              | {operator.pow, np.power, operator.mod, np.remainder, rules.stack_last},
-              comparisons_selected_by(LIBRARY))
+    base_waits = (frozenset(ARITHMETIC) | frozenset(UNARY) | frozenset(SCALED)
+                  | {operator.pow, np.power, operator.mod, np.remainder, rules.stack_last})
+    sel = comparisons_selected_by(LIBRARY)
+    _WAITS = (base_waits, sel)
+    _WAITS_INEXACT = (base_waits | frozenset(INEXACT_F64), sel)
     return True
 
 
-def plan_for_outer(todo: list[Node]) -> Plan | None:
+def plan_for_outer(todo: list[Node], inexact: bool = False) -> Plan | None:
     """Plan a standalone outer-loop body expression DAG with no minimum element threshold.
 
     Args:
         todo: Pending `Node` objects forming the expression DAG, newest first, with no
             external references outside `todo` so all intermediates can inline.
+        inexact: When True, allow clean-room inexact math steps in the returned plan.
 
     Returns:
         A `Plan` covering the DAG's expressions (including single-op expressions), or None.
     """
     if not ensure_library():
         return None
-    expressions, _ = _find_python(todo, fewest=1, alone=True, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, held=set())
+    expressions, _ = _find_python(
+        todo, fewest=1, alone=True, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, held=set(), inexact=inexact
+    )
     if not expressions:
         return None
     planned = Plan()
     for expression in expressions:
-        _plan_expression(expression, planned, bool(expression.shared), dry_run=True)
+        _plan_expression(expression, planned, bool(expression.shared), dry_run=True, inexact=inexact)
     return planned if planned.groups else None
 
 
@@ -6519,7 +6635,8 @@ def _dedupe_bare_operands(expression: Expression) -> None:
         expression.operands = updated
 
 
-def _plan_expression(expression: Expression, planned: Plan, several: bool = False, dry_run: bool = False) -> None:
+def _plan_expression(expression: Expression, planned: Plan, several: bool = False, dry_run: bool = False,
+                     inexact: bool | None = None) -> None:
     """Plan the kernel calls of one expression, and a second program for one whose first may be given up.
 
     The second is for an expression on rows shorter than `ROW_VALUES_BELOW`
@@ -6533,9 +6650,11 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
         planned: The computation's plan, which gains the expression's groups.
         several: Whether an intermediate that is read more than once is inside the expression (`_share`).
         dry_run: When True, do not update `STATS` or mutate direct-store nodes.
+        inexact: Whether clean-room inexact math steps are eligible. Defaults to `_inexact_enabled`.
     """
+    use_inexact = _inexact_enabled if inexact is None else bool(inexact)
     _dedupe_bare_operands(expression)
-    _plan_as_read(expression, planned, several, dry_run=dry_run)
+    _plan_as_read(expression, planned, several, dry_run=dry_run, inexact=use_inexact)
     group = planned.groups.get(expression.root.number)
     if group is None or not group.steps or group.result in REDUCTIONS or not expression.shape or expression.shape[-1] >= ROW_VALUES_BELOW:
         return
@@ -6553,7 +6672,7 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
     # and one number read at two places of the expression is one source of a program planned for it (`_remember`).
     place_of, _ = _places_by_identity(expression.operands)
     layout = tuple(place_of.get(id(source), UNPLACED) for source in group.sources)
-    key = (expression.root.dtype, expression.result,
+    key = (use_inexact, expression.root.dtype, expression.result,
            expression.signature if expression.signature is not None else _signature(top), values, layout)
     if key in _seconds:
         group.otherwise = _seconds[key]
@@ -6566,7 +6685,10 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
         return
     # Written out here and not planned as an expression is: planning one notes what it found and may rewrite a
     # write, and this program is only kept in case the first is given up.
-    by_top = _BY_TOP_F32 if expression.root.dtype == FLOAT32 else _BY_TOP
+    if expression.root.dtype == FLOAT32:
+        by_top = _BY_TOP_F32_INEXACT if use_inexact else _BY_TOP_F32
+    else:
+        by_top = _BY_TOP_INEXACT if use_inexact else _BY_TOP
     _, tiles = tile(other.term, by_top)
     placed = tiles.get(other.term.node.number)
     if placed is None or placed.kernel.reduces:
@@ -6585,7 +6707,8 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
     group.otherwise = _seconds[key] = (program.finished(), len(program.arrays), tuple(program.names), tuple(places))
 
 
-def _plan_as_read(expression: Expression, planned: Plan, several: bool = False, dry_run: bool = False) -> None:
+def _plan_as_read(expression: Expression, planned: Plan, several: bool = False, dry_run: bool = False,
+                  inexact: bool | None = None) -> None:
     """Plan the kernel calls of one expression.
 
     The tiles that feed one another become one group, a program: the
@@ -6599,14 +6722,19 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False, 
         planned: The computation's plan, which gains the expression's groups.
         several: Whether an intermediate that is read more than once is inside the expression (`_share`).
         dry_run: When True, do not update `STATS` or mutate nodes for direct part stores.
+        inexact: Whether clean-room inexact math steps are eligible. Defaults to `_inexact_enabled`.
     """
+    use_inexact = _inexact_enabled if inexact is None else bool(inexact)
     top, root = expression.term, expression.root
     stores = expression.result == Result.STORE
     dtype = root.dtype
-    key = (dtype, expression.result, expression.signature if expression.signature is not None else _signature(top))
+    key = (use_inexact, dtype, expression.result, expression.signature if expression.signature is not None else _signature(top))
     if _replayed(expression, key, planned, dry_run=dry_run):
         return
-    by_top = _BY_TOP_F32 if dtype == FLOAT32 else _BY_TOP
+    if dtype == FLOAT32:
+        by_top = _BY_TOP_F32_INEXACT if use_inexact else _BY_TOP_F32
+    else:
+        by_top = _BY_TOP_INEXACT if use_inexact else _BY_TOP
     _, tiles = tile(top, by_top)
     if tiles and not dry_run:
         STATS.tiled += 1
@@ -7615,7 +7743,7 @@ def reset_async_stats() -> None:
     ASYNC_STATS.reset()
 
 
-def enable(install: bool = True, inexact: bool = False, pool: bool | None = None,
+def enable(install: bool = True, inexact: bool | None = None, pool: bool | None = None,
            pool_bytes: int | None = None, threads: int | None = None,
            async_dispatch: bool | None = None, async_min_elements: int | None = None,
            memory_watermark: int | None = None, bitmasks: bool | None = None,
@@ -7627,8 +7755,9 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
             which is how the layer is meant to be run. False for a tool
             that sees to the installation itself, or that measures the
             layer without it.
-        inexact: Forwarded to `hotkernels.install(inexact=inexact)` when
-            `install` is True and hotkernels is not already installed.
+        inexact: When True, enable clean-room SIMD inexact math steps in `_fused`
+            and forward `inexact=True` to `hotkernels.install()`. When None,
+            inherit the current `hotkernels.install(inexact=...)` state (default False).
         pool: Whether to install the capped mmap buffer pool for large
             array allocations (>= 256 KiB). None uses `POOL`.
         pool_bytes: Maximum bytes the buffer pool may retain. None uses
@@ -7657,12 +7786,20 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
         module that calls them is not built (`python -m
         prototypes.lazy.build_fused`): nothing changes then.
     """
-    global _saved_watermark, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled
+    global _saved_watermark, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled, _inexact_enabled
     if not ensure_library():
         return False
+    use_inexact = _package_inexact() if inexact is None else bool(inexact)
+    _inexact_enabled = use_inexact
+    if hasattr(_fused, "set_inexact"):
+        _fused.set_inexact(use_inexact)
+    core = _reading_core()
+    if core is not None and hasattr(core, "set_inexact"):
+        core.set_inexact(use_inexact)
     evaluate.planner = plan
     array.assign_rows = assign_rows
-    array.at_once_below(AT_ONCE_BELOW, _WAITS[0], FUSIBLE_DTYPES, _WAITS[1])
+    waits = _WAITS_INEXACT if use_inexact else _WAITS
+    array.at_once_below(AT_ONCE_BELOW, waits[0], FUSIBLE_DTYPES, waits[1])
     array.call_loops(array.BY_LOOP if CALL_LOOPS else None)
     array.quick_numbers(QUICK_NUMBERS, BARE_NUMBERS)
     array.bare_arrays(BARE_ARRAYS)
@@ -7719,7 +7856,7 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
     else:
         set_async_dispatch(_resolve_async_dispatch(async_dispatch))
     if install and not _installed_here:
-        _install_package(inexact=inexact, threads=resolved_threads)
+        _install_package(inexact=use_inexact, threads=resolved_threads)
     return True
 
 
@@ -7735,12 +7872,16 @@ def disable(keep_pool: bool = False) -> None:
             cached blocks warm for the next `enable()` (used by timing tools
             that alternate between NumPy and fused rounds of one program).
     """
-    global _installed_here, _saved_watermark, _async_min_elements, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled
+    global _installed_here, _saved_watermark, _async_min_elements, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled, _inexact_enabled
     _async_cancel_all()
     _async_min_elements = DEFAULT_ASYNC_MIN_ELEMENTS
     _bitmasks_enabled = False
     _symbolic_enabled = False
     _compressed_ops_enabled = False
+    _inexact_enabled = False
+    core = array._core
+    if core is not None and hasattr(core, "set_inexact"):
+        core.set_inexact(False)
     namespace.set_symbolic(False)
     compressed.set_kernels(None, None)
     compressed.set_dict_rle_kernels(None, None, None, None)
@@ -7755,6 +7896,8 @@ def disable(keep_pool: bool = False) -> None:
         _fused.pool_disable(keep_pool)
         if hasattr(_fused, "set_threads"):
             _fused.set_threads(DEFAULT_THREADS)
+        if hasattr(_fused, "set_inexact"):
+            _fused.set_inexact(_package_inexact())
     evaluate.planner = None
     array.assign_rows = None
     array.at_once_below(0)
