@@ -552,6 +552,45 @@ There are no x86-64 timings, because the native machine could not be reached.
 - **Arrays of bounds**, for the reason given for [`uniform`](#considered-and-left-out).
 - **Splitting one draw over cores by its number of elements.** It works where nothing is rejected: whole element types, ranges of a power of two, and `bool`. For other ranges the place of element `i` in the stream depends on every rejection before it.
 
+## One draw on several cores
+
+With `hotkernels.install(threads=N)`, a long `Generator.random` (`float64` and `float32`) or `Generator.uniform` runs on up to `N` threads of the shared pool ([eager-multicore-design.md](eager-multicore-design.md)). It answers [issue 644](https://github.com/sofeikov/hotkernels/issues/644): **yes, one stream can be drawn on several cores and stay NumPy's stream, and it is worth it from 262,144 words.** The elements and the state after the call do not depend on `N`.
+
+### Why these three draws can be cut
+
+They use a fixed number of words: one for a `float64`, one for two `float32`. So the place of every element in the stream is known before the draw starts. A thread that fills the words from `k` on needs only the state after `k` steps:
+
+$$
+s_k = M^k s_0 + c \sum_{j=0}^{k-1} M^j \pmod{2^{128}}
+$$
+
+For example, to draw 1,000,000 numbers in two halves, the second thread jumps from $s_0$ to $s_{500000}$ and starts there. It writes the same half a million numbers that one thread would have written.
+
+The jump takes one step for each binary digit of `k`, by repeated squaring [[8]](#ref-8). NumPy's own `PCG64.advance(k)` uses the same method. It costs up to about 0.1 µs.
+
+The Ziggurat draws (`standard_normal`, `normal`, `standard_exponential`, `exponential`) cannot be cut this way. How many words an element uses depends on the words, so no thread knows where its elements start. The same holds for `integers` with a range that rejects.
+
+### How a draw is cut
+
+- **The unit is one word,** which is 8 bytes of output for all three draws. One function therefore serves them all, with the loop passed as a pointer.
+- **Threads claim blocks of 8,192 words** (64 KB, about 6 µs of work) from an atomic counter. Each claim jumps from $s_0$ to the start of its block. On a busy machine, or on slow and fast cores together, a thread that is held up then takes fewer blocks, and the others do not wait for a fixed share of it. The jump is under 2% of a block.
+- **Threads are used from 262,144 words,** with at least 65,536 words for each. That is 262,144 elements of `float64` and 524,288 of `float32`. Four threads start at that size, and eight from 524,288 words. Below it the call takes the one-thread loop, after one comparison.
+- **Workers read only a copy of the state and the increment.** The calling thread writes the generator's fields once, after all blocks are done. The last state is one more jump, by the whole count.
+
+On `float32`, only the whole words are cut. The calling thread uses a cached half word first, and draws the odd element at the end after the pool has finished, so `has_uint32` and `uinteger` are handled by the same code as with one thread.
+
+### Locks
+
+The order is always the same:
+
+1. Make the output, with the interpreter lock held.
+2. Take `bit_generator.lock`. It gives up the interpreter lock while it waits.
+3. Release the interpreter lock.
+4. Run the pool, which has a lock of its own.
+5. Write the state, take the interpreter lock again, and release the generator's lock.
+
+The pool's threads never need the interpreter lock or a generator's lock. So whoever has the pool always finishes, and a thread that waits for it cannot block the one it waits for. Two Python threads that share a `Generator` take turns, as with NumPy. Two that have a `Generator` each take turns at the pool.
+
 ## References
 
 <a id="ref-1"></a>1. Melissa E. O'Neill (2014). *PCG: A Family of Simple Fast Space-Efficient Statistically Good Algorithms for Random Number Generation*. Harvey Mudd College Technical Report HMC-CS-2014-0905. <https://www.pcg-random.org/pdf/hmc-cs-2014-0905.pdf>.
@@ -574,3 +613,6 @@ The C expressions of `random_uniform` and `next_float`, and the bounded integers
 
 <a id="ref-7"></a>7. Daniel Lemire (2019). Fast Random Integer Generation in an Interval. *ACM Transactions on Modeling and Computer Simulation*, 29(1), 1–12. <https://doi.org/10.1145/3230636>.
 The multiplication with rejection that NumPy uses for bounded integers, and why its result has no bias.
+
+<a id="ref-8"></a>8. F. B. Brown (1994). Random number generation with arbitrary strides. *Transactions of the American Nuclear Society*, 71, 202–203. <https://www.osti.gov/biblio/89100>.
+The jump of a linear congruential generator over any number of steps by repeated squaring, which NumPy's `PCG64.advance` and the split of one draw over threads both use.
