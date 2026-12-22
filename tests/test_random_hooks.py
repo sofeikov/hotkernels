@@ -1,8 +1,12 @@
 """Stream-exactness, state-parity, and thread-safety tests for random hooks."""
 from __future__ import annotations
 
-from collections.abc import Callable
+import signal
+import threading
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -26,6 +30,10 @@ THREAD_REPS = 16
 THREAD_DRAW_SIZE = 512
 # Fewest elements the hooks take (UNIFORM_MIN_N and RANDOM_MIN_N in hook_random.c).
 MIN_N = 256
+# Seconds a test gives a thread to reach the generator's lock and wait there.
+LOCK_WAIT = 0.2
+# Longest time in seconds that a test lets a draw take before it fails.
+LOCK_LIMIT = 30.0
 # Element counts around the threshold and around the loops' four words per step.
 EDGE_SIZES = (*range(MIN_N - 2, MIN_N + 18), 511, 512, 513, 1023, 4099)
 
@@ -351,6 +359,132 @@ def test_bound_methods_captured_before_install() -> None:
     assert counts["normal_f64"] >= 1
     assert counts["standard_normal_f32"] >= 1
     assert counts["uniform_f64"] >= 1
+
+
+# One draw of each hooked method that a loop serves.
+SERVED_DRAWS: dict[str, Callable[[np.random.Generator], object]] = {
+    "random": lambda rng: rng.random(MIN_N),
+    "random_f32": lambda rng: rng.random(MIN_N, dtype=np.float32),
+    "standard_normal": lambda rng: rng.standard_normal(MIN_N),
+    "standard_normal_f32": lambda rng: rng.standard_normal(MIN_N, dtype=np.float32),
+    "normal": lambda rng: rng.normal(NORMAL_LOC, NORMAL_SCALE, MIN_N),
+    "uniform": lambda rng: rng.uniform(UNIFORM_LOW, UNIFORM_HIGH, MIN_N),
+}
+
+
+class _Interrupted(Exception):
+    """What the signal handler of `test_signal_while_waiting_for_the_lock` raises."""
+
+
+@contextmanager
+def _lock_held(lock: object) -> Iterator[threading.Event]:
+    """Hold `lock` in another thread for as long as the block runs.
+
+    Args:
+        lock: A bit generator's lock.
+
+    Yields:
+        An event that makes the other thread release the lock when it is set.
+    """
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        """Take the lock, say so, and keep it until told to stop."""
+        with lock:
+            held.set()
+            release.wait(LOCK_LIMIT)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(LOCK_LIMIT)
+    try:
+        yield release
+    finally:
+        release.set()
+        thread.join()
+
+
+@pytest.mark.parametrize("name", SERVED_DRAWS)
+def test_signal_while_waiting_for_the_lock(name: str) -> None:
+    """Verify an exception from a signal handler ends a draw that waits for the lock, as in NumPy.
+
+    Args:
+        name: The draw, a key of `SERVED_DRAWS`.
+    """
+
+    def interrupt(signum: int, frame: object) -> None:
+        """Raise, as Python's own handler of Ctrl-C does."""
+        raise _Interrupted
+
+    rng = np.random.default_rng(STREAM_SEED)
+    before = rng.bit_generator.state
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        with hotkernels.enabled(), _lock_held(rng.bit_generator.lock) as release:
+            # If the exception is lost, the draw returns once the lock is free.
+            fallback = threading.Timer(5 * LOCK_WAIT, release.set)
+            fallback.start()
+            signal.setitimer(signal.ITIMER_REAL, LOCK_WAIT)
+            with pytest.raises(_Interrupted):
+                SERVED_DRAWS[name](rng)
+            fallback.cancel()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert rng.bit_generator.state == before
+
+
+@pytest.mark.parametrize("name", SERVED_DRAWS)
+def test_uninstall_while_a_draw_waits_for_the_lock(name: str) -> None:
+    """Verify a draw that declines after `uninstall()` still reaches NumPy.
+
+    The generator is made anew while the draw waits, so the hook declines once it
+    has the lock, and NumPy draws from the new bit generator.
+
+    Args:
+        name: The draw, a key of `SERVED_DRAWS`.
+    """
+    hotkernels.uninstall()
+    expected = np.asarray(SERVED_DRAWS[name](np.random.default_rng(STREAM_SEED)))
+    rng = np.random.default_rng(STREAM_SEED + 1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        hotkernels.install()
+        try:
+            with _lock_held(rng.bit_generator.lock):
+                draw = pool.submit(SERVED_DRAWS[name], rng)
+                time.sleep(LOCK_WAIT)
+                rng.__init__(np.random.PCG64(STREAM_SEED))
+                hotkernels.uninstall()
+        finally:
+            hotkernels.uninstall()
+        got = np.asarray(draw.result(LOCK_LIMIT))
+    assert got.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("name", SERVED_DRAWS)
+def test_replaced_bit_generator_attribute(name: str) -> None:
+    """Verify a Generator whose `_bit_generator` was replaced draws what NumPy draws.
+
+    NumPy goes on drawing from the bit generator the Generator was made with.
+
+    Args:
+        name: The draw, a key of `SERVED_DRAWS`.
+    """
+
+    def run() -> tuple[bytes, dict, dict]:
+        """Draw, and return the bytes and the states of the first and the second bit generator."""
+        first = np.random.PCG64(STREAM_SEED)
+        second = np.random.PCG64(STREAM_SEED + 1)
+        rng = np.random.Generator(first)
+        rng._bit_generator = second
+        drawn = np.asarray(SERVED_DRAWS[name](rng)).tobytes()
+        return drawn, first.state, second.state
+
+    hotkernels.uninstall()
+    expected = run()
+    with hotkernels.enabled():
+        assert run() == expected
 
 
 def test_multithreaded_shared_generator() -> None:
