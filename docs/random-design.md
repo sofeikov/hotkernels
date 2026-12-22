@@ -359,29 +359,29 @@ Native functions on an Apple M1 Pro, in nanoseconds per element, best of 300 rou
 
 ### Results of the exponential draws
 
-`uv run delivery time --only standard_exponential`, `--only exponential` and `--only standard_normal` on an Apple M1 Pro (Python 3.13.12, NumPy 2.5.5). NumPy and hotkernels are timed in turn in one process. The machine was busy: the load averages were 192, 171 and 165. The times are therefore rough, but the ratios are steady. Two more rounds, at load averages between 210 and 360, gave ratios within 7% of these.
+`uv run delivery time --only standard_exponential`, `--only exponential` and `--only standard_normal` on an Apple M1 Pro (Python 3.13.12, NumPy 2.5.5). NumPy and hotkernels are timed in turn in one process. The load average was 6 at the start and 4 at the end. Three rounds on a busy machine, at load averages between 165 and 360, gave ratios within 10% of these.
 
 | Call | Elements | NumPy | hotkernels | Faster by |
 |---|---:|---:|---:|---:|
-| `rng.standard_exponential(n)` | 4,096 | 21.3 µs | 7.08 µs | **3.01x** |
-| `rng.standard_exponential(n)` | 1,048,576 | 5.32 ms | 1.75 ms | **3.05x** |
-| `rng.standard_exponential((n // 4, 4))` | 4,096 | 21.4 µs | 7.12 µs | **3.01x** |
-| `rng.standard_exponential((n // 4, 4))` | 1,048,576 | 5.53 ms | 1.82 ms | **3.03x** |
-| `rng.standard_exponential(n, dtype=float32)` | 4,096 | 12.5 µs | 5.18 µs | **2.41x** |
-| `rng.standard_exponential(n, dtype=float32)` | 1,048,576 | 3.07 ms | 1.25 ms | **2.45x** |
-| `rng.standard_exponential((n // 4, 4), dtype=float32)` | 4,096 | 12.1 µs | 4.97 µs | **2.44x** |
-| `rng.standard_exponential((n // 4, 4), dtype=float32)` | 1,048,576 | 3.05 ms | 1.23 ms | **2.48x** |
-| `rng.exponential(2.5, size=n)` | 4,096 | 22.7 µs | 7.22 µs | **3.14x** |
-| `rng.exponential(2.5, size=n)` | 1,048,576 | 5.70 ms | 1.80 ms | **3.16x** |
-| `rng.exponential(2.5, size=(n // 4, 4))` | 4,096 | 21.9 µs | 7.43 µs | **2.95x** |
-| `rng.exponential(2.5, size=(n // 4, 4))` | 1,048,576 | 5.56 ms | 1.78 ms | **3.13x** |
-| `rng.standard_normal(n, dtype=float32)` | 4,096 | 16.9 µs | 4.68 µs | **3.62x** |
-| `rng.standard_normal(n, dtype=float32)` | 1,048,576 | 4.19 ms | 1.12 ms | **3.76x** |
-| `rng.standard_normal((n // 4, 4), dtype=float32)` | 4,096 | 17.3 µs | 4.70 µs | **3.68x** |
-| `rng.standard_normal((n // 4, 4), dtype=float32)` | 1,048,576 | 4.11 ms | 1.11 ms | **3.70x** |
-| `rng.standard_exponential(n)` (declined) | 16 | 493 ns | 518 ns | +5.0% |
-| `rng.standard_exponential(n, dtype=float32)` (declined) | 16 | 563 ns | 586 ns | +4.1% |
-| `rng.exponential(2.5, size=n)` (declined) | 16 | 536 ns | 556 ns | +3.8% |
+| `rng.standard_exponential(n)` | 4,096 | 20.6 µs | 6.91 µs | **2.98x** |
+| `rng.standard_exponential(n)` | 1,048,576 | 5.21 ms | 1.71 ms | **3.04x** |
+| `rng.standard_exponential((n // 4, 4))` | 4,096 | 20.6 µs | 6.93 µs | **2.97x** |
+| `rng.standard_exponential((n // 4, 4))` | 1,048,576 | 5.20 ms | 1.71 ms | **3.03x** |
+| `rng.standard_exponential(n, dtype=float32)` | 4,096 | 11.6 µs | 4.85 µs | **2.40x** |
+| `rng.standard_exponential(n, dtype=float32)` | 1,048,576 | 2.85 ms | 1.17 ms | **2.44x** |
+| `rng.standard_exponential((n // 4, 4), dtype=float32)` | 4,096 | 11.7 µs | 4.86 µs | **2.41x** |
+| `rng.standard_exponential((n // 4, 4), dtype=float32)` | 1,048,576 | 2.85 ms | 1.17 ms | **2.43x** |
+| `rng.exponential(2.5, size=n)` | 4,096 | 21.0 µs | 7.01 µs | **2.99x** |
+| `rng.exponential(2.5, size=n)` | 1,048,576 | 5.28 ms | 1.72 ms | **3.07x** |
+| `rng.exponential(2.5, size=(n // 4, 4))` | 4,096 | 21.0 µs | 7.01 µs | **3.00x** |
+| `rng.exponential(2.5, size=(n // 4, 4))` | 1,048,576 | 5.30 ms | 1.73 ms | **3.07x** |
+| `rng.standard_normal(n, dtype=float32)` | 4,096 | 15.6 µs | 4.37 µs | **3.57x** |
+| `rng.standard_normal(n, dtype=float32)` | 1,048,576 | 3.94 ms | 1.04 ms | **3.78x** |
+| `rng.standard_normal((n // 4, 4), dtype=float32)` | 4,096 | 15.9 µs | 4.39 µs | **3.62x** |
+| `rng.standard_normal((n // 4, 4), dtype=float32)` | 1,048,576 | 3.94 ms | 1.05 ms | **3.77x** |
+| `rng.standard_exponential(n)` (declined) | 16 | 506 ns | 529 ns | +4.7% |
+| `rng.standard_exponential(n, dtype=float32)` (declined) | 16 | 566 ns | 600 ns | +6.0% |
+| `rng.exponential(2.5, size=n)` (declined) | 16 | 518 ns | 552 ns | +6.6% |
 
 `standard_normal` on `float32` was 2.33x to 2.42x faster than NumPy with the loop before this one. The exponential draw on `float32` gains the least of these, and at 2.4x it is still worth its loop.
 
