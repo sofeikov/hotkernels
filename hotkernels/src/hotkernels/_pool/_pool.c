@@ -193,10 +193,10 @@ static void hk_pool_set_error(void) {
     atomic_store_explicit(&g_hk_pool.job_error, 1, memory_order_relaxed);
 }
 
-static int hk_pool_dispatch_nogil(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw) {
+/* Run one job. The caller holds `dispatch_lock`, which this releases. */
+static int pool_run_and_unlock(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw) {
     int err = 0;
     unsigned int all_hw = 0;
-    pthread_mutex_lock(&g_hk_pool.dispatch_lock);
     if (n_threads > HK_POOL_MAX_THREADS) {
         n_threads = HK_POOL_MAX_THREADS;
     }
@@ -267,6 +267,16 @@ static int hk_pool_dispatch_nogil(int n_threads, hk_pool_job_fn fn, void *ctx, u
     return err ? -1 : 0;
 }
 
+static int hk_pool_dispatch_nogil(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw) {
+    pthread_mutex_lock(&g_hk_pool.dispatch_lock);
+    return pool_run_and_unlock(n_threads, fn, ctx, out_hw);
+}
+
+static int hk_pool_try_dispatch_nogil(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw) {
+    if (pthread_mutex_trylock(&g_hk_pool.dispatch_lock) != 0) return HK_POOL_BUSY;
+    return pool_run_and_unlock(n_threads, fn, ctx, out_hw);
+}
+
 static PyObject *pool_worker_count(PyObject *module, PyObject *Py_UNUSED(ignored)) {
     (void)module;
     pthread_mutex_lock(&g_hk_pool.dispatch_lock);
@@ -294,6 +304,11 @@ static int hk_pool_dispatch_nogil(int n_threads, hk_pool_job_fn fn, void *ctx, u
     return atomic_load_explicit(&g_win_error, memory_order_relaxed) ? -1 : 0;
 }
 
+/* No worker threads here, so there is no pool to be busy. */
+static int hk_pool_try_dispatch_nogil(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw) {
+    return hk_pool_dispatch_nogil(n_threads, fn, ctx, out_hw);
+}
+
 static PyObject *pool_worker_count(PyObject *module, PyObject *Py_UNUSED(ignored)) {
     (void)module;
     return PyLong_FromLong(0);
@@ -306,6 +321,7 @@ static const hk_pool_api g_hk_pool_api = {
     .max_threads = HK_POOL_MAX_THREADS,
     .dispatch_nogil = hk_pool_dispatch_nogil,
     .set_error = hk_pool_set_error,
+    .try_dispatch_nogil = hk_pool_try_dispatch_nogil,
 };
 
 static PyMethodDef pool_methods[] = {

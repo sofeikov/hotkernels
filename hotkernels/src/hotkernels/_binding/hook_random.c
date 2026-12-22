@@ -408,6 +408,10 @@ static void split_draw_job(int tid, int n_threads, void *ctx) {
 // Run `fill` over the `words` words after `s`, on the pool's threads when there
 // are enough words, and return the last state. The caller holds the generator's
 // lock and not the GIL.
+//
+// When another caller has the pool, this thread fills the draw alone. Programs
+// give each of their Python threads a Generator of its own to draw in parallel,
+// and waiting for the pool would make those threads take turns.
 static hk_u128 draw_words(hk_u128 s, hk_u128 inc, hk_word_fill fill, void *out, size_t words, const void *params) {
     const int threads = hk_choose_threads(words, words, HK_PAR_MIN_RANDOM, HK_PAR_CHUNK_RANDOM);
     if (threads <= 1) return fill(s, inc, out, words, params);
@@ -422,7 +426,9 @@ static hk_u128 draw_words(hk_u128 s, hk_u128 inc, hk_word_fill fill, void *out, 
     // the threads raised, which is what the loop leaves behind on one thread.
     const unsigned int flags_before = hk_hw_flags_read();
     unsigned int flags_raised = 0;
-    hk_pool_dispatch_nogil(threads, split_draw_job, &draw, &flags_raised);
+    if (hk_pool->try_dispatch_nogil(threads, split_draw_job, &draw, &flags_raised) == HK_POOL_BUSY) {
+        return fill(s, inc, out, words, params);
+    }
     hk_hw_flags_raise(flags_before | flags_raised);
     return hk_pcg_jump(s, inc, words);
 }
