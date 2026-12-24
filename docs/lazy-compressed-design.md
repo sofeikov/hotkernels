@@ -152,7 +152,7 @@ Three entry regimes determine whether the representation is used:
 | `SYMBOLIC` | `nbytes >= 32_768` (4,096 `float64`s) | Constructor or broadcast | Born compressed ($T_{\text{enc}} \le 0$) |
 | `DICTIONARY` | `N >= 32_768` | `\|D\| <= 65_536` (prefer `<= 256` for `uint8`), `\|D\| / N <= 0.05` | Opt-in, or $k \ge 3$ (or 1 transcendental ufunc such as `exp`/`log`) |
 | `RLE` | `N >= 32_768` | `R / N <= 0.10` (mean run length >= 10) | Opt-in, or $k \ge 2$ |
-| `BITPACKED_INT` | `N >= 32_768` | Bit width `w <= 24` (ratio >= 2.67x) | Opt-in, or $k \ge 3$ scans |
+| `BITPACKED_INT` | `N >= 32_768` | At most 24 bits for each `int64`, 16 for each `int32` or `uint32` | Opt-in, or $k \ge 3$ scans |
 | `ALP_FLOAT` | `N >= 32_768` | Exception rate <= 5%, ratio >= 2.5x | Opt-in, or $k \ge 4$ scans (never on 1-read scientific floats) |
 
 Concrete example (winning): in `(x > lo) & (x < hi) -> np.count_nonzero`, the comparisons emit 2 MB `BITMASK`s instead of 16 MB byte arrays ($T_{\text{enc}} \le 0$), the result is a scalar ($T_{\text{dec}} = 0$), and every step saves 8x memory traffic.

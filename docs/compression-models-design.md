@@ -221,7 +221,13 @@ The sum of differences is slower than the dense sum on ARM64 from about 20 bits.
 
 ### 5. 32-bit integers
 
-`int32` and `uint32` use the same blocks. Differences from the base fit in 32 bits, so the payload is the same as for `int64`. The base stays 64-bit. The dense array moves half the bytes, so the gain is about half, and the widest useful field is narrower. The limit is set from measurements in the pull request that adds the types.
+`int32` and `uint32` arrays are packed as the `int64` values they stand for. A block is widened when it is packed and narrowed when it is decoded, and only the column's `dtype` remembers the type. The payload, the scans and the search are the same code. `sum` returns `int64` or `uint64`, as NumPy's does, and the bits of the two are equal modulo 2^64.
+
+Example: `np.array([5, 7, 6], dtype=np.uint32)` has base 5 and the residuals `[0, 2, 1]` in two bits, exactly as the `int64` array of the same values.
+
+The dense array moves half the bytes, so there is less to win:
+
+@@I32@@
 
 ## Choosing the model for a column
 
