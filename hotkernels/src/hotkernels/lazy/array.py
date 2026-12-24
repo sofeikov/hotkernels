@@ -677,7 +677,7 @@ def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int = 2
         return wrap(dense, "encode_bitpacked_int", strict=strict, owned=False)
     flat = dense.ravel()
     forced_mode = {"auto": -1, "for": compressed.BP_MODE_FOR, "delta": compressed.BP_MODE_DELTA}[mode]
-    samples = -(-int(probe_size) // compressed.BP_BLOCK_SIZE)
+    samples = -(-min(int(probe_size), flat.size) // compressed.BP_BLOCK_SIZE)
     if samples > 0 and max_bit_width < 64:
         bits = compressed._bp_probe_fn(flat, forced_mode, samples)
         if bits is not None and bits > max_bit_width:

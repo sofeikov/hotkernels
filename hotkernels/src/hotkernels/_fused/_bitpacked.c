@@ -91,10 +91,12 @@ window_bytes(size_t count, unsigned width, size_t patches)
     return bp256_block_bytes(count, width) + patches * PATCH_BYTES;
 }
 
-/* Residuals above `base` that need more than `width` bits. */
+/* Values that a window does not hold: those below `base`, and those more than `most` above it. The
+ * first test is needed because the distance from the base to a value far enough below it wraps to
+ * a small number. */
 DEF_VEC(size_t, count_outside, (const int64_t *v, size_t n, int64_t base, uint64_t most), {
     size_t outside = 0;
-    for (size_t i = 0; i < n; i++) outside += (uint64_t)v[i] - (uint64_t)base > most;
+    for (size_t i = 0; i < n; i++) outside += ((uint64_t)v[i] - (uint64_t)base > most) | (v[i] < base);
     return outside;
 })
 
@@ -254,14 +256,17 @@ int
 bp_plan_i64(const int64_t *x, size_t n, int mode, const bp_header *h)
 {
     int sorted = 1;
+    int64_t blk[BP_BLOCK_SIZE], last = INT64_MIN;
     h->offsets[0] = h->patch_ends[0] = 0;
     for (size_t b = 0; b < blocks_of(n); b++) {
-        const int64_t *blk = x + b * BP_BLOCK_SIZE;
         size_t count = block_len(n, b);
+        /* Another thread may write to x. All of a header must describe the same values. */
+        memcpy(blk, x + b * BP_BLOCK_SIZE, count * sizeof(int64_t));
         block_stats s = PICK(block_scan)(blk, count);
         int chosen;
         window w = choose(blk, count, &s, mode, &chosen);
-        if (s.falls || (b > 0 && blk[0] < blk[-1])) sorted = 0;
+        if (s.falls || blk[0] < last) sorted = 0;
+        last = blk[count - 1];
         h->modes[b] = (uint8_t)chosen;
         h->widths[b] = (uint8_t)w.width;
         h->bases[b] = chosen == BP_MODE_DELTA ? blk[0] : w.base;
@@ -294,11 +299,18 @@ bp_pack_i64(const int64_t *x, const bp_col *c, uint8_t *payload, uint16_t *patch
         if (c->modes[b] == BP_MODE_DELTA) PICK(residuals_delta)(blk, count, (uint64_t)c->steps[b], r);
         else PICK(residuals_for)(blk, count, (uint64_t)c->bases[b], r);
         uint64_t most = bp256_mask(c->widths[b]);
-        for (size_t i = 0; p < end; i++) {
-            if (r[i] <= most) continue;
+        int64_t base = c->modes[b] == BP_MODE_DELTA ? c->steps[b] : c->bases[b];
+        for (size_t i = 0; i < count && p < end; i++) {
+            /* Held by the window, in the terms of `count_outside`. */
+            if (r[i] <= most && (int64_t)(r[i] + (uint64_t)base) >= base) continue;
             patch_at[p] = (uint16_t)i;
             patch_values[p++] = r[i];
             r[i] = 0;
+        }
+        /* Fewer than were planned: x was written to since. Positions must stay inside the block. */
+        for (; p < end; p++) {
+            patch_at[p] = (uint16_t)(count - 1);
+            patch_values[p] = 0;
         }
         bp256_pack(r, count, c->widths[b], payload + c->offsets[b]);
     }

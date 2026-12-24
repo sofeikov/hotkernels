@@ -3,7 +3,8 @@
 Measures `sum`, `argmin`, `argmax`, scalar comparison to `Bitmask`, `clip`,
 `searchsorted` and decoding for blocks of both forms. Decoding is compared with a
 copy of the dense array. Width 13 stands for the widths that are not a multiple of 4.
-Then it does the same for 7-bit values and for a clock, with a share of outliers.
+Then it times `sum`, comparison, `argmax`, decoding and encoding of 7-bit values and
+of a clock, with a share of outliers.
 
 Run with:
     uv run python -m prototypes.lazy.programs.bitpacked_bench
@@ -38,6 +39,14 @@ SEARCH_NEEDLES = 10_000
 # Outliers: their shares of the data, and the value that stands for a missing one.
 OUTLIER_SHARES: tuple[float, ...] = (0.0, 0.001, 0.01, 0.05)
 MISSING = np.iinfo(np.int64).min
+# The other values lie below this one, and a comparison splits them in the middle.
+SMALL_VALUES = 100
+# The clock, in microseconds: where it starts (in 2025), its tick, the noise on a tick, and the
+# minute that passes where ticks were lost.
+CLOCK_START = 1_750_000_000_000_000
+CLOCK_TICK = 1000
+CLOCK_NOISE = 8
+CLOCK_GAP = 60_000_000
 # Values in a block of `BitpackedInt`.
 BLOCK = 1024
 RNG_SEED = 597
@@ -211,9 +220,10 @@ def _run_outliers(n: int, rounds: int) -> list[BenchRow]:
     rows: list[BenchRow] = []
     for share in OUTLIER_SHARES:
         chosen = rng.random(n) < share
-        small = np.where(chosen, MISSING, rng.integers(0, 100, size=n))
-        clock = 1_750_000_000_000_000 + np.cumsum(np.where(chosen, 60_000_000, 1000) + rng.integers(0, 8, size=n))
-        for name, arr, limit in (("small", small, 50), ("clock", clock, int(clock[n // 2]))):
+        small = np.where(chosen, MISSING, rng.integers(0, SMALL_VALUES, size=n))
+        ticks = np.where(chosen, CLOCK_GAP, CLOCK_TICK) + rng.integers(0, CLOCK_NOISE, size=n)
+        clock = CLOCK_START + np.cumsum(ticks)
+        for name, arr, limit in (("small", small, SMALL_VALUES // 2), ("clock", clock, int(clock[n // 2]))):
             fuse.enable(bitmasks=True, symbolic=True, compressed_ops=True)
             packed = encode_bitpacked_int(arr, max_bit_width=64)
             ratio = arr.nbytes / packed._node.value.physical_nbytes

@@ -1,6 +1,8 @@
 """Tests for bit-packed int64 columns (FOR and DELTA blocks) and the ALP float64 spike."""
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import pytest
 
@@ -282,6 +284,51 @@ def test_outliers_are_patched(kind: str, share: float, width: int, portable: boo
         _check_all_operations(np.cumsum(differences), "delta")
 
 
+@pytest.mark.parametrize("mode", ["for", "delta", "auto"])
+@pytest.mark.parametrize("ordered", [False, True])
+def test_outliers_across_the_whole_range(mode: str, ordered: bool, portable: bool) -> None:
+    """The distance from the base to an outlier below it wraps to a small number, and is still an outlier."""
+    rng = np.random.default_rng(6554)
+    limits = np.iinfo(np.int64)
+    n = 2 * 1024 + 300
+    for width in (1, 2, 7, 20):
+        near = rng.integers(0, 1 << width, size=n)
+        for values, far in ((limits.max - near, limits.min), (limits.min + near, limits.max)):
+            for distance in (0, 1, 5):
+                arr = values.copy()
+                arr[rng.choice(n, size=9, replace=False)] = far + distance if far < 0 else far - distance
+                _check_all_operations(np.sort(arr) if ordered else arr, mode)
+
+
+@pytest.mark.parametrize("share", [0.0, 0.01])
+def test_input_written_while_it_is_packed(share: float) -> None:
+    """Another thread may write to the array: values can be torn, but no index leaves the array."""
+    rng = np.random.default_rng(6555)
+    lz = get_lazy()
+    one = rng.integers(1, 100, size=65_536)
+    other = np.where(rng.random(one.size) < share, np.iinfo(np.int64).min, one - 1)
+    shared = one.copy()
+    done = threading.Event()
+
+    def write() -> None:
+        """Replace the values again and again until the main thread is done."""
+        while not done.is_set():
+            shared[:] = other
+            shared[:] = one
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        for _ in range(200):
+            bp = encode_bitpacked_int(shared, max_bit_width=64)
+            for find in (lz.argmin, lz.argmax):
+                assert 0 <= _g(find(bp)) < shared.size
+            assert bp._node.value.materialize().size == shared.size
+    finally:
+        done.set()
+        writer.join()
+
+
 def test_late_ticks_are_patches() -> None:
     """A clock that drops some ticks keeps the width of its jitter, and stays searchable."""
     rng = np.random.default_rng(6551)
@@ -314,6 +361,8 @@ def test_probe_samples_the_whole_array() -> None:
     misleading_start = wide.copy()
     misleading_start[:4096] = small[:4096]
     assert encode_bitpacked_int(misleading_start)._node.rep == compressed.RepKind.DENSE
+    for size in (-1, 0, 1, 1 << 80):
+        assert encode_bitpacked_int(small, probe_size=size)._node.rep == compressed.RepKind.BITPACKED_INT
 
 
 def test_buffers_are_checked() -> None:
@@ -352,7 +401,7 @@ def test_searchsorted_uint64_scalar_matches_numpy() -> None:
 
 
 def test_high_bit_width_fallback() -> None:
-    """Arrays whose prefix exceeds `max_bit_width` fall back cleanly to dense."""
+    """Arrays whose sampled blocks need more than `max_bit_width` bits stay dense."""
     rng = np.random.default_rng(599)
     arr = rng.integers(0, 1 << 40, size=8192, dtype=np.int64)
     res = encode_bitpacked_int(arr, max_bit_width=24)
