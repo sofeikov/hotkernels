@@ -78,24 +78,39 @@ One row costs one or two shifts, an OR and an AND, the same for all lanes, and r
 
 Each block also stores its true minimum and maximum. They decide most blocks of a comparison without reading the payload, and they name the block that holds `argmin` or `argmax`, so only that block is read. This costs 16 bytes for 1,024 values.
 
-`sum` and `x > c` run on the row while it is in registers. All other operations unpack a block into a small buffer first. These are the kernels alone, called from C:
-
-| 16,000,000 `int64`, ms | ARM64 before | ARM64 new | ARM64 dense | x86-64 before | x86-64 new | x86-64 dense |
-|---|---:|---:|---:|---:|---:|---:|
-| sum, `w = 8` | 0.28 | 0.27 | 2.12 | 0.63 | 0.53 | 4.72 |
-| sum, `w = 13` | 14.06 | 0.60 | 2.12 | 10.03 | 1.00 | 4.72 |
-| sum, `w = 20` | 1.41 | 1.03 | 2.12 | 2.35 | 1.53 | 4.72 |
-| `x > c` to a mask, `w = 8` | 0.74 | 0.33 | 2.13 | 0.80 | 0.68 | 4.89 |
-| `x > c` to a mask, `w = 13` | 63.72 | 0.91 | 2.13 | 49.92 | 1.08 | 4.89 |
-| `x > c` to a mask, `w = 20` | 5.33 | 1.53 | 2.13 | 6.32 | 1.65 | 4.89 |
-
-Two things get slower. Reading single values at random positions costs 1.1 to 1.7 times what it did at 16 million elements, because a field can lie in two words 32 bytes apart. Decoding to a dense array at widths 8 to 16 costs up to 1.2 times what it did on ARM64.
-
-`searchsorted` decoded a whole block for each value searched. It now reads single fields and steps 16 searches together. `np.searchsorted` on the dense array stays faster.
+`sum` and `x > c` run on the row while it is in registers. All other operations unpack a block into a small buffer first. `searchsorted` reads single fields and steps 16 searches together. Before, it decoded a whole block for each value.
 
 Through the lazy layer, with the Python call included (`prototypes/lazy/programs/bitpacked_bench.py`):
 
-@@TABLE_FOR@@
+| 16,000,000 `int64`, ms | ARM64 NumPy | before | new | x86-64 NumPy | before | new |
+|---|---:|---:|---:|---:|---:|---:|
+| sum, `w = 8` | 2.15 | 0.35 | 0.33 | 5.18 | 0.27 | 0.20 |
+| sum, `w = 13` | 2.13 | 13.85 | 0.67 | 5.17 | 9.58 | 0.69 |
+| sum, `w = 16` | 2.13 | 0.60 | 0.60 | 5.17 | 1.24 | 0.87 |
+| sum, `w = 20` | 2.13 | 1.46 | 1.13 | 5.17 | 2.51 | 1.53 |
+| `x > c`, counted, `w = 8` | 2.77 | 0.78 | 0.45 | 6.27 | 0.46 | 0.36 |
+| `x > c`, counted, `w = 13` | 2.76 | 72.11 | 1.01 | 6.31 | 53.25 | 0.83 |
+| `x > c`, counted, `w = 16` | 2.75 | 0.99 | 0.69 | 6.33 | 1.21 | 1.02 |
+| `x > c`, counted, `w = 20` | 2.76 | 5.32 | 1.66 | 6.31 | 5.08 | 1.56 |
+| `argmax`, `w = 8` | 2.61 | 0.05 | 0.04 | 5.91 | 0.05 | 0.02 |
+| `argmax`, `w = 13` | 2.61 | 22.17 | 0.04 | 5.92 | 11.27 | 0.01 |
+| `argmax`, `w = 20` | 2.61 | 1.49 | 0.04 | 5.90 | 3.51 | 0.02 |
+| decode, against a copy, `w = 8` | 2.86 | 2.29 | 2.79 | 13.53 | 7.28 | 7.33 |
+| decode, against a copy, `w = 13` | 2.96 | 14.70 | 3.05 | 13.54 | 10.21 | 8.01 |
+| decode, against a copy, `w = 16` | 2.86 | 2.59 | 2.98 | 13.59 | 7.49 | 7.55 |
+| decode, against a copy, `w = 20` | 2.86 | 3.41 | 3.55 | 13.51 | 8.24 | 8.41 |
+| `clip`, `w = 8` | 3.03 | 5.42 | 5.97 | 16.43 | 18.39 | 17.99 |
+| `clip`, `w = 13` | 3.04 | 17.51 | 6.68 | 16.46 | 21.01 | 19.11 |
+| `clip`, `w = 20` | 3.02 | 7.25 | 6.72 | 16.35 | 18.96 | 19.00 |
+| `searchsorted`, 10,000 values, `w = 8` | 0.40 | 1.99 | 0.62 | 0.21 | 1.75 | 1.21 |
+| `searchsorted`, 10,000 values, `w = 13` | 0.39 | 10.31 | 0.64 | 0.20 | 7.14 | 1.21 |
+| `searchsorted`, 10,000 values, `w = 20` | 0.40 | 3.66 | 0.65 | 0.20 | 3.23 | 1.23 |
+
+`sum` and comparisons now beat the dense array at every width measured, on both machines. What a user must know:
+
+- **Decoding at widths 8 to 16 costs up to 1.2 times what it did on ARM64,** and `clip`, which decodes, up to 1.1 times. Widths that had no SIMD code gain a factor of 2.6 to 5 there.
+- **`clip` and `searchsorted` stay slower than on the dense array.** `clip` writes a dense result, so memory limits it.
+- **Reading single values at random positions** costs 1.1 to 1.7 times what it did in the C prototype, because a field can lie in two words 32 bytes apart. The lazy layer has no such operation today.
 
 ### 3. Patches
 
@@ -152,7 +167,22 @@ Gorilla [[5]](#ref-5) stores most timestamps in one bit with second differences.
 
 Through the lazy layer, on sorted data whose differences take `w` bits:
 
-@@TABLE_DELTA@@
+| 16,000,000 `int64`, ms | ARM64 NumPy | before | new | x86-64 NumPy | before | new |
+|---|---:|---:|---:|---:|---:|---:|
+| sum, `w = 8` | 2.14 | 1.98 | 0.90 | 5.16 | 3.13 | 0.45 |
+| sum, `w = 13` | 2.13 | 20.87 | 1.46 | 5.16 | 14.33 | 1.00 |
+| sum, `w = 20` | 2.13 | 6.92 | 2.92 | 5.16 | 4.22 | 2.29 |
+| `x > c`, counted, `w = 8` | 2.75 | 21.75 | 0.10 | 6.31 | 11.77 | 0.21 |
+| `x > c`, counted, `w = 13` | 2.75 | 34.26 | 0.10 | 6.31 | 20.05 | 0.21 |
+| `x > c`, counted, `w = 20` | 2.76 | 22.80 | 0.10 | 6.31 | 13.60 | 0.21 |
+| decode, against a copy, `w = 8` | 2.86 | 10.51 | 7.36 | 13.55 | 8.60 | 7.68 |
+| decode, against a copy, `w = 13` | 2.85 | 22.98 | 7.74 | 13.48 | 16.88 | 7.92 |
+| decode, against a copy, `w = 20` | 2.85 | 11.83 | 7.79 | 13.59 | 10.91 | 8.83 |
+| `searchsorted`, 10,000 values, `w = 8` | 0.41 | 5.55 | 3.68 | 0.20 | 3.87 | 2.78 |
+| `searchsorted`, 10,000 values, `w = 13` | 0.40 | 13.50 | 4.29 | 0.20 | 9.19 | 3.05 |
+| `searchsorted`, 10,000 values, `w = 20` | 0.40 | 6.57 | 4.75 | 0.20 | 5.21 | 3.58 |
+
+The sum of differences is slower than the dense sum on ARM64 from about 20 bits.
 
 ### 5. 32-bit integers
 
@@ -224,7 +254,8 @@ It does not belong in this package. hotkernels makes NumPy calls faster, and a f
 
 - The timed code is C compiled with clang at `-O3`, on one thread. On x86-64 it is pinned to one performance core. Other jobs were running on that machine, so differences below 15% there are not evidence.
 - Every result is compared with a scalar or NumPy reference before it is timed.
-- The tables of sections 1 and 2 have 128 MB of other data read before each call, or were repeated that way with the same outcome, so they do not describe a payload that stays in the last-level cache.
+- The table of section 1 has 128 MB of other data read before each call, or was repeated that way with the same outcome, so it does not describe a payload that stays in the last-level cache.
+- The tables of sections 2 and 4 are the best of five calls in a row on the same column. On the x86-64 machine a payload of 16 MB, which is `w = 8`, stays in the last-level cache between the calls, so its first scan is slower than the table says.
 - Sizes in bits are computed for the best choice in each block and include headers and patches.
 - Times through the lazy layer include the Python call and, for a mask, `np.count_nonzero` of it.
 
