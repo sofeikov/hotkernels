@@ -117,14 +117,21 @@ Through the lazy layer, with the Python call included (`prototypes/lazy/programs
 A block may leave out values that do not fit its window. The window is chosen on both sides, because a sentinel such as -1 or `INT64_MIN` is as common as a large outlier.
 
 - The base is the smallest value inside the window. The packed field of a value outside it holds 0.
-- The patch list of a block holds positions (`uint16`) and the exact differences from the base, modulo 2^64.
-- Each block also stores its true minimum and maximum. With patches, the base no longer bounds the block.
+- The patch list of a block holds positions (`uint16`) and the exact differences from the base (`uint64`, modulo 2^64), so a patch takes 10 bytes whatever its value.
+- The base no longer bounds the block, so the stored minimum and maximum do. They include the values left out.
+- At most one value in eight may be left out, because a scan visits patches one by one.
+
+Example: `[7, 5, -1, 6]` can be stored with base 5, the residuals `[2, 0, 0, 1]` in two bits, and one patch of value -6 at position 2.
+
+The window is found from a sample. In a full block, one value in eight is sorted by its distance from a pivot, the median of nine values, and the distances are counted by bit length on each side. Each pair of a length below and a length above is a window whose cost the counts give. Only lengths that occur in the sample can be the best, so few pairs are tried. A pass over the whole block then makes the best one exact.
 
 The scans run the same code as on a clean block and then apply the list:
 
 - **Sum:** the packed sum plus the sum of the patches. No position is read.
 - **Comparisons:** the packed mask, then one bit rewritten for each patch. The mask is updated by bytes. Updates of whole words wait for each other.
-- **`argmin` and `argmax`:** the stored minimum and maximum name the block. The block is then decoded and searched.
+- **`argmin` and `argmax`:** the stored minimum and maximum name the block. The block is then compared with the extreme, as above.
+- **Decode:** the packed values, then one store for each patch. A patched difference moves every value after it, so its value is added to the rest of the block.
+- **`searchsorted`:** a block with patches is decoded, because its fields cannot be read one at a time.
 
 This is PFOR [[2]](#ref-2), with the exceptions applied after the loop and not tested inside it. The positions are an explicit list. The linked list of the original forces extra exceptions at small widths [[3]](#ref-3).
 
@@ -133,9 +140,11 @@ Bits for each value, metadata included, for small integers with outliers:
 | Outliers | none stored apart | 0.1% | 1% | 5% |
 |---|---|---:|---:|---:|
 | 99999999 | without patches | 19.0 | 27.1 | 27.1 |
-| | with patches | 7.2 | 7.6 | 9.6 |
+| | with patches | 7.5 | 8.2 | 11.4 |
 | `INT64_MIN` | without patches | 41.0 | 64.1 | 64.1 |
-| | with patches | 7.2 | 8.0 | 11.2 |
+| | with patches | 7.5 | 8.2 | 11.4 |
+
+@@OUT@@
 
 ### 4. Differences above the smallest difference
 
@@ -192,11 +201,11 @@ The sum of differences is slower than the dense sum on ARM64 from about 20 bits.
 
 ## Choosing the model for a column
 
-The present encoders look at the first 4,096 values. A header that differs from the rest, or one early outlier, then decides for the whole array. In a model of that rule on 15 test columns, the codecs it chose used 20.1 bits for each value, and the best ones 9.4. Sixteen blocks spread evenly over the array also gave 9.4. BtrBlocks samples in the same way, for the same reason [[6]](#ref-6).
+`encode_bitpacked_int` tries 16 blocks spread evenly over the array and packs it if they need at most `max_bit_width` bits for each value, patches included. It used to look at the first 4,096 values. A header that differs from the rest, or one early outlier, then decided for the whole array. In a model of that rule on 15 test columns, the codecs it chose used 20.1 bits for each value, and the best ones 9.4. Sixteen spread blocks also gave 9.4. BtrBlocks samples in the same way, for the same reason [[6]](#ref-6). `encode_dictionary` and `encode_rle` still look at the first values.
 
 For each block the encoder takes the smallest of the allowed forms, with two rules:
 
-1. Patches must save at least 5% of the block. A clean block then runs exactly the code it runs today.
+1. Patches must save at least 5% of the block. A clean block then has none, and runs the plain code.
 2. Differences must earn their slower scan. A block that never falls uses them when they save two bits for each value, because its bounds decide most comparisons. Any other block uses them only when they halve its size.
 
 The second rule comes from a measurement. On a sine wave, choosing by size alone shrank the column from 14.2 to 8.2 bits and made `x > c` five times slower on ARM64.
