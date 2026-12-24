@@ -62,7 +62,7 @@ flowchart LR
 | `SYMBOLIC (2)` | #595 | `Constant(fill_value, shape, dtype)`, `Arange(start, stop, step, shape, dtype)`, `Broadcast(source, shape, strides)`, or `Repeat(source, repeats, axis, shape)` | `physical_nbytes = 0` for `Constant` and `Arange`; `source.nbytes` for `Broadcast` and `Repeat`. Immutable descriptors with no mutation through views. |
 | `DICTIONARY (3)` | #596 | `codes` (`uint8` for `\|D\| <= 256`, `uint16` for `\|D\| <= 65,536`), 1D `palette` (`dtype`, length `\|D\|`), `shape`, `palette_exact: bool`, `sorted_palette: bool` | Every code satisfies `0 <= code < len(palette)`. `palette_exact` is `True` only when every palette slot appears at least once in `codes`. `sorted_palette` is `True` for `unique(return_inverse=True)` output. |
 | `RLE (4)` | #596 | 1D `values` (length `R`, `dtype`), 1D `run_ends` (`int32`/`int64`), `shape` | Strictly increasing cumulative end offsets with `run_ends[-1] == N`, matching Apache Arrow Run-End Encoding for zero-copy ingestion and O(log R) random access via `searchsorted`. Run length `run_ends[i] - run_ends[i - 1]` takes one register subtraction. |
-| `BITPACKED_INT (5)` | #597 | Fixed 1,024-element blocks (FastLanes [[1]](#ref-1)): per-block header (`base: int64`, `bit_width: uint8` in `0..64`, `mode: FOR \| DELTA`) and 64-byte-aligned packed payload (`1024 * bit_width / 8` bytes) | One unpacked `int64` block is 8 KiB and fits inside L1 cache (1–2.5 KiB packed). Outliers stay isolated to one block. Block boundaries support multi-core dispatch (`fuse.enable(threads=N)`). |
+| `BITPACKED_INT (5)` | #597 | Fixed 1,024-element blocks (FastLanes [[1]](#ref-1)): per-block header (`base`, `step`, `min`, `max`: `int64`, `bit_width: uint8` in `0..64`, `mode: FOR \| DELTA`, payload offset) and a packed payload of `128 * bit_width` bytes, laid out as in [compression-models-design.md](compression-models-design.md#2-a-block-layout-with-simd-code-at-every-width) | One unpacked `int64` block is 8 KiB and fits inside L1 cache (1–2.5 KiB packed). Outliers stay isolated to one block. Values, sums and masks come out in the order of the array. |
 | `ALP_FLOAT (6)` | #597 spike | 1,024-element blocks with decimal exponent/factor pair `(e, f)`, bitpacked integer mantissas, and sparse exception list `(position, raw_f64_bits)` [[2]](#ref-2) | Implemented only if the time-boxed spike meets its go/no-go threshold below. Preserves exact IEEE-754 bits, including `-0.0`, subnormals, infinities, and NaN payloads. |
 
 Concrete example: a 1,000,000-element categorical column with 30 product categories stores a 1,000,000-byte `uint8` `codes` array and a 240-byte `float64` or string `palette`, for `physical_nbytes = 1_000_240` instead of 8,000,000 dense `float64` bytes.
@@ -113,7 +113,7 @@ flowchart TD
 | `dict-sum-int` | `COMPRESSED` | `DICTIONARY` | `bincount(codes) @ palette`, or one byte-shuffle pass for a small palette, for integer dtypes only; exact because integer addition is associative (modulo width). |
 | `rle-elementwise` | `COMPRESSED` | `RLE` | Unary and scalar elementwise ufuncs apply to `values` in O(`R`). |
 | `rle-reduce-exact` | `COMPRESSED` | `RLE` | `min`, `max`, `any`, `all`, `count_nonzero`, `unique`, and integer `sum`/`cumsum` run in O(`R`). |
-| `bitpacked-fused-scan` | `COMPRESSED` | `BITPACKED_INT` | In-register unpack fused with `sum`, `argmin`, `argmax`, comparisons (emitting `BITMASK`), `clip`, and `searchsorted` matches dense bits exactly. |
+| `bitpacked-fused-scan` | `COMPRESSED` | `BITPACKED_INT` | `sum`, `argmin`, `argmax`, comparisons (emitting `BITMASK`), `clip`, and `searchsorted` on packed blocks match dense bits exactly. |
 | `symbolic-sum-const-f64` | `REJECTED` | `SYMBOLIC` | `n * c` differs from NumPy's pairwise `float64` sum. Counterexample: at `n = 1000`, `c = 0.1`, `np.sum(np.full(1000, 0.1))` gives `100.00000000000001` (`0x1.9000000000001p+6`), while `1000 * 0.1` gives `100.0` (`0x1.9000000000000p+6`). |
 | `dict-sum-f64` | `REJECTED` | `DICTIONARY` | `bincount(codes) @ palette` differs from NumPy's pairwise `float64` sum. Counterexample: for `palette = [1.0, 1e-16, -1.0]` and `codes = [0, 2, 1, 1, 1, 1, 1, 1]`, `np.sum(palette[codes])` gives `6e-16` (`0x1.59e05f1e2674dp-51`), while `bincount @ palette` gives `6.661338147750939e-16` (`0x1.8000000000000p-51`). |
 | `rle-sum-f64` | `REJECTED` | `RLE` | `np.dot(values, lengths)` differs from NumPy's pairwise `float64` sum for the same order-of-addition reason. Allowed only under explicit `inexact=True`. |
@@ -124,7 +124,7 @@ flowchart TD
 
 1. **Register fusion beats bitpacked masks:** When a comparison feeds a single register-fused `np.where(x > c, a, b)` in one `float64` pass (0 mask bytes written), `fuse.py` keeps it register-fused. It emits `RepKind.BITMASK` only when the comparison feeds mask-accepting consumers (`&`, `|`, `^`, `~`, `any`, `all`, `count_nonzero`, `nonzero`, `x[mask]`, masked `setitem`) or is read more than once.
 2. **Symbolic leaves generate values in registers:** `Constant` lowers to `LeafKind.SCALAR`, `Arange` lowers to an induction pair `(start, step)`, and `Broadcast` lowers to a stride-0 read inside `_fused.c`. No intermediate array is allocated.
-3. **Compressed block leaves:** `BITPACKED_INT` operands enter fused unpack-and-compute kernels without materializing an unpacked buffer in memory.
+3. **Compressed block leaves:** `BITPACKED_INT` operands enter kernels that unpack at most one block at a time, in registers or in a buffer inside the L1 cache.
 
 ### Evaluator dispatch in `evaluate.py`
 
@@ -383,38 +383,9 @@ All numbers below come from `prototypes/lazy/programs/bitpacked_bench.py` and `p
 - **ARM64:** Apple M1 Pro, Python 3.13.12, NumPy 2.5.5 (`hotkernels`: 112 of 112 hooks).
 - **x86-64:** Intel Core i5-14600KF pinned to one P-core (`taskset -c 0`) for single-core runs and `taskset -c 0-3` for 4-thread ALP runs, Python 3.14.10 (`hotkernels`: 106 of 106 hooks).
 
-### Bitpacked `int64` (`FOR` / `DELTA`, `N = 16,000,000`)
+### Bitpacked `int64`
 
-| Case (`N = 16M`) | Ratio | M1 Pro `hk` ms | M1 Pro `bp` ms | M1 Pro vs `hk` | i5-14600KF `hk` ms | i5-14600KF `bp` ms | i5-14600KF vs `hk` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `for/sum w=8` | 7.9x | 2.672 | 0.407 | **6.56x** | 4.966 | 0.268 | **18.51x** |
-| `for/argmin w=8` | 7.9x | 3.323 | 0.028 | **120.82x** | 5.658 | 0.041 | **136.86x** |
-| `for/argmax w=8` | 7.9x | 2.657 | 0.051 | **52.23x** | 5.698 | 0.063 | **90.06x** |
-| `for/cmp w=8` | 7.9x | 2.967 | 0.799 | **3.71x** | 6.045 | 0.486 | **12.43x** |
-| `for/clip w=8` | 7.9x | 3.173 | 6.245 | 0.51x | 16.029 | 18.174 | 0.88x |
-| `delta/sum w=8` | 7.9x | 2.222 | 1.977 | **1.12x** | 5.018 | 3.286 | **1.53x** |
-| `delta/search w=8` | 7.9x | 0.450 | 7.585 | 0.06x | 0.120 | 3.703 | 0.03x |
-| `for/sum w=12` | 5.3x | 2.320 | 1.060 | **2.19x** | 4.976 | 1.105 | **4.50x** |
-| `for/argmin w=12` | 5.3x | 3.285 | 0.029 | **113.12x** | 5.660 | 0.040 | **142.01x** |
-| `for/argmax w=12` | 5.3x | 2.628 | 0.865 | **3.04x** | 5.697 | 2.916 | **1.95x** |
-| `for/cmp w=12` | 5.3x | 3.500 | 2.152 | **1.63x** | 6.055 | 6.484 | 0.93x |
-| `for/clip w=12` | 5.3x | 3.606 | 6.347 | 0.57x | 16.088 | 19.369 | 0.83x |
-| `delta/sum w=12` | 5.3x | 2.839 | 6.437 | 0.44x | 4.970 | 4.181 | **1.19x** |
-| `delta/search w=12` | 5.3x | 0.367 | 6.816 | 0.05x | 0.115 | 5.068 | 0.02x |
-| `for/sum w=16` | 4.0x | 2.233 | 0.607 | **3.68x** | 4.977 | 1.128 | **4.41x** |
-| `for/argmin w=16` | 4.0x | 3.530 | 0.030 | **119.51x** | 5.628 | 0.041 | **138.07x** |
-| `for/argmax w=16` | 4.0x | 2.639 | 0.995 | **2.65x** | 5.679 | 1.326 | **4.28x** |
-| `for/cmp w=16` | 4.0x | 2.870 | 1.120 | **2.56x** | 6.056 | 1.436 | **4.22x** |
-| `for/clip w=16` | 4.0x | 3.708 | 5.772 | 0.64x | 15.910 | 18.021 | 0.88x |
-| `delta/sum w=16` | 4.0x | 2.230 | 1.870 | **1.19x** | 4.976 | 3.521 | **1.41x** |
-| `delta/search w=16` | 4.0x | 0.452 | 6.657 | 0.07x | 0.117 | 3.968 | 0.03x |
-| `for/sum w=20` | 3.2x | 2.203 | 1.480 | **1.49x** | 4.986 | 2.302 | **2.17x** |
-| `for/argmin w=20` | 3.2x | 3.202 | 0.034 | **93.03x** | 5.658 | 0.044 | **129.72x** |
-| `for/argmax w=20` | 3.2x | 2.719 | 1.499 | **1.81x** | 5.695 | 3.971 | **1.43x** |
-| `for/cmp w=20` | 3.2x | 2.876 | 5.461 | 0.53x | 6.036 | 6.471 | 0.93x |
-| `for/clip w=20` | 3.2x | 4.205 | 6.580 | 0.64x | 16.049 | 18.940 | 0.85x |
-| `delta/sum w=20` | 3.2x | 3.066 | 7.404 | 0.41x | 4.976 | 4.282 | **1.16x** |
-| `delta/search w=20` | 3.2x | 0.488 | 7.683 | 0.06x | 0.117 | 5.324 | 0.02x |
+The timings of the packed blocks are in [compression-models-design.md](compression-models-design.md#2-a-block-layout-with-simd-code-at-every-width), with the layout they belong to.
 
 ### ALP lossless `float64` spike (`N = 16,000,000`)
 
@@ -431,11 +402,9 @@ All four datasets round-trip bit-exactly (`roundtrip_bit_exact=True`), including
 
 ### What changed in the building (bitpacked integers and ALP spike)
 
-- **FOR reductions clear or match targets on both CPUs:** On `for/sum`, `w=8` reaches **6.56x / 18.51x**, `w=12` reaches **2.19x / 4.50x**, `w=16` reaches **3.68x / 4.41x**, and `w=20` reaches **1.49x / 2.17x** (ARM64 sits 0.01x below the 1.5x mark at `w=20`). Zone-map-pruned `for/argmin` hits **93x–121x / 130x–142x**, and SIMD `for/argmax` hits **1.81x–52.2x / 1.43x–90.1x**.
-- **Fused comparisons emit packed `Bitmask` directly:** NEON `w=8/12/16` hits **3.71x / 1.63x / 2.56x**, and AVX2 `w=8/16` hits **12.43x / 4.22x** (fixing an initial 0.11x scalar `w=16` path on x86-64). Unvectorized `w=12/20` comparison loops run near dense speed on x86-64 (**0.93x**) and below dense on ARM64 `w=20` (**0.53x**).
-- **Documented trade-offs (`for/clip` and `delta/search`):** `for/clip` materializes a dense 128 MB `int64` output array, so it is dominated by DRAM write bandwidth (**0.51x–0.64x** on M1 Pro, **0.83x–0.88x** on i5-14600KF). `delta/search` with 10,000 random unsorted needles unpacks one full 1,024-element DELTA prefix-sum block per needle (**0.02x–0.07x** vs dense `np.searchsorted`), which performs ~24 cache reads per needle.
-- **Exact wrapping `delta/sum` and NEON/AVX2 kernels:** `_bitpacked.c` uses `vld3q_u8` (`w=12`) and `vqtbl1q_u8` (`w=20`) on ARM64, runtime-guarded `__attribute__((target("avx2")))` paths on x86-64, and the exact wrapping identity `count * base + sum((m - j) * delta[j])` for DELTA sums without a prefix-sum buffer.
-- **Linux C11 portability:** Both `_bitpacked.c` and `_alp_spike.c` define `_POSIX_C_SOURCE 200809L` so `posix_memalign` is declared under glibc `-std=c11`.
+- **The block layout was replaced.** The first layout was one stream of bits, with SIMD code at widths 8, 12, 16 and 20 only. The present one has it at every width. [compression-models-design.md](compression-models-design.md) says how and why.
+- **Trade-offs that remain:** `clip` writes a dense 128 MB array and is limited by memory, and `searchsorted` with random needles is slower than on the dense array.
+- **Linux C11 portability:** `_alp_spike.c` defines `_POSIX_C_SOURCE 200809L` so `posix_memalign` is declared under glibc `-std=c11`.
 - **ALP earliest-NaN tie fix:** `_alp_spike.c` preserves the earliest worker's NaN in multi-threaded `alp_argmax_f64`.
 
 ## Related work
