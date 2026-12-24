@@ -7834,7 +7834,7 @@ def enable(install: bool = True, inexact: bool | None = None, pool: bool | None 
         compressed.set_probe_kernels(_fused.prefix_probe_dict, _fused.prefix_probe_rle)
         if hasattr(_fused, "bitpacked_encode_i64"):
             compressed.set_bitpacked_kernels(
-                _fused.bitpacked_encode_i64, _fused.bitpacked_decode_i64, _fused.bitpacked_probe_width_i64,
+                _fused.bitpacked_encode_i64, _fused.bitpacked_decode_i64, _fused.bitpacked_probe_bits_i64,
             )
         else:
             compressed.set_bitpacked_kernels(None, None, None)

@@ -9,6 +9,13 @@
  *
  * Example: [100, 110, 121, 130] is DELTA with base 100, step 9 and residuals [0, 1, 2, 0].
  *
+ * A block may leave out residuals that do not fit its width. The packed field of such a one is 0,
+ * and its position and exact value go to the block's patches, in rising order of position. The
+ * base (DELTA: the step) is then the smallest value (difference) that is not patched.
+ *
+ * Example: [7, 5, -1, 6] can be FOR with base 5, residuals [2, 0, 0, 1] of two bits, and one patch
+ * of value -6 at position 2.
+ *
  * Each block also stores its true minimum and maximum. They answer argmin and argmax up to the
  * position, and decide most blocks of a comparison without reading the payload.
  */
@@ -34,24 +41,29 @@ typedef struct {
     const uint8_t *widths;     /* bits of a residual, 0..64 */
     const uint8_t *modes;
     const uint64_t *offsets;   /* byte offset of each block, and the total after the last */
+    const uint64_t *patch_ends;    /* patches before each block, and the total after the last */
+    const uint16_t *patch_at;      /* position in its block */
+    const uint64_t *patch_values;  /* the residual, modulo 2^64 */
 } bp_col;
 
 /* The same arrays while the encoder fills them. */
 typedef struct {
     int64_t *bases, *steps, *mins, *maxs;
     uint8_t *widths, *modes;
-    uint64_t *offsets;
+    uint64_t *offsets, *patch_ends;
 } bp_header;
 
-/* Choose the form of every block and fill `h`. The payload then needs h->offsets[nblocks] bytes.
+/* Choose the form of every block and fill `h`. The payload then needs h->offsets[nblocks] bytes,
+ * and the two patch arrays h->patch_ends[nblocks] elements each.
  * `mode` is BP_MODE_AUTO, or the form every block must take. Returns 1 if `x` never falls. */
 int bp_plan_i64(const int64_t *x, size_t n, int mode, const bp_header *h);
 
-/* Write the payload `bp_plan_i64` planned. */
-void bp_pack_i64(const int64_t *x, const bp_col *c, uint8_t *payload);
+/* Write the payload and the patches `bp_plan_i64` planned. */
+void bp_pack_i64(const int64_t *x, const bp_col *c, uint8_t *payload, uint16_t *patch_at, uint64_t *patch_values);
 
-/* Width and form of the first block, for deciding whether to encode at all. */
-unsigned bp_probe_width_i64(const int64_t *x, size_t n, int *mode);
+/* Bits for each value, patches included, over `samples` blocks spread evenly from the first to
+ * the last: for deciding whether to encode at all. */
+double bp_probe_bits_i64(const int64_t *x, size_t n, int mode, size_t samples);
 
 void bp_decode_i64(const bp_col *c, int64_t *out);
 int64_t bp_sum_i64(const bp_col *c);        /* wraps as int64 does */

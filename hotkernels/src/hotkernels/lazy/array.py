@@ -647,21 +647,23 @@ def encode_rle(arr: Any, *, max_ratio: float = 0.10, probe_size: int = 4_096,
 
 
 def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int = 24,
-                         probe_size: int = 4_096, strict: bool = False) -> "LazyArray":
-    """Opt-in block-bitpack an `int64` array using FOR or DELTA encoding.
+                         probe_size: int = 16_384, strict: bool = False) -> "LazyArray":
+    """Pack an `int64` array in blocks of 1,024 values, each with its own bit width.
 
-    Runs a fast prefix width probe (`compressed._bp_probe_fn`) before scanning
-    the full buffer. Falls back cleanly to a dense `LazyArray` when the dtype
-    is not `int64`, the C encoder is unavailable, or the probed width exceeds
-    `max_bit_width`.
+    Values that do not fit their block's width, such as a sentinel or an outlier,
+    are stored apart and do not widen the block. A sample of blocks spread over
+    the array is tried first. The result is a dense `LazyArray` when the dtype is
+    not `int64`, the C encoder is unavailable, or the sample needs more than
+    `max_bit_width` bits for each value.
 
     Args:
         arr: Input array-like integer data.
         mode: ``"for"`` stores each value above its block's minimum, ``"delta"``
             each step above its block's smallest step, and ``"auto"`` chooses
             for every block.
-        max_bit_width: Maximum probed bit width allowed before falling back to dense.
-        probe_size: Number of leading elements examined during the fast prefix probe.
+        max_bit_width: Most bits for each value, on average over the sample and with
+            the values stored apart included, for which the array is packed.
+        probe_size: Number of values in the sample.
         strict: Forwarded to the returned `LazyArray`.
 
     Returns:
@@ -674,12 +676,12 @@ def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int = 2
             or compressed._bp_encode_fn is None or compressed._bp_probe_fn is None):
         return wrap(dense, "encode_bitpacked_int", strict=strict, owned=False)
     flat = dense.ravel()
-    pn = min(int(probe_size), flat.size)
-    if pn > 0 and max_bit_width < 64:
-        probed = compressed._bp_probe_fn(flat[:pn])
-        if probed is not None and probed[0] > max_bit_width:
+    forced_mode = {"auto": -1, "for": compressed.BP_MODE_FOR, "delta": compressed.BP_MODE_DELTA}[mode]
+    samples = -(-int(probe_size) // compressed.BP_BLOCK_SIZE)
+    if samples > 0 and max_bit_width < 64:
+        bits = compressed._bp_probe_fn(flat, forced_mode, samples)
+        if bits is not None and bits > max_bit_width:
             return wrap(dense, "encode_bitpacked_int", strict=strict, owned=False)
-    forced_mode = -1 if mode == "auto" else (compressed.BP_MODE_FOR if mode == "for" else compressed.BP_MODE_DELTA)
     buffers, sorted_blocks = compressed._bp_encode_fn(flat, forced_mode)
     bp = compressed.BitpackedInt(*buffers, dense.shape, dense.size, sorted_blocks)
     return wrap_compressed(bp, "encode_bitpacked_int", strict=strict, exposed=False)

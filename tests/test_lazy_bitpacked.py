@@ -90,7 +90,7 @@ def test_delta_roundtrip_and_ops(width: int, n: int) -> None:
 
 
 def test_outlier_block_isolation_and_ties() -> None:
-    """One outlier block widens only that block, and argmin/argmax preserve earliest tie index."""
+    """Outliers widen no block, and argmin/argmax preserve the earliest index of a tie."""
     rng = np.random.default_rng(597)
     n = 4096
     arr = rng.integers(100, 200, size=n, dtype=np.int64)
@@ -106,7 +106,9 @@ def test_outlier_block_isolation_and_ties() -> None:
     assert isinstance(payload, compressed.BitpackedInt)
     assert payload.bit_widths[0] <= 8
     assert payload.bit_widths[1] <= 8
-    assert payload.bit_widths[2] == 64
+    assert payload.bit_widths[2] <= 8
+    assert payload.patch_ends.tolist() == [0, 0, 0, 2, 2]
+    assert payload.patch_at.tolist() == [0, 1]
     assert payload.bit_widths[3] <= 8
 
     lz = get_lazy()
@@ -251,13 +253,77 @@ def test_automatic_choice_of_form() -> None:
     assert raw.maxs.tolist() == [int(stamps.max()), int(noise.max())]
 
 
+OUTLIERS = {
+    "sentinel_below": lambda rng, k: np.full(k, -1),
+    "sentinel_above": lambda rng, k: np.full(k, 99_999_999),
+    "int64_min": lambda rng, k: np.full(k, np.iinfo(np.int64).min),
+    "both_sides": lambda rng, k: rng.choice([np.iinfo(np.int64).min, -1, 5_000, np.iinfo(np.int64).max], size=k),
+    "anything": lambda rng, k: rng.integers(np.iinfo(np.int64).min, np.iinfo(np.int64).max, size=k),
+}
+
+
+@pytest.mark.parametrize("kind", OUTLIERS)
+@pytest.mark.parametrize("share", [0.001, 0.01, 0.08])
+@pytest.mark.parametrize("width", [1, 7, 12, 20])
+def test_outliers_are_patched(kind: str, share: float, width: int, portable: bool) -> None:
+    """A few outliers are stored apart in either form, and every operation still matches NumPy."""
+    rng = np.random.default_rng(6550 + width)
+    n = 4 * 1024 + 300
+    outliers = rng.choice(n, size=max(1, int(n * share)), replace=False)
+    values = 1000 + rng.integers(0, 1 << width, size=n)
+    values[outliers] = OUTLIERS[kind](rng, outliers.size)
+    raw = _check_all_operations(values, "for")
+    if kind == "anything" and width > 1:
+        assert raw.patch_at.size > 0
+        assert raw.bit_widths.max() <= width + 1
+    differences = 500 + rng.integers(0, 1 << width, size=n)
+    differences[outliers] = OUTLIERS[kind](rng, outliers.size)
+    with np.errstate(over="ignore"):
+        _check_all_operations(np.cumsum(differences), "delta")
+
+
+def test_late_ticks_are_patches() -> None:
+    """A clock that drops some ticks keeps the width of its jitter, and stays searchable."""
+    rng = np.random.default_rng(6551)
+    ticks = 1000 + rng.integers(0, 4, size=8 * 1024)
+    ticks[rng.choice(ticks.size, size=20, replace=False)] = 5_000_000
+    raw = _check_all_operations(1_750_000_000_000 + np.cumsum(ticks), "auto")
+    assert raw.sorted_blocks
+    assert set(raw.modes.tolist()) == {compressed.BP_MODE_DELTA}
+    assert raw.bit_widths.max() == 2
+    assert 18 <= raw.patch_at.size <= 20
+
+
+def test_clean_blocks_have_no_patches() -> None:
+    """Data without outliers is stored without patches, whatever its width."""
+    rng = np.random.default_rng(6552)
+    for width in range(1, 64):
+        raw = encode_bitpacked_int(rng.integers(0, 1 << width, size=4096), max_bit_width=64)._node.value
+        assert raw.patch_at.size == 0
+        assert raw.modes.tolist() == [compressed.BP_MODE_FOR] * 4
+
+
+def test_probe_samples_the_whole_array() -> None:
+    """An odd beginning decides neither for nor against packing the rest."""
+    rng = np.random.default_rng(6553)
+    small = rng.integers(0, 100, size=64 * 1024)
+    wide = rng.integers(0, 1 << 60, size=small.size)
+    odd_start = small.copy()
+    odd_start[:2048] = wide[:2048]
+    assert encode_bitpacked_int(odd_start)._node.rep == compressed.RepKind.BITPACKED_INT
+    misleading_start = wide.copy()
+    misleading_start[:4096] = small[:4096]
+    assert encode_bitpacked_int(misleading_start)._node.rep == compressed.RepKind.DENSE
+
+
 def test_buffers_are_checked() -> None:
     """The kernels refuse a column whose buffers have the wrong type or are too short."""
     arr = np.random.default_rng(6543).integers(0, 1000, size=5000)
+    arr[::700] = -1 << 40
     raw = encode_bitpacked_int(arr, max_bit_width=64)._node.value
     good = [*raw.buffers, raw.size]
     assert fuse._fused.bitpacked_sum_i64(*good) == int(arr.sum())
-    for position in range(8):
+    for position in range(len(raw.buffers)):
         for bad in (None, good[position][:-1], good[position].astype(np.float32)):
             with pytest.raises(ValueError, match="bit-packed column"):
                 fuse._fused.bitpacked_sum_i64(*good[:position], bad, *good[position + 1:])
