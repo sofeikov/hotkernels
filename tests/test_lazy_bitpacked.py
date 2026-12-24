@@ -409,7 +409,7 @@ def test_buffers_are_checked() -> None:
         with pytest.raises(ValueError, match="bit-packed column"):
             fuse._fused.bitpacked_cmp_bitmask_i64(*good, bad_op, 0)
     with pytest.raises(ValueError, match="bit-packed column"):
-        fuse._fused.bitpacked_clip_i64(*good, 10, 5)
+        fuse._fused.bitpacked_clip(*good, 10, 5, 0)
 
 
 def test_searchsorted_uint64_scalar_matches_numpy() -> None:
@@ -430,12 +430,85 @@ def test_high_bit_width_fallback() -> None:
     np.testing.assert_array_equal(_g(res), arr)
 
 
-def test_non_int64_fallback() -> None:
-    """Non-int64 arrays fall back cleanly to dense."""
-    arr = np.arange(2048, dtype=np.int32)
+@pytest.mark.parametrize("dtype", [np.int16, np.uint8, np.uint64, np.float64, ">i4", ">i8"])
+def test_other_types_stay_dense(dtype) -> None:
+    """Arrays of a type that is not packed fall back cleanly to dense."""
+    arr = np.arange(2048).astype(dtype)
     res = encode_bitpacked_int(arr)
     assert res._node.rep == compressed.RepKind.DENSE
     np.testing.assert_array_equal(_g(res), arr)
+
+
+def _same(got, want) -> None:
+    """Check that two results have equal values and the same dtype."""
+    np.testing.assert_array_equal(got, want)
+    assert np.asarray(got).dtype == np.asarray(want).dtype
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.uint32])
+@pytest.mark.parametrize("mode", ["for", "delta"])
+@pytest.mark.parametrize("width", [0, 1, 7, 8, 13, 16, 21, 31, 32])
+def test_32_bit_types(dtype, mode: str, width: int, portable: bool) -> None:
+    """`int32` and `uint32` give NumPy's values and dtypes, over their whole range."""
+    lz = get_lazy()
+    rng = np.random.default_rng(6580 + width)
+    limits = np.iinfo(dtype)
+    for n in (1, 256, 1000, 1024, 3 * 1024 + 77):
+        wide = rng.integers(0, 1 << width, size=n) + (int(limits.min) if width == 32 else int(limits.max) >> 1)
+        arr = np.clip(wide, limits.min, limits.max).astype(dtype)
+        arr[::501] = limits.max
+        arr[1::502] = limits.min
+        for values in (arr, np.sort(arr)):
+            bp = encode_bitpacked_int(values, mode=mode, max_bit_width=64)
+            raw = bp._node.value
+            assert isinstance(raw, compressed.BitpackedInt)
+            _same(raw._unpack_python(), values)
+            _same(raw.materialize(), values)
+            _same(_g(lz.sum(bp)), np.sum(values))
+            _same(_g(lz.argmin(bp)), np.argmin(values))
+            _same(_g(lz.argmax(bp)), np.argmax(values))
+            low, middle = np.sort(values)[[n // 4, n // 2]]
+            for scalar in (middle, int(middle), int(limits.min), int(limits.max), -1, 1 << 40, -(1 << 40)):
+                _same(_g(bp > scalar), values > scalar)
+                _same(_g(bp == scalar), values == scalar)
+                _same(_g(scalar >= bp), scalar >= values)
+            _same(_g(lz.clip(bp, low, middle)), np.clip(values, low, middle))
+            _same(_g(lz.clip(bp, None, int(low))), np.clip(values, None, int(low)))
+            _same(_g(lz.clip(bp, np.int64(low), np.int64(middle))), np.clip(values, np.int64(low), np.int64(middle)))
+            if raw.sorted_blocks:
+                for needles in (values[::7], values[::7].astype(np.int64), np.array([-(1 << 40), 1 << 40])):
+                    for side in ("left", "right"):
+                        _same(_g(lz.searchsorted(bp, needles, side=side)), np.searchsorted(values, needles, side=side))
+
+
+@pytest.mark.parametrize("bounds", [(0, 1 << 40), (-(1 << 40), 7), (np.int64(3), np.int64(1 << 40))])
+def test_32_bit_clip_out_of_range(bounds) -> None:
+    """A bound the element type cannot hold does what it does to the dense array, error or not."""
+    arr = np.arange(5000, dtype=np.int32)
+    bp = encode_bitpacked_int(arr, max_bit_width=64)
+    try:
+        want = np.clip(arr, *bounds)
+    except OverflowError:
+        with pytest.raises(OverflowError):
+            _g(get_lazy().clip(bp, *bounds))
+    else:
+        _same(_g(get_lazy().clip(bp, *bounds)), want)
+
+
+def test_default_width_limit_depends_on_the_type() -> None:
+    """Packing 20-bit values pays for `int64` and is not tried by default for `int32`."""
+    arr = np.random.default_rng(6581).integers(0, 1 << 20, size=20_000)
+    assert encode_bitpacked_int(arr)._node.rep == compressed.RepKind.BITPACKED_INT
+    assert encode_bitpacked_int(arr.astype(np.int32))._node.rep == compressed.RepKind.DENSE
+    assert encode_bitpacked_int((arr >> 8).astype(np.int32))._node.rep == compressed.RepKind.BITPACKED_INT
+
+
+def test_unaligned_input() -> None:
+    """An array at an odd address is packed like any other."""
+    arr = np.random.default_rng(6582).integers(0, 1000, size=5000)
+    odd = np.frombuffer(b"\0" + arr.tobytes(), dtype=np.uint8)[1:].view(np.int64)
+    assert not odd.flags.aligned
+    np.testing.assert_array_equal(encode_bitpacked_int(odd)._node.value.materialize(), arr)
 
 
 def test_alp_spike_bit_exact_roundtrip_and_ops() -> None:

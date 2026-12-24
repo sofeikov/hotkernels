@@ -4997,14 +4997,11 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
     # Single-operand reductions: sum, argmin, argmax.
     if len(args) == 1 and types[0] is BitpackedInt and not node.kwargs:
         bp: BitpackedInt = vals[0]
-        if op is np.sum and node.dtype == np.dtype(np.int64):
-            if bp.size == 0:
-                _bm_settle(node, np.int64(0), RepKind.DENSE, quiet)
-                return True
-            total = _fused.bitpacked_sum_i64(
-                *bp.buffers, bp.size,
-            )
-            _bm_settle(node, np.int64(total), RepKind.DENSE, quiet)
+        # NumPy adds the 32-bit types as `int64` or `uint64`, whose bits are the same modulo 2**64.
+        if op is np.sum and node.dtype == np.dtype(np.uint64 if bp.dtype.kind == "u" else np.int64):
+            total = np.int64(_fused.bitpacked_sum_i64(*bp.buffers, bp.size))
+            _bm_settle(node, node.dtype.type(total.view(np.uint64)) if bp.dtype.kind == "u" else total,
+                       RepKind.DENSE, quiet)
             return True
         if op is np.argmin and bp.size > 0:
             idx = _fused.bitpacked_argmin_i64(
@@ -5042,9 +5039,8 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
                 return False
             needles_arr = np.array([iv], dtype=np.int64)
             is_scalar = True
-        elif (type(raw_needles) is np.ndarray and raw_needles.dtype == np.dtype(np.int64)
-              and raw_needles.flags.c_contiguous):
-            needles_arr = raw_needles
+        elif type(raw_needles) is np.ndarray and raw_needles.dtype in compressed.BP_ELEMENT_TYPES:
+            needles_arr = np.ascontiguousarray(raw_needles, dtype=np.int64).reshape(raw_needles.shape)
         else:
             return False
         out = _fused.bitpacked_searchsorted_i64(
@@ -5060,29 +5056,28 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
     # `np.clip(bp, lo, hi)` with integer scalar bounds (`lo <= hi`).
     if op is np.clip and len(args) == 3 and types[0] is BitpackedInt and not node.kwargs:
         bp = vals[0]
-        if node.dtype != np.dtype(np.int64):
+        if node.dtype != bp.dtype:
             return False
+        limits = np.iinfo(bp.dtype)
         lo_raw, hi_raw = vals[1], vals[2]
         if lo_raw is None:
-            lo = _BM_I64_MIN
+            lo = int(limits.min)
         elif isinstance(lo_raw, (int, np.integer)) and not isinstance(lo_raw, bool):
             lo = int(lo_raw)
         else:
             return False
         if hi_raw is None:
-            hi = _BM_I64_MAX
+            hi = int(limits.max)
         elif isinstance(hi_raw, (int, np.integer)) and not isinstance(hi_raw, bool):
             hi = int(hi_raw)
         else:
             return False
-        if not (_BM_I64_MIN <= lo <= _BM_I64_MAX and _BM_I64_MIN <= hi <= _BM_I64_MAX) or lo > hi:
+        if not limits.min <= lo <= hi <= limits.max:
             return False
         if bp.size == 0:
-            _bm_settle(node, np.empty(bp.shape, dtype=np.int64), RepKind.DENSE, quiet)
+            _bm_settle(node, np.empty(bp.shape, dtype=bp.dtype), RepKind.DENSE, quiet)
             return True
-        flat = _fused.bitpacked_clip_i64(
-            *bp.buffers, bp.size, lo, hi,
-        )
+        flat = _fused.bitpacked_clip(*bp.buffers, bp.size, lo, hi, compressed.BP_ELEMENT_TYPES[bp.dtype])
         out = flat.reshape(bp.shape) if flat.shape != bp.shape else flat
         _bm_settle(node, out, RepKind.DENSE, quiet)
         return True
@@ -7832,9 +7827,9 @@ def enable(install: bool = True, inexact: bool | None = None, pool: bool | None 
             _fused.rle_materialize, _fused.rle_cumsum_materialize,
         )
         compressed.set_probe_kernels(_fused.prefix_probe_dict, _fused.prefix_probe_rle)
-        if hasattr(_fused, "bitpacked_encode_i64"):
+        if hasattr(_fused, "bitpacked_encode"):
             compressed.set_bitpacked_kernels(
-                _fused.bitpacked_encode_i64, _fused.bitpacked_decode_i64, _fused.bitpacked_probe_bits_i64,
+                _fused.bitpacked_encode, _fused.bitpacked_decode, _fused.bitpacked_probe_bits,
             )
         else:
             compressed.set_bitpacked_kernels(None, None, None)
