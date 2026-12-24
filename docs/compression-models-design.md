@@ -1,0 +1,230 @@
+# Residual models for compressed integer and decimal columns
+
+This document decides which compression models the lazy layer gains after frame of reference and first differences, and which it does not. It answers [issue 654](https://github.com/sofeikov/hotkernels/issues/654) and its children [655](https://github.com/sofeikov/hotkernels/issues/655) to [659](https://github.com/sofeikov/hotkernels/issues/659). It extends [lazy-compressed-design.md](lazy-compressed-design.md), which defines the representations, the rules for materializing them and the cost model.
+
+Every model here has the same shape. Predict each value of a block with a cheap rule, store the exact difference from the prediction in few bits, and keep the values the rule misses in a short list.
+
+Example: the block `[100, 102, 105, 99999999, 103]` is a base of 100, the differences `[0, 2, 5, 0, 3]` in 3 bits each, and one patch: position 3 holds 99999999.
+
+## Decisions
+
+Candidates were built as stand-alone C programs and timed on an Apple M1 Pro (ARM64) and an Intel Core i5-14600KF (x86-64). A second, independent pass then tried to refute each result. Its corrections are included below.
+
+| Candidate | Decision | Reason |
+|---|---|---|
+| SIMD kernels on plain dictionary codes | **Build** | 4 to 28 times faster than the scalar kernels they replace, in every case but one, with no change of format |
+| A block layout with SIMD code at every width | **Build** | Today only widths 8, 12, 16 and 20 have it. Every other width is slower than the dense array |
+| Patches on frame of reference (issue 655) | **Build** | One outlier or sentinel no longer sets the width of 1,024 values |
+| First differences above the block's smallest difference | **Build** | Replaces today's differences. It is what issue 656 needs |
+| Second differences (issue 656) | Discard | Wider than the row above on every jittered stride, and the slowest to scan |
+| Linear model (issue 657) | Discard | No real column chose it, and its search does not beat `np.searchsorted` on both machines |
+| `int32` and `uint32` (issue 658) | **Build**, narrow widths | The dense array is half as large, so the width at which packing stops paying is lower |
+| `float32` decimals (issue 658) | Discard | Half the ratio of `float64`, and slower than dense on ARM64 from 18 bits |
+| `float64` decimals, comparisons only | Park | Passes the old gate, but needs about ten repeated scans to repay the encoding |
+| `float64` decimals, sum and decode | Discard | 2.3 to 2.8 times slower than dense on ARM64 |
+| Bit-packed dictionary codes, packed run ends (issue 659) | Discard | Slower than the new kernels on plain codes on ARM64, and a small gain on x86-64 |
+| Cross-column residuals (issue 659) | Discard | Reading one column then costs reading two |
+| A columnar file format (issue 659) | Not in this package | It does not make a NumPy call faster |
+
+## What is built
+
+### 1. SIMD kernels on dictionary codes
+
+A comparison or `isin` on a dictionary array first computes the answer for each palette entry. It then has to turn 16 million codes into 16 million bits. The kernel for that step was a scalar loop, slower than comparing the dense array.
+
+- **Contiguous answers.** If the palette entries that match are one run `lo..hi`, a code matches when `code - lo <= hi - lo`, unsigned. Every ordered comparison on a sorted palette is this case.
+- **Any other set, `uint8` codes.** The 256 answers are a 32-byte bit set. A byte shuffle fetches the byte `code >> 3`, and a second one the bit `code & 7`.
+- **Any other set, `uint16` codes.** The same on a larger table: a gather on x86-64, a table lookup of up to 1,024 entries on ARM64. Larger dictionaries keep a scalar loop on ARM64.
+- **Small integer sums.** When the palette has at most 16 entries and spans at most 255, `sum = n * min + sum(table[code])` is a byte shuffle and a byte sum. In every other case the counts of the codes are computed once and kept, so that a repeated sum costs O(`|D|`).
+
+The kernel that is replaced also read 256 palette entries whatever the palette's length, past the end of a shorter one. The new one takes the length.
+
+| 16,000,000 codes to a bit mask, ms | ARM64 before | ARM64 new | x86-64 before | x86-64 new |
+|---|---:|---:|---:|---:|
+| `uint8`, any set | 5.03 | 0.65 | 6.26 | 0.74 |
+| `uint8`, contiguous | 5.03 | 0.34 | 6.26 | 0.53 |
+| `uint16`, any set of 1,000 | 7.03 | 1.36 | 7.73 | 2.17 |
+| `uint16`, contiguous | 7.03 | 0.58 | 7.73 | 1.21 |
+
+A comparison of the dense `int64` array takes 2.7 ms and 5.0 ms.
+
+Through the lazy layer, `np.count_nonzero` of the mask included, against the same NumPy calls on the dense `int64` array (`uv run python -m prototypes.lazy.programs.tabular_bench --rounds 3`):
+
+| 16,000,000 values, ms | ARM64 NumPy | ARM64 before | ARM64 new | x86-64 NumPy | x86-64 before | x86-64 new |
+|---|---:|---:|---:|---:|---:|---:|
+| `x > c`, 200 entries | 3.22 | 5.09 | 0.48 | 8.12 | 6.34 | 0.62 |
+| `x != c`, 200 entries | 3.44 | 5.08 | 0.49 | 8.96 | 6.39 | 1.05 |
+| `x > c`, 1,000 entries | 4.04 | 7.07 | 0.85 | 8.28 | 53.5 | 1.94 |
+| `isin`, a third of 1,000 entries | 38.2 | 7.15 | 1.69 | 61.2 | 45.4 | 3.28 |
+| `isin`, a third of 5,000 entries | 36.9 | 7.48 | 8.01 | 60.6 | 45.3 | 3.56 |
+| sum, 9 entries, counts not known | 3.26 | 6.91 | 0.42 | 6.21 | 4.23 | 0.32 |
+
+- **The one case without a gain** is a scattered set in a dictionary of more than 1,024 entries on ARM64. It has no gather, and keeps a scalar loop.
+- **On x86-64 the old `uint16` kernel branched on every code,** and random codes made it mispredict. That is the 45 to 53 ms.
+- **A gather is slow on some other x86-64 processors.** Only a scattered set of `uint16` codes uses it.
+
+### 2. A block layout with SIMD code at every width
+
+Blocks stay at 1,024 values with one base and one width `w`. What changes is where the bits go.
+
+- The lane type `T` is the smallest of 8, 16, 32 and 64 bits that holds `w` bits.
+- A row is 256 bits, so it has `L = 256 / T` lanes. Value `i` of a group is in row `i / L`, lane `i % L`.
+- Each lane packs its rows, least significant bit first, into words of `T` bits. Word `k` of all lanes is stored together, as 32 bytes.
+- `T` rows are always 256 values. This is a group. It takes `32 * w` bytes and can be decoded alone. A full block is four groups. The last block stores as many groups as it needs, padded with zeros.
+
+Example: at `w = 12`, `T` is 16 and `L` is 16. Value 300 of a block is value 44 of group 1, so row 2 and lane 12. Its field starts at bit 24 of that lane, which is bit 8 of word 1, and its last four bits are in word 2.
+
+One row costs one or two shifts, an OR and an AND, the same for all lanes, and rows come out in the order of the array. That order is the difference from FastLanes [[1]](#ref-1). Its layout permutes the values so that differences decode in parallel. Here the order is needed: `argmax` returns the first of equal values, and a mask has one bit for each position. The compiler generates the code for each width from one template. At widths 8, 16 and 32 the bytes are the same as before.
+
+`sum`, the block maximum and `x > c` run on the row while it is in registers. All other operations unpack a block into a small buffer first.
+
+| 16,000,000 `int64`, ms | ARM64 before | ARM64 new | ARM64 dense | x86-64 before | x86-64 new | x86-64 dense |
+|---|---:|---:|---:|---:|---:|---:|
+| sum, `w = 8` | 0.28 | 0.27 | 2.12 | 0.63 | 0.53 | 4.72 |
+| sum, `w = 13` | 14.06 | 0.60 | 2.12 | 10.03 | 1.00 | 4.72 |
+| sum, `w = 20` | 1.41 | 1.03 | 2.12 | 2.35 | 1.53 | 4.72 |
+| `x > c` to a mask, `w = 8` | 0.74 | 0.33 | 2.13 | 0.80 | 0.68 | 4.89 |
+| `x > c` to a mask, `w = 13` | 63.72 | 0.91 | 2.13 | 49.92 | 1.08 | 4.89 |
+| `x > c` to a mask, `w = 20` | 5.33 | 1.53 | 2.13 | 6.32 | 1.65 | 4.89 |
+
+Two things get slower. Reading single values at random positions costs 1.1 to 1.7 times what it did at 16 million elements, because a field can lie in two words 32 bytes apart. Decoding to a dense array at widths 8 to 16 costs up to 1.2 times what it did on ARM64.
+
+`searchsorted` used to decode a whole block for each value searched. It now reads single fields and steps several searches together. That repairs a slow path: it takes 70 to 160 ns for each value instead of 575 to 1,180. `np.searchsorted` on the dense array takes 50 to 65 ns and stays faster.
+
+### 3. Patches
+
+A block may leave out values that do not fit its window. The window is chosen on both sides, because a sentinel such as -1 or `INT64_MIN` is as common as a large outlier.
+
+- The base is the smallest value inside the window. The packed field of a value outside it holds 0.
+- The patch list of a block holds positions (`uint16`) and the exact differences from the base, modulo 2^64.
+- Each block also stores its true minimum and maximum. With patches, the base no longer bounds the block.
+
+The scans run the same code as on a clean block and then apply the list:
+
+- **Sum:** the packed sum plus the sum of the patches. No position is read.
+- **Comparisons:** the packed mask, then one bit rewritten for each patch. The mask is updated by bytes. Updates of whole words wait for each other.
+- **`argmin` and `argmax`:** the stored minimum and maximum name the block. The block is then decoded and searched.
+
+This is PFOR [[2]](#ref-2), with the exceptions applied after the loop and not tested inside it. The positions are an explicit list. The linked list of the original forces extra exceptions at small widths [[3]](#ref-3).
+
+Bits for each value, metadata included, for small integers with outliers:
+
+| Outliers | none stored apart | 0.1% | 1% | 5% |
+|---|---|---:|---:|---:|
+| 99999999 | without patches | 19.0 | 27.1 | 27.1 |
+| | with patches | 7.2 | 7.6 | 9.6 |
+| `INT64_MIN` | without patches | 41.0 | 64.1 | 64.1 |
+| | with patches | 7.2 | 8.0 | 11.2 |
+
+### 4. Differences above the smallest difference
+
+Today's differences are stored as they are, so a clock that ticks every 1,000,000 ± 5 needs 20 bits, and a block that falls anywhere cannot use them. The new form stores the block's smallest difference once and packs what is left. Parquet does the same [[4]](#ref-4).
+
+With `x[0]` the first value, `s` the smallest difference and `r[k] = x[k] - x[k-1] - s`:
+
+- **Decode:** `x[k] = x[k-1] + s + r[k]`, modulo 2^64.
+- **Sum:** `n * x[0] + s * n * (n - 1) / 2 + sum((n - k) * r[k])`, modulo 2^64. Nothing is decoded.
+
+All of this wraps as `int64` does, so any input decodes exactly. Differences take patches too. A dropped tick is one patch and not a wider block.
+
+**Why not second differences.** Issue 656 asks for them because the first differences of a clock are large. Subtracting the smallest one removes that cost. When the stride has noise, a second difference adds two noise terms and needs one more bit.
+
+| Bits for each value | Smallest difference removed | Second differences | Linear |
+|---|---:|---:|---:|
+| clock, 1,000,000 with noise ± 5 on each stamp | 5.2 | 6.2 | **4.2** |
+| clock, noise ± 5 on each step | **4.2** | 5.2 | 7.5 |
+| stride that drifts by ± 2 | 6.7 | **3.2** | 13.2 |
+| git commit times | **18.7** | 19.7 | 19.2 |
+| line offsets in CPython's sources | **7.3** | 8.2 | 11.3 |
+
+Gorilla [[5]](#ref-5) stores most timestamps in one bit with second differences. It uses codes of variable length, which a fixed width cannot do, and decodes one value at a time.
+
+**The cost.** Decoding needs a running sum. On ARM64 that makes a comparison slower than on the dense array: 4.2 ms against 2.2 at 16 million elements. The stored minimum and maximum avoid most of it, because on a sorted column nearly every block is decided without decoding.
+
+### 5. 32-bit integers
+
+`int32` and `uint32` use the same blocks. Differences from the base fit in 32 bits, so the payload is the same as for `int64`. The base stays 64-bit. The dense array moves half the bytes, so the gain is about half, and the widest useful field is narrower. The limit is set from measurements in the pull request that adds the types.
+
+## Choosing the model for a column
+
+The present encoders look at the first 4,096 values. A header that differs from the rest, or one early outlier, then decides for the whole array. In a model of that rule on 15 test columns, the codecs it chose used 20.1 bits for each value, and the best ones 9.4. Sixteen blocks spread evenly over the array also gave 9.4. BtrBlocks samples in the same way, for the same reason [[6]](#ref-6).
+
+For each block the encoder takes the smallest of the allowed forms, with two rules:
+
+1. Patches must save at least 5% of the block. A clean block then runs exactly the code it runs today.
+2. Differences must earn their slower scan. A block that never falls may use them for any clear saving, because its bounds decide most comparisons. Any other block uses them only when they halve its size.
+
+The second rule comes from a measurement. On a sine wave, choosing by size alone shrank the column from 14.2 to 8.2 bits and made `x > c` five times slower on ARM64.
+
+## What is not built
+
+### Linear model
+
+LeCo [[7]](#ref-7) predicts `a + m * i` and stores the residual. Any element is then read without a running sum. The model can be exact in integers. Store `a`, a whole slope `M` and a fraction `F` in 1/1024, and predict `a + M * i + (F * i >> 10)` modulo 2^64. The encoder and the decoder compute the same integer, so the residual restores the value exactly for any slope. A poor slope only widens the residuals.
+
+It was discarded for three reasons:
+
+- **Size:** adding it to patches and differences changed the total by less than 0.1% on 17 columns that were real, or modelled on sales tables and sparse matrices.
+- **Scans:** on ARM64, decoding and `x > c` are slower than on the dense array.
+- **Search:** it was expected to win here. It takes 46 ns for each value on random identifiers on ARM64 and 100 ns on x86-64, where `np.searchsorted` takes 65 and 50.
+
+What a later attempt would need is a workload that reads single elements of evenly spaced columns.
+
+### Decimal floats
+
+ALP [[8]](#ref-8) stores a decimal `float64` as an integer and a power of ten. [lazy-compressed-design.md](lazy-compressed-design.md) rejected it, because the prototype turned every value back into a `float64` before using it.
+
+Comparisons do not need that. Decoding never decreases as the integer grows, so `x > c` is the same as `q >= t` for one integer `t`, found by searching with the decoder itself. The comparison then runs on packed integers.
+
+| 16,000,000 `float64`, one thread | ARM64 | x86-64 |
+|---|---:|---:|
+| `x > c`, prices up to 500 (16 bits) | 3.8 times dense | 3.8 times |
+| `x > c`, prices up to 5,000 (19 bits) | 1.7 times | 2.9 times |
+| the same with 2% exceptions | 1.3 times | 2.5 times |
+| sum | 0.4 times | 1.5 times |
+
+This passes the gate the prototype failed. It is still not built here, because encoding takes 17 to 33 ms and a comparison saves 1 to 3 ms. It pays only for a column that is compared about ten times. The work is described in an issue. `float32` is discarded: from 18 bits it is slower than dense on ARM64. So is `sum`, which has to restore every value to return NumPy's bits.
+
+### Cascades and cross-column residuals
+
+- **Packed dictionary codes** are at most twice as small as `uint8` codes, except for a palette of two. On ARM64 a scan of them is slower in nearly every case (`isin` with 30 entries: 0.86 ms against 0.65). On x86-64 they save up to 0.4 ms for each scan of 16 million.
+- **Packed run ends** shrink a payload that is already 0.2% of the column when runs average 1,000 elements.
+- **Cross-column residuals** store `b` as `c * a + d + r`. They save 7 to 20 bits for pairs such as order date and ship date, but nothing when the table is sorted by `a`. A comparison on `b` then takes 4.0 ms on ARM64, against 0.9 for `b` packed alone and 2.2 dense. A user who compares `b - a` can already pack that difference as an array of its own. Corra reports the same trade [[9]](#ref-9).
+
+### A file format
+
+A prototype container over these blocks was compared with pyarrow 27 on the sales table of `delivery/apps/pandas_sales.py`: 16 million rows, seven columns, one thread, files in the page cache.
+
+| | Prototype, ARM64 | Parquet, ARM64 | Prototype, x86-64 | Parquet, x86-64 |
+|---|---:|---:|---:|---:|
+| Size, MB | 146 | **134** | 146 | **134** |
+| Write, ms | **109** | 1,318 | **156** | 670 |
+| Read all columns, ms | **41** | 149 | **81** | 173 |
+| Sum of one column where another equals a value, ms | **4.2** | 32.5 | **2.6** | 51.2 |
+| Read one row | **5.8 µs** | 7.0 ms | **4.0 µs** | 6.5 ms |
+
+The Parquet column is uncompressed pages with dictionary and delta encodings, the best of the variants tried for size and speed together. The comparison favours the prototype, which has no nulls, strings, checksums or versions.
+
+It does not belong in this package. hotkernels makes NumPy calls faster, and a file format brings obligations that have nothing to do with that. As a separate project it would compete with Parquet, Vortex [[10]](#ref-10) and the FastLanes file format [[11]](#ref-11), and needs a user who cannot use those. The Arrow C Data Interface has no layout for packed integers, so a column would have to be decoded before it is shared, and `gather()` already returns an array that Arrow can wrap.
+
+## How the measurements were made
+
+- The timed code is C compiled with clang at `-O3`, on one thread. On x86-64 it is pinned to one performance core. Other jobs were running on that machine, so differences below 15% there are not evidence.
+- Every result is compared with a scalar or NumPy reference before it is timed.
+- The tables of sections 1 and 2 have 128 MB of other data read before each call, or were repeated that way with the same outcome, so they do not describe a payload that stays in the last-level cache.
+- Sizes in bits are computed for the best choice in each block and include headers and patches.
+- Times through the lazy layer include the Python call and, for a mask, `np.count_nonzero` of it.
+
+## References
+
+1. <a id="ref-1"></a>Azim Afroozeh, Peter Boncz. 2023. The FastLanes Compression Layout: Decoding > 100 Billion Integers per Second with Scalar Code. *Proceedings of the VLDB Endowment*, 16(9), 2132–2144. <https://doi.org/10.14778/3598581.3598587>. Defines the interleaved block of 1,024 values and the permuted order that this layout does without.
+2. <a id="ref-2"></a>M. Zukowski, S. Heman, N. Nes, P. Boncz. 2006. Super-Scalar RAM-CPU Cache Compression. *22nd International Conference on Data Engineering (ICDE'06)*, 59. <https://doi.org/10.1109/icde.2006.150>. Introduces patched frame of reference, and shows why exceptions are applied after the loop.
+3. <a id="ref-3"></a>D. Lemire, L. Boytsov. 2015. Decoding billions of integers per second through vectorization. *Software: Practice and Experience*, 45(1), 1–29. <https://doi.org/10.1002/spe.2203>. Compares the patched schemes with plain SIMD packing, and describes the extra exceptions of a linked list.
+4. <a id="ref-4"></a>Apache Parquet. Parquet encoding definitions, Delta Encoding (`DELTA_BINARY_PACKED`). <https://github.com/apache/parquet-format/blob/master/Encodings.md>. Specifies first differences packed above the smallest difference of a block, with wrapping arithmetic.
+5. <a id="ref-5"></a>Tuomas Pelkonen, Scott Franklin, Justin Teller, Paul Cavallaro, Qi Huang, Justin Meza et al. 2015. Gorilla: a fast, scalable, in-memory time series database. *Proceedings of the VLDB Endowment*, 8(12), 1816–1827. <https://doi.org/10.14778/2824032.2824078>. The best-known use of second differences for timestamps, with codes of variable length.
+6. <a id="ref-6"></a>Maximilian Kuschewski, David Sauerwein, Adnan Alhomssi, Viktor Leis. 2023. BtrBlocks: Efficient Columnar Compression for Data Lakes. *Proceedings of the ACM on Management of Data*, 1(2), 1–26. <https://doi.org/10.1145/3589263>. Measures how well a small sample of short runs chooses an encoding. The source to read on cascades.
+7. <a id="ref-7"></a>Yihao Liu, Xinyu Zeng, Huanchen Zhang. 2024. LeCo: Lightweight Compression via Learning Serial Correlations. *Proceedings of the ACM on Management of Data*, 2(1), 1–28. <https://doi.org/10.1145/3639320>. Defines the linear model with packed residuals. It uses floating-point parameters, which this document avoids.
+8. <a id="ref-8"></a>Azim Afroozeh, Leonardo X. Kuffo, Peter Boncz. 2023. ALP: Adaptive Lossless floating-Point Compression. *Proceedings of the ACM on Management of Data*, 1(4), 1–26. <https://doi.org/10.1145/3626717>. Defines the decimal encoding of floats with exceptions.
+9. <a id="ref-9"></a>Hanwen Liu, Mihail Stoian, Alexander van Renen, Andreas Kipf. 2024. Corra: Correlation-Aware Column Compression. *arXiv*. <https://doi.org/10.48550/arXiv.2403.17229>. Measures the size and the query time of a column stored as a difference from another.
+10. <a id="ref-10"></a>Vortex contributors. Vortex, source repository. <https://github.com/vortex-data/vortex>. A columnar format with nested encodings that compares packed and decimal arrays without decoding them.
+11. <a id="ref-11"></a>Azim Afroozeh, Peter Boncz. 2025. The FastLanes File Format. *Proceedings of the VLDB Endowment*, 18(11), 4629–4643. <https://doi.org/10.14778/3749646.3749718>. Measures what each encoding adds to size and to decoding speed in a file.

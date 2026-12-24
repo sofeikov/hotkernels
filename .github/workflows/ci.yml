@@ -108,10 +108,11 @@ jobs:
       # runs on x86-64 only (judge-linux), and two of the laws hold on ARM64
       # alone: that the operands of np.maximum and of np.minimum may change
       # places. Builds the fused kernels and the layer's C core. See
-      # docs/lazy-laws-design.md.
-      - name: lazy fusion laws
+      # docs/lazy-laws-design.md. The compressed arrays' tests run here too: their
+      # kernels have a NEON path that x86-64 never builds.
+      - name: lazy fusion laws and compressed arrays
         if: github.event_name != 'pull_request' || needs.scope.outputs.lazy_tests == 'true'
-        run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py
+        run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py tests/test_lazy_dict_rle.py tests/test_lazy_bitpacked.py
 
   # Kernels whose reference C differs by architecture (interp_f64 against
   # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).

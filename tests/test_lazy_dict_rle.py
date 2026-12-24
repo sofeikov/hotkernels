@@ -235,3 +235,98 @@ def test_natural_producers_and_recording(comp_on):
     if hasattr(rep, "_node") and rep._node.kind != "at once":
         assert type(rep._node.value) is RLE
         assert rep._node.rep == RepKind.RLE
+
+
+# Lengths on both sides of a mask word, and two that leave a tail after many words.
+MASK_LENGTHS = (0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 1_000, 4_096, 4_133)
+# Palette lengths: each side of what a byte code, and the ARM64 table lookup, can hold.
+MASK_PALETTES = (1, 2, 5, 16, 17, 129, 256, 257, 1_000, 1_024, 1_025, 2_049, 65_536)
+
+
+def mask_sets(rng: numpy.random.Generator, card: int) -> dict[str, numpy.ndarray]:
+    """Return the sets of palette entries that take different paths in the mask kernels.
+
+    Args:
+        rng: Source of the random sets.
+        card: Number of palette entries.
+
+    Returns:
+        A boolean array of length `card` for each named set.
+    """
+    index = numpy.arange(card)
+    middle = (index >= card // 4) & (index <= card // 2)
+    ends = numpy.zeros(card, dtype=bool)
+    ends[[0, -1]] = True
+    return {
+        "none": numpy.zeros(card, dtype=bool),
+        "all": numpy.ones(card, dtype=bool),
+        "first": index == 0,
+        "last": index == card - 1,
+        "run": middle,
+        "all_but_a_run": ~middle,
+        "ends": ends,
+        "scattered": rng.random(card) < 0.3,
+    }
+
+
+@pytest.mark.parametrize("card", MASK_PALETTES)
+@pytest.mark.parametrize("codes_dtype", [numpy.uint8, numpy.uint16])
+def test_dict_mask_kernel_matches_numpy(comp_on, codes_dtype, card):
+    """Every set, length and alignment gives `numpy.packbits` of the looked-up booleans."""
+    if card > numpy.iinfo(codes_dtype).max + 1:
+        pytest.skip("the codes cannot name so many entries")
+    rng = numpy.random.default_rng(SEED + card)
+    for n in MASK_LENGTHS:
+        for shift in (0, 1, 3):
+            codes = rng.integers(0, card, n + shift, dtype=codes_dtype)[shift:]
+            for name, hit in mask_sets(rng, card).items():
+                words = fuse._fused.dict_cmp_bitmask(codes, hit)
+                expected = numpy.zeros(((n + 63) // 64) * 8, dtype=numpy.uint8)
+                packed = numpy.packbits(hit[codes], bitorder="little")
+                expected[:packed.size] = packed
+                assert numpy.array_equal(words.view(numpy.uint8), expected), (name, n, shift)
+
+
+def test_dict_small_sum_kernel(comp_on):
+    """The byte-shuffle sum is exact, wraps as `int64` does, and refuses a wide palette."""
+    rng = numpy.random.default_rng(SEED)
+    info = numpy.iinfo(numpy.int64)
+    palettes = [
+        numpy.array([5], dtype=numpy.int64),
+        numpy.array([-128, 127, 0], dtype=numpy.int64),
+        numpy.array([info.max, info.max - 255], dtype=numpy.int64),
+        numpy.array([info.min + 255, info.min], dtype=numpy.int64),
+        rng.integers(-100, 100, 16),
+    ]
+    # The last length makes the ARM64 kernel empty its 16-bit counters several times.
+    for n in (0, 1, 63, 64, 65, 8_191, 8_192, 8_193, 50_001):
+        for palette in palettes:
+            codes = rng.integers(0, palette.size, n, dtype=numpy.uint8)
+            assert fuse._fused.dict_sum_i64_small(codes, palette) == int(palette[codes].sum())
+        # Every code names the largest offset: the most a counter can hold.
+        full = numpy.ones(n, dtype=numpy.uint8)
+        assert fuse._fused.dict_sum_i64_small(full, numpy.array([0, 255])) == 255 * n
+    codes = numpy.zeros(10, dtype=numpy.uint8)
+    for refused in (numpy.array([0, 256]), numpy.array([info.min, info.max]), numpy.arange(17), numpy.arange(0)):
+        assert fuse._fused.dict_sum_i64_small(codes, refused) is None
+    assert fuse._fused.dict_sum_i64_small(codes.astype(numpy.uint16), numpy.arange(4)) is None
+
+
+@pytest.mark.parametrize("card", [3, 200, 1_000, 5_000])
+def test_dictionary_comparisons_and_repeated_sums(comp_on, card):
+    """Comparisons, `isin` and sums through the lazy layer give NumPy's bits, sums also from cached counts."""
+    np = comp_on
+    rng = numpy.random.default_rng(SEED + card)
+    values = numpy.sort(rng.choice(10**9, card, replace=False)) - 5 * 10**8
+    dense = values[rng.integers(0, card, N + 13)]
+    encoded = encode_dictionary(dense, strict=True)
+    pivot = values[card // 2]
+    some = values[::3]
+    got = [np.greater(encoded, pivot), np.less_equal(encoded, pivot), np.equal(encoded, pivot),
+           np.not_equal(encoded, pivot), np.isin(encoded, some)]
+    expected = [dense > pivot, dense <= pivot, dense == pivot, dense != pivot, numpy.isin(dense, some)]
+    for e, g in zip(expected, got):
+        assert same_bits(e, g.gather())
+    first = np.sum(encoded).gather()
+    again = np.sum(encoded).gather()
+    assert same_bits(dense.sum(), first) and same_bits(first, again)

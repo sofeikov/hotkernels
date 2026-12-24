@@ -504,6 +504,11 @@ class Dictionary:
         """Return backing bytes for `codes` plus `palette`."""
         return int(self.codes.nbytes + self.palette.nbytes)
 
+    @property
+    def has_counts(self) -> bool:
+        """Return whether the counts of the codes are already known, so that `counts()` is free."""
+        return self._counts_cache is not None
+
     def counts(self) -> np.ndarray:
         """Return cached per-palette-slot occurrence counts (`int64[|D|]`)."""
         if self._counts_cache is None:

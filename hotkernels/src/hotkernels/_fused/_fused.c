@@ -9039,20 +9039,19 @@ py_dict_sum_i64_small(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
     PyArrayObject *codes = (PyArrayObject *)args[0];
     PyArrayObject *palette = (PyArrayObject *)args[1];
     if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(palette)
-        || PyArray_TYPE(palette) != NPY_INT64 || PyArray_SIZE(palette) > 16) {
-        Py_RETURN_NONE;
-    }
-    int ctype = PyArray_TYPE(codes);
-    if (ctype != NPY_UINT8 && ctype != NPY_UINT16) {
+        || PyArray_TYPE(palette) != NPY_INT64 || PyArray_TYPE(codes) != NPY_UINT8) {
         Py_RETURN_NONE;
     }
     size_t n = (size_t)PyArray_SIZE(codes);
     size_t npal = (size_t)PyArray_SIZE(palette);
     int64_t total = 0;
+    int served;
     Py_BEGIN_ALLOW_THREADS
-    if (ctype == NPY_UINT8) total = dict_sum_i64_small_u8((const uint8_t *)PyArray_DATA(codes), (const int64_t *)PyArray_DATA(palette), n, npal);
-    else total = dict_sum_i64_small_u16((const uint16_t *)PyArray_DATA(codes), (const int64_t *)PyArray_DATA(palette), n, npal);
+    served = dict_sum_i64_small_u8((const uint8_t *)PyArray_DATA(codes), (const int64_t *)PyArray_DATA(palette), n, npal, &total);
     Py_END_ALLOW_THREADS
+    if (!served) {
+        Py_RETURN_NONE;
+    }
     return PyLong_FromLongLong((long long)total);
 }
 
@@ -9072,14 +9071,15 @@ py_dict_cmp_bitmask(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
         Py_RETURN_NONE;
     }
     size_t n = (size_t)PyArray_SIZE(codes);
+    size_t npal = (size_t)PyArray_SIZE(bpal);
     npy_intp nwords = (npy_intp)((n + 63) / 64);
     PyArrayObject *words = (PyArrayObject *)PyArray_SimpleNew(1, &nwords, NPY_UINT64);
     if (words == NULL) {
         return NULL;
     }
     Py_BEGIN_ALLOW_THREADS
-    if (ctype == NPY_UINT8) dict_cmp_bitmask_u8((const uint8_t *)PyArray_DATA(codes), (const uint8_t *)PyArray_DATA(bpal), (uint64_t *)PyArray_DATA(words), n);
-    else dict_cmp_bitmask_u16((const uint16_t *)PyArray_DATA(codes), (const uint8_t *)PyArray_DATA(bpal), (uint64_t *)PyArray_DATA(words), n);
+    if (ctype == NPY_UINT8) dict_cmp_bitmask_u8((const uint8_t *)PyArray_DATA(codes), (const uint8_t *)PyArray_DATA(bpal), npal, (uint64_t *)PyArray_DATA(words), n);
+    else dict_cmp_bitmask_u16((const uint16_t *)PyArray_DATA(codes), (const uint8_t *)PyArray_DATA(bpal), npal, (uint64_t *)PyArray_DATA(words), n);
     Py_END_ALLOW_THREADS
     return (PyObject *)words;
 }
@@ -9621,7 +9621,7 @@ static PyMethodDef methods[] = {
     {"dict_bincount", (PyCFunction)(void (*)(void))py_dict_bincount, METH_FASTCALL,
      "dict_bincount(codes, n_palette) -> int64 counts array or None"},
     {"dict_sum_i64_small", (PyCFunction)(void (*)(void))py_dict_sum_i64_small, METH_FASTCALL,
-     "dict_sum_i64_small(codes, palette) -> int or None"},
+     "dict_sum_i64_small(codes, palette) -> int, or None unless uint8 codes, |D| <= 16 and span <= 255"},
     {"dict_cmp_bitmask", (PyCFunction)(void (*)(void))py_dict_cmp_bitmask, METH_FASTCALL,
      "dict_cmp_bitmask(codes, bool_palette) -> 1D uint64 words or None"},
     {"rle_materialize", (PyCFunction)(void (*)(void))py_rle_materialize, METH_FASTCALL,
