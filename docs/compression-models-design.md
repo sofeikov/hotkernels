@@ -245,8 +245,12 @@ The dense array moves half the bytes, so there is less to win:
 | `argmax`, `w = 16` | 1.9 | 1.14 | 0.04 | 2.65 | 0.02 |
 | decode, against a copy, `w = 8` | 3.8 | 1.39 | 3.68 | 7.05 | 4.29 |
 | decode, against a copy, `w = 16` | 1.9 | 1.39 | 3.62 | 7.05 | 5.28 |
+| 0 to 999 again and again, sum | 68.1 | 3.15 | 0.05 | 4.39 | 0.04 |
+| 0 to 999 again and again, `x > c`, counted | 68.1 | 1.69 | 7.20 | 3.70 | 4.69 |
 
 At 20 bits a comparison gains nothing on ARM64, and the column is only 1.6 times smaller. An `int32` or `uint32` array is therefore packed by default when 16 bits for each value are enough, against 24 for `int64`. Decoding is 2.6 times slower than a copy on ARM64, because a block is decoded as `int64` and then narrowed.
+
+The last two rows are the case to know about. The encoder stores a short repeating sequence as differences, because that makes it far smaller, and then no block's bounds decide a comparison. The comparison decodes every block and is slower than on the dense array, by more than for `int64`, whose dense array takes longer to read. A user who mostly compares such an array packs it with `mode="for"`: it is then 3.1 times smaller, and the comparison takes about 1.0 ms on ARM64 and 1.5 ms on x86-64.
 
 `float32` stays dense. Its decimal form is described under [Decimal floats](#decimal-floats).
 
