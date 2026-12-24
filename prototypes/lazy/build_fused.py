@@ -57,7 +57,7 @@ BITMASK_SOURCE, BITMASK_HEADER = C_DIR / "_bitmask.c", C_DIR / "_bitmask.h"
 SYMBOLIC_SOURCE, SYMBOLIC_HEADER = C_DIR / "_symbolic.c", C_DIR / "_symbolic.h"
 # Pure C11/SIMD Dictionary and RLE kernels linked into `_fused`.
 DICT_RLE_SOURCE, DICT_RLE_HEADER = C_DIR / "_dict_rle.c", C_DIR / "_dict_rle.h"
-# Pure C11/SIMD bit-packed int64 columns linked into `_fused`, and the block layout under them.
+# Pure C11/SIMD bit-packed integer columns linked into `_fused`, and the block layout under them.
 BITPACKED_SOURCE, BITPACKED_HEADER = C_DIR / "_bitpacked.c", C_DIR / "_bitpacked.h"
 BP256_SOURCE, BP256_HEADERS = C_DIR / "_bp256.c", (C_DIR / "_bp256.h", C_DIR / "_bp256_simd.h")
 # Time-boxed ALP lossless float64 spike kernels linked into `_fused` (compiled with `-ffp-contract=off`).

@@ -1,4 +1,4 @@
-"""Benchmark SIMD bitpacked int64 (FOR/DELTA) against dense hotkernels and NumPy (issue 597).
+"""Benchmark SIMD bitpacked integers (FOR/DELTA) against dense hotkernels and NumPy (issue 597).
 
 Measures `sum`, `argmin`, `argmax`, scalar comparison to `Bitmask`, `clip`,
 `searchsorted` and decoding for blocks of both forms. Decoding is compared with a
@@ -6,6 +6,8 @@ copy of the dense array. Width 13 stands for the widths that are not a multiple 
 Then it times `sum`, comparison, `argmax`, decoding and encoding of 7-bit values and
 of a clock, with a share of outliers.
 Last, the same scans and decoding of `int32` arrays, whose dense form is half as large.
+One of them counts up and starts again: its differences are packed, and no block's bounds
+decide a comparison.
 
 Run with:
     uv run python -m prototypes.lazy.programs.bitpacked_bench
@@ -39,6 +41,8 @@ DEFAULT_ROUNDS = 5
 SEARCH_NEEDLES = 10_000
 # Bit widths of the `int32` cases.
 INT32_WIDTHS: tuple[int, ...] = (4, 8, 12, 16, 20, 24)
+# Values before the repeating `int32` case starts again.
+INT32_PERIOD = 1000
 # Outliers: their shares of the data, and the value that stands for a missing one.
 OUTLIER_SHARES: tuple[float, ...] = (0.0, 0.001, 0.01, 0.05)
 MISSING = np.iinfo(np.int64).min
@@ -254,25 +258,26 @@ def _run_int32(n: int, widths: tuple[int, ...], rounds: int) -> list[BenchRow]:
         rounds: Timed rounds per case.
 
     Returns:
-        Rows for each width.
+        Rows for each width, and for a sequence that repeats.
     """
     rng = np.random.default_rng(RNG_SEED)
     lz = get_lazy()
     rows: list[BenchRow] = []
-    for width in widths:
-        arr = rng.integers(0, 1 << width, size=n, dtype=np.int32)
+    cases = [(f"w={width}", rng.integers(0, 1 << width, size=n, dtype=np.int32), "for", 1 << (width - 1))
+             for width in widths]
+    cases.append(("repeating", (np.arange(n) % INT32_PERIOD).astype(np.int32), "auto", INT32_PERIOD // 2))
+    for case, arr, mode, middle in cases:
         fuse.enable(bitmasks=True, symbolic=True, compressed_ops=True)
-        packed = encode_bitpacked_int(arr, mode="for", max_bit_width=64)
+        packed = encode_bitpacked_int(arr, mode=mode, max_bit_width=64)
         ratio = arr.nbytes / packed._node.value.physical_nbytes
         fuse.disable()
-        middle = 1 << (width - 1)
-        rows.append(_bench_pair(f"int32/sum w={width}", lambda a=arr: np.sum(a),
+        rows.append(_bench_pair(f"int32/sum {case}", lambda a=arr: np.sum(a),
                                 lambda b=packed: _g(lz.sum(b)), ratio, rounds))
-        rows.append(_bench_pair(f"int32/cmp w={width}", lambda a=arr, s=middle: np.count_nonzero(a > s),
+        rows.append(_bench_pair(f"int32/cmp {case}", lambda a=arr, s=middle: np.count_nonzero(a > s),
                                 lambda b=packed, s=middle: _g(lz.count_nonzero(b > s)), ratio, rounds))
-        rows.append(_bench_pair(f"int32/argmax w={width}", lambda a=arr: np.argmax(a),
+        rows.append(_bench_pair(f"int32/argmax {case}", lambda a=arr: np.argmax(a),
                                 lambda b=packed: _g(lz.argmax(b)), ratio, rounds))
-        rows.append(_bench_pair(f"int32/decode w={width}", lambda a=arr: a.copy(),
+        rows.append(_bench_pair(f"int32/decode {case}", lambda a=arr: a.copy(),
                                 lambda b=packed: b._node.value.materialize(), ratio, rounds))
     return rows
 
@@ -284,7 +289,7 @@ def main(
     int32: bool = typer.Option(True, help="Also run the `int32` cases, at the largest size."),
     outliers: bool = typer.Option(True, help="Also run the cases with outliers, at the largest size."),
 ) -> None:
-    """Run the bitpacked `int64` benchmark suite and render the report."""
+    """Run the bitpacked integer benchmark suite and render the report."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     size_tuple = tuple(int(s.strip()) for s in sizes.split(",") if s.strip())
     width_tuple = tuple(int(w.strip()) for w in widths.split(",") if w.strip())

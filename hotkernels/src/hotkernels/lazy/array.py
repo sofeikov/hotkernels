@@ -653,7 +653,7 @@ def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int | N
     Values that do not fit their block's width, such as a sentinel or an outlier,
     are stored apart and do not widen the block. A sample of blocks spread over
     the array is tried first. The result is a dense `LazyArray` when the dtype is
-    another one, the C encoder is unavailable, or the sample needs more than
+    another one, the array has no elements or no dimensions, the C encoder is unavailable, or the sample needs more than
     `max_bit_width` bits for each value.
 
     Args:
@@ -672,8 +672,9 @@ def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int | N
     """
     if mode not in ("auto", "for", "delta"):
         raise ValueError(f"mode must be 'auto', 'for', or 'delta', got {mode!r}")
-    dense = np.require(arr, requirements=("C_CONTIGUOUS", "ALIGNED"))
-    if (dense.dtype not in compressed.BP_ELEMENT_TYPES or dense.size == 0
+    # A subclass such as a masked array becomes a plain array whether it is packed or not.
+    dense = np.require(arr, requirements=("C_CONTIGUOUS", "ALIGNED", "ENSUREARRAY"))
+    if (dense.dtype not in compressed.BP_ELEMENT_TYPES or dense.size == 0 or dense.ndim == 0
             or compressed._bp_encode_fn is None or compressed._bp_probe_fn is None):
         return wrap(dense, "encode_bitpacked_int", strict=strict, owned=False)
     flat = dense.ravel()
@@ -681,7 +682,7 @@ def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int | N
     if max_bit_width is None:
         max_bit_width = compressed.BP_MAX_BITS[dense.dtype.itemsize]
     samples = -(-min(int(probe_size), flat.size) // compressed.BP_BLOCK_SIZE)
-    if samples > 0 and max_bit_width < 8 * dense.dtype.itemsize:
+    if samples > 0 and max_bit_width < 64:
         bits = compressed._bp_probe_fn(flat, forced_mode, samples)
         if bits is not None and bits > max_bit_width:
             return wrap(dense, "encode_bitpacked_int", strict=strict, owned=False)

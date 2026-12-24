@@ -687,7 +687,7 @@ def _wrap_i64(val: int) -> int:
 # Optional C/SIMD prefix probe hooks registered by `fuse.enable()`.
 _probe_dict_fn: Callable[[np.ndarray, int, int], int | None] | None = None
 _probe_rle_fn: Callable[[np.ndarray, int], int | None] | None = None
-# Optional C/SIMD bitpacked int64 hooks registered by `fuse.enable()`.
+# Optional C/SIMD bitpacked integer hooks registered by `fuse.enable()`.
 _bp_encode_fn: Callable[[np.ndarray, int], tuple[tuple[np.ndarray, ...], bool]] | None = None
 _bp_decode_fn: Callable[..., np.ndarray] | None = None
 _bp_probe_fn: Callable[[np.ndarray, int, int], float | None] | None = None
@@ -708,7 +708,7 @@ def set_bitpacked_kernels(
     decode: Callable[..., np.ndarray] | None,
     probe: Callable[[np.ndarray, int, int], float | None] | None,
 ) -> None:
-    """Register or clear C/SIMD bitpacked int64 encode, decode, and probe hooks.
+    """Register or clear C/SIMD bitpacked integer encode, decode, and probe hooks.
 
     Args:
         encode: Callable mapping `(int_arr, forced_mode)` to

@@ -1,4 +1,4 @@
-"""Tests for bit-packed int64 columns (FOR and DELTA blocks) and the ALP float64 spike."""
+"""Tests for bit-packed integer columns (FOR and DELTA blocks) and the ALP float64 spike."""
 from __future__ import annotations
 
 import threading
@@ -501,6 +501,37 @@ def test_default_width_limit_depends_on_the_type() -> None:
     assert encode_bitpacked_int(arr)._node.rep == compressed.RepKind.BITPACKED_INT
     assert encode_bitpacked_int(arr.astype(np.int32))._node.rep == compressed.RepKind.DENSE
     assert encode_bitpacked_int((arr >> 8).astype(np.int32))._node.rep == compressed.RepKind.BITPACKED_INT
+
+
+def test_array_without_dimensions_stays_dense() -> None:
+    """One value is not packed, so operators in place and the type of a comparison are NumPy's."""
+    for dtype in (np.int32, np.int64):
+        x = encode_bitpacked_int(np.array(7, dtype))
+        assert x._node.rep == compressed.RepKind.DENSE
+        assert type(_g(x > 3)) is np.bool_
+        x += 1
+        _same(_g(x), np.array(8, dtype))
+
+
+@pytest.mark.parametrize("scale", [1, 1 << 40])
+def test_subclasses_become_plain_arrays(scale: int) -> None:
+    """A masked array or a matrix loses its class, whether its values are narrow enough or not."""
+    values = np.random.default_rng(6584).permutation(4096) * scale
+    masked = np.ma.masked_array(values, np.arange(4096) % 2 == 0)
+    got = _g(encode_bitpacked_int(masked))
+    assert type(got) is np.ndarray
+    np.testing.assert_array_equal(got, values)
+    with pytest.warns(PendingDeprecationWarning):
+        matrix = np.matrix(values.reshape(64, 64))
+    assert type(_g(encode_bitpacked_int(matrix))) is np.ndarray
+
+
+def test_differences_of_33_bits_stay_dense() -> None:
+    """Differences of `int32` values can need more bits than the values, and the limit still holds."""
+    limits = np.iinfo(np.int32)
+    arr = np.tile(np.array([limits.min, limits.max], dtype=np.int32), 2048)
+    assert encode_bitpacked_int(arr, mode="delta", max_bit_width=32)._node.rep == compressed.RepKind.DENSE
+    assert encode_bitpacked_int(arr, mode="delta", max_bit_width=33)._node.rep == compressed.RepKind.BITPACKED_INT
 
 
 def test_needle_without_dimensions() -> None:

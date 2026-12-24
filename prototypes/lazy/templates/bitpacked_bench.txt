@@ -1,4 +1,4 @@
-Bitpacked int64 benchmark ({{ arch }}, {{ python }}, NumPy {{ numpy_version }}, best of {{ rounds }})
+Bitpacked integer benchmark ({{ arch }}, {{ python }}, NumPy {{ numpy_version }}, best of {{ rounds }})
 Sizes: {{ sizes | join(", ") }} | Widths: {{ widths | join(", ") }}
 
 {% for row in rows %}
