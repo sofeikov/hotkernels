@@ -237,7 +237,7 @@ Comparisons do not need that. Decoding never decreases as the integer grows, so 
 | the same with 2% exceptions | 1.3 times | 2.5 times |
 | sum | 0.4 times | 1.5 times |
 
-This passes the gate the prototype failed. It is still not built here, because encoding takes 17 to 33 ms and a comparison saves 1 to 3 ms. It pays only for a column that is compared about ten times. The work is described in an issue. `float32` is discarded: from 18 bits it is slower than dense on ARM64. So is `sum`, which has to restore every value to return NumPy's bits.
+This passes the gate the prototype failed. It is still not built here, because encoding takes 17 to 33 ms and a comparison saves 1 to 3 ms. It pays only for a column that is compared about ten times. The work is described in [issue 662](https://github.com/sofeikov/hotkernels/issues/662). `float32` is discarded: from 18 bits it is slower than dense on ARM64. So is `sum`, which has to restore every value to return NumPy's bits.
 
 ### Cascades and cross-column residuals
 
