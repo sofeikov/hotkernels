@@ -4986,7 +4986,7 @@ def _try_natural_rle_repeat(node: Node, quiet: Any) -> bool:
 
 
 def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
-    """Execute a node with a `BitpackedInt` operand directly on FOR/DELTA blocks."""
+    """Execute a node with a `BitpackedInt` operand directly on its packed blocks."""
     if _fused is None or not hasattr(_fused, "bitpacked_sum_i64"):
         return False
     op = node.operation
@@ -5002,19 +5002,19 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
                 _bm_settle(node, np.int64(0), RepKind.DENSE, quiet)
                 return True
             total = _fused.bitpacked_sum_i64(
-                bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size,
+                *bp.buffers, bp.size,
             )
             _bm_settle(node, np.int64(total), RepKind.DENSE, quiet)
             return True
         if op is np.argmin and bp.size > 0:
             idx = _fused.bitpacked_argmin_i64(
-                bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size,
+                *bp.buffers, bp.size,
             )
             _bm_settle(node, np.int64(idx), RepKind.DENSE, quiet)
             return True
         if op is np.argmax and bp.size > 0:
             idx = _fused.bitpacked_argmax_i64(
-                bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size,
+                *bp.buffers, bp.size,
             )
             _bm_settle(node, np.int64(idx), RepKind.DENSE, quiet)
             return True
@@ -5048,7 +5048,7 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
         else:
             return False
         out = _fused.bitpacked_searchsorted_i64(
-            bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size,
+            *bp.buffers, bp.size,
             needles_arr, side_right,
         )
         if out is None:
@@ -5081,7 +5081,7 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
             _bm_settle(node, np.empty(bp.shape, dtype=np.int64), RepKind.DENSE, quiet)
             return True
         flat = _fused.bitpacked_clip_i64(
-            bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size, lo, hi,
+            *bp.buffers, bp.size, lo, hi,
         )
         out = flat.reshape(bp.shape) if flat.shape != bp.shape else flat
         _bm_settle(node, out, RepKind.DENSE, quiet)
@@ -5104,7 +5104,7 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
         if not (_BM_I64_MIN <= scalar <= _BM_I64_MAX):
             return False
         words = _fused.bitpacked_cmp_bitmask_i64(
-            bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size, cmp_code, scalar,
+            *bp.buffers, bp.size, cmp_code, scalar,
         )
         _bm_settle(node, Bitmask(words, bp.shape, bp.size, clean=True), RepKind.BITMASK, quiet)
         return True

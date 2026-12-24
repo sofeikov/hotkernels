@@ -1,4 +1,4 @@
-"""Tests for SIMD bitpacked int64 (FOR/DELTA) and the ALP float64 spike (issue 597)."""
+"""Tests for bit-packed int64 columns (FOR and DELTA blocks) and the ALP float64 spike."""
 from __future__ import annotations
 
 import numpy as np
@@ -163,6 +163,106 @@ def test_searchsorted_duplicates_and_boundaries() -> None:
     for side in ("left", "right"):
         np.testing.assert_array_equal(_g(lz.searchsorted(bp, needles, side=side)),
                                       np.searchsorted(arr, needles, side=side))
+
+
+# Lengths that end on, just before and just after a group of 256 and a block of 1,024.
+GROUP_EDGE_LENGTHS = (1, 255, 256, 257, 1023, 1024, 1025, 1024 + 512, 2048 + 700)
+
+
+@pytest.fixture(params=[False, True], ids=["vector", "portable"])
+def portable(request):
+    """Run the test on the vector code and again on the portable code."""
+    old = fuse._fused.bitpacked_force_portable(request.param)
+    yield request.param
+    fuse._fused.bitpacked_force_portable(old)
+
+
+def _check_all_operations(arr: np.ndarray, mode: str) -> compressed.BitpackedInt:
+    """Compare every packed operation on `arr` with NumPy, and the C decoder with the reference.
+
+    Args:
+        arr: 1D `int64` array, not empty.
+        mode: Form to encode with, as in `encode_bitpacked_int`.
+
+    Returns:
+        The encoded payload, for tests that look at the chosen forms.
+    """
+    lz = get_lazy()
+    bp = encode_bitpacked_int(arr, mode=mode, max_bit_width=64)
+    raw = bp._node.value
+    assert isinstance(raw, compressed.BitpackedInt)
+    np.testing.assert_array_equal(raw._unpack_python(), arr)
+    np.testing.assert_array_equal(raw.materialize(), arr)
+    assert int(_g(lz.sum(bp))) == int(np.sum(arr))
+    assert int(_g(lz.argmin(bp))) == int(np.argmin(arr))
+    assert int(_g(lz.argmax(bp))) == int(np.argmax(arr))
+    lo, mid = (int(v) for v in np.sort(arr)[[arr.size // 4, arr.size // 2]])
+    for scalar in (mid, int(arr.min()), int(arr.max())):
+        for op in (np.greater, np.greater_equal, np.less, np.less_equal, np.equal, np.not_equal):
+            np.testing.assert_array_equal(_g(getattr(lz, op.__name__)(bp, scalar)), op(arr, scalar))
+    np.testing.assert_array_equal(_g(lz.clip(bp, lo, mid)), np.clip(arr, lo, mid))
+    if raw.sorted_blocks:
+        needles = np.concatenate([arr[:: max(1, arr.size // 40)], [lo, mid, *np.iinfo(np.int64).min + np.arange(1)]])
+        for side in ("left", "right"):
+            np.testing.assert_array_equal(_g(lz.searchsorted(bp, needles, side=side)),
+                                          np.searchsorted(arr, needles, side=side))
+    return raw
+
+
+@pytest.mark.parametrize("width", range(65))
+def test_every_width_in_both_forms(width: int, portable: bool) -> None:
+    """Each residual width takes its own code: all operations match NumPy at every one."""
+    rng = np.random.default_rng(6540 + width)
+    top = (1 << width) - 1
+    for n in GROUP_EDGE_LENGTHS:
+        residuals = rng.integers(0, top, size=n, dtype=np.uint64, endpoint=True)
+        residuals[0] = 0
+        residuals[-1] = top if n > 1 else 0
+        above = (residuals + np.uint64(2**64 - 7_000)).view(np.int64)
+        steps = (np.cumsum(residuals, dtype=np.uint64) + np.uint64(1 << 40)).view(np.int64)
+        for_form = _check_all_operations(above, "for")
+        _check_all_operations(steps, "delta")
+        if n <= 1024 and n > 1 and 0 < width < 64:
+            assert int(for_form.bit_widths[0]) == width
+
+
+def test_differences_of_any_sign(portable: bool) -> None:
+    """A block of differences keeps the smallest one apart, so falling and wrapping data are exact."""
+    rng = np.random.default_rng(6541)
+    k = np.arange(3000, dtype=np.int64)
+    falling = _check_all_operations(9_000_000 - 1000 * k + rng.integers(0, 3, size=k.size), "delta")
+    assert falling.sorted_blocks is False
+    assert set(falling.modes.tolist()) == {compressed.BP_MODE_DELTA}
+    assert falling.bit_widths.max() <= 3
+    limits = np.array([np.iinfo(np.int64).min, np.iinfo(np.int64).max, -1, 0], dtype=np.int64)
+    _check_all_operations(np.resize(limits, 1500), "delta")
+    _check_all_operations(np.resize(limits, 1500), "auto")
+
+
+def test_automatic_choice_of_form() -> None:
+    """Regular timestamps are stored as differences and noise is not, block by block."""
+    rng = np.random.default_rng(6542)
+    stamps = 1_750_000_000_000 + 1000 * np.arange(1024) + rng.integers(0, 16, size=1024)
+    noise = rng.integers(0, 1000, size=1024)
+    raw = _check_all_operations(np.concatenate([stamps, noise]), "auto")
+    assert raw.modes.tolist() == [compressed.BP_MODE_DELTA, compressed.BP_MODE_FOR]
+    assert raw.bit_widths.tolist() == [5, 10]
+    assert raw.mins.tolist() == [int(stamps.min()), int(noise.min())]
+    assert raw.maxs.tolist() == [int(stamps.max()), int(noise.max())]
+
+
+def test_buffers_are_checked() -> None:
+    """The kernels refuse a column whose buffers have the wrong type or are too short."""
+    arr = np.random.default_rng(6543).integers(0, 1000, size=5000)
+    raw = encode_bitpacked_int(arr, max_bit_width=64)._node.value
+    good = [*raw.buffers, raw.size]
+    assert fuse._fused.bitpacked_sum_i64(*good) == int(arr.sum())
+    for position in range(8):
+        for bad in (None, good[position][:-1], good[position].astype(np.float32)):
+            with pytest.raises(ValueError, match="bit-packed column"):
+                fuse._fused.bitpacked_sum_i64(*good[:position], bad, *good[position + 1:])
+    with pytest.raises(TypeError):
+        fuse._fused.bitpacked_sum_i64(*good[:-1])
 
 
 def test_high_bit_width_fallback() -> None:

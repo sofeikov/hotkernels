@@ -657,7 +657,9 @@ def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int = 2
 
     Args:
         arr: Input array-like integer data.
-        mode: Encoding mode: ``"auto"``, ``"for"``, or ``"delta"``.
+        mode: ``"for"`` stores each value above its block's minimum, ``"delta"``
+            each step above its block's smallest step, and ``"auto"`` chooses
+            for every block.
         max_bit_width: Maximum probed bit width allowed before falling back to dense.
         probe_size: Number of leading elements examined during the fast prefix probe.
         strict: Forwarded to the returned `LazyArray`.
@@ -678,8 +680,8 @@ def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int = 2
         if probed is not None and probed[0] > max_bit_width:
             return wrap(dense, "encode_bitpacked_int", strict=strict, owned=False)
     forced_mode = -1 if mode == "auto" else (compressed.BP_MODE_FOR if mode == "for" else compressed.BP_MODE_DELTA)
-    payload, bases, bit_widths, modes, offsets, sorted_blocks = compressed._bp_encode_fn(flat, forced_mode)
-    bp = compressed.BitpackedInt(payload, bases, bit_widths, modes, offsets, dense.shape, dense.size, sorted_blocks)
+    buffers, sorted_blocks = compressed._bp_encode_fn(flat, forced_mode)
+    bp = compressed.BitpackedInt(*buffers, dense.shape, dense.size, sorted_blocks)
     return wrap_compressed(bp, "encode_bitpacked_int", strict=strict, exposed=False)
 
 
