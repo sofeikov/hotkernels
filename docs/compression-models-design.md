@@ -117,6 +117,7 @@ Through the lazy layer, with the Python call included (`prototypes/lazy/programs
 A block may leave out values that do not fit its window. The window is chosen on both sides, because a sentinel such as -1 or `INT64_MIN` is as common as a large outlier.
 
 - The base is the smallest value inside the window. The packed field of a value outside it holds 0.
+- Every value below the base is outside, also one so far below it that the distance wraps modulo 2^64 to a number that fits the width.
 - The patch list of a block holds positions (`uint16`) and the exact differences from the base (`uint64`, modulo 2^64), so a patch takes 10 bytes whatever its value.
 - The base no longer bounds the block, so the stored minimum and maximum do. They include the values left out.
 - At most one value in eight may be left out, because a scan visits patches one by one.
@@ -137,37 +138,37 @@ This is PFOR [[2]](#ref-2), with the exceptions applied after the loop and not t
 
 Bits for each value, metadata included, for small integers with outliers:
 
-| Outliers | none stored apart | 0.1% | 1% | 5% |
+| Outliers | | 0.1% | 1% | 5% |
 |---|---|---:|---:|---:|
-| 99999999 | without patches | 19.0 | 27.1 | 27.1 |
+| 99999999 | without patches | 20.2 | 27.3 | 27.3 |
 | | with patches | 7.5 | 8.2 | 11.4 |
-| `INT64_MIN` | without patches | 41.0 | 64.1 | 64.1 |
+| `INT64_MIN` | without patches | 44.1 | 64.3 | 64.3 |
 | | with patches | 7.5 | 8.2 | 11.4 |
 
 Times through the lazy layer. The outliers of the 7-bit values are `INT64_MIN`, and those of the clock are steps 60,000 times longer than the others:
 
 | 16,000,000 `int64`, ms | ARM64 NumPy | no patches | patches | x86-64 NumPy | no patches | patches |
 |---|---:|---:|---:|---:|---:|---:|
-| 7-bit values, sum, 0.1% outliers | 2.13 | 3.92 | 0.50 | 4.94 | 3.75 | 0.33 |
-| 7-bit values, sum, 1.0% outliers | 2.13 | 5.78 | 0.57 | 4.95 | 5.47 | 0.41 |
-| 7-bit values, sum, 5.0% outliers | 2.12 | 5.85 | 0.63 | 4.95 | 5.48 | 0.52 |
-| 7-bit values, `x > c` counted, 0.1% outliers | 2.74 | 4.72 | 0.81 | 6.05 | 4.20 | 0.50 |
-| 7-bit values, `x > c` counted, 1.0% outliers | 2.74 | 6.94 | 1.01 | 6.03 | 6.14 | 0.66 |
-| 7-bit values, `x > c` counted, 5.0% outliers | 2.74 | 7.05 | 1.78 | 6.10 | 6.14 | 1.26 |
-| 7-bit values, decode against a copy, 1.0% outliers | 2.82 | 5.82 | 2.91 | 13.38 | 10.26 | 8.00 |
-| clock, sum, 0.1% outliers | 2.13 | 1.29 | 0.81 | 4.95 | 1.61 | 0.56 |
-| clock, sum, 1.0% outliers | 2.13 | 3.03 | 0.87 | 4.95 | 2.97 | 0.62 |
-| clock, sum, 5.0% outliers | 2.13 | 3.04 | 1.31 | 4.94 | 2.99 | 0.80 |
-| clock, decode against a copy, 1.0% outliers | 2.82 | 13.39 | 7.61 | 13.69 | 9.87 | 10.22 |
-| clock, decode against a copy, 5.0% outliers | 2.82 | 13.35 | 14.51 | 13.35 | 9.91 | 16.23 |
-| 7-bit values, encode against a copy, 0.0% outliers | 2.82 | 11.43 | 21.38 | 13.39 | 16.28 | 24.87 |
-| 7-bit values, encode against a copy, 1.0% outliers | 2.82 | 17.34 | 35.59 | 13.39 | 22.23 | 37.91 |
-| 7-bit values, encode against a copy, 5.0% outliers | 2.82 | 17.18 | 40.30 | 13.36 | 22.09 | 44.02 |
-| clock, encode against a copy, 0.0% outliers | 2.83 | 12.38 | 23.42 | 13.32 | 15.97 | 24.70 |
-| clock, encode against a copy, 1.0% outliers | 2.82 | 14.51 | 41.47 | 13.32 | 17.75 | 40.16 |
-| clock, encode against a copy, 5.0% outliers | 2.81 | 14.44 | 46.15 | 13.32 | 17.82 | 46.27 |
+| 7-bit values, sum, 0.1% outliers | 2.12 | 3.92 | 0.50 | 4.95 | 3.75 | 0.33 |
+| 7-bit values, sum, 1.0% outliers | 2.12 | 5.78 | 0.57 | 4.94 | 5.47 | 0.40 |
+| 7-bit values, sum, 5.0% outliers | 2.20 | 5.85 | 0.63 | 4.96 | 5.48 | 0.52 |
+| 7-bit values, `x > c` counted, 0.1% outliers | 2.74 | 4.72 | 0.82 | 6.04 | 4.20 | 0.50 |
+| 7-bit values, `x > c` counted, 1.0% outliers | 2.74 | 6.94 | 1.01 | 6.11 | 6.14 | 0.67 |
+| 7-bit values, `x > c` counted, 5.0% outliers | 2.73 | 7.05 | 1.78 | 6.08 | 6.14 | 1.25 |
+| 7-bit values, decode against a copy, 1.0% outliers | 2.81 | 5.82 | 2.91 | 13.34 | 10.26 | 7.75 |
+| clock, sum, 0.1% outliers | 2.12 | 1.29 | 0.81 | 4.92 | 1.61 | 0.56 |
+| clock, sum, 1.0% outliers | 2.12 | 3.03 | 0.87 | 4.94 | 2.97 | 0.62 |
+| clock, sum, 5.0% outliers | 2.12 | 3.04 | 1.31 | 4.95 | 2.99 | 0.80 |
+| clock, decode against a copy, 1.0% outliers | 2.81 | 13.39 | 7.60 | 13.27 | 9.87 | 9.03 |
+| clock, decode against a copy, 5.0% outliers | 2.83 | 13.35 | 14.52 | 13.31 | 9.91 | 14.97 |
+| 7-bit values, encode against a copy, 0.0% outliers | 2.81 | 11.43 | 23.67 | 13.23 | 16.28 | 28.67 |
+| 7-bit values, encode against a copy, 1.0% outliers | 2.81 | 17.34 | 43.25 | 13.34 | 22.23 | 44.53 |
+| 7-bit values, encode against a copy, 5.0% outliers | 2.85 | 17.18 | 48.55 | 13.33 | 22.09 | 49.98 |
+| clock, encode against a copy, 0.0% outliers | 2.83 | 12.38 | 25.77 | 13.31 | 15.97 | 28.32 |
+| clock, encode against a copy, 1.0% outliers | 2.81 | 14.51 | 49.97 | 13.24 | 17.75 | 46.81 |
+| clock, encode against a copy, 5.0% outliers | 2.81 | 14.44 | 55.19 | 13.28 | 17.82 | 52.27 |
 
-At 1% the 7-bit column is 7.8 times smaller than the dense array, where it saved nothing before, and the clock 15 times against 2.4. Encoding takes about twice as long on clean data, and up to three times as long with outliers, because each block is tried with patches in both forms.
+At 1% the 7-bit column is 7.8 times smaller than the dense array, where it saved nothing before, and the clock 15 times against 2.4. Encoding takes about twice as long on clean data, and up to four times as long with outliers, because each block is tried with patches in both forms.
 
 ### 4. Differences above the smallest difference
 
