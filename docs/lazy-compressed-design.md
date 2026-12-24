@@ -378,7 +378,7 @@ All numbers below come from `uv run python -m prototypes.lazy.programs.tabular_b
 
 ## Native measurements: bitpacked integers and ALP spike (#597)
 
-All numbers below come from `prototypes/lazy/programs/bitpacked_bench.py` and `prototypes/lazy/programs/alp_spike.py` at `N = 16,000,000` (best of 5 rounds) on the same two native hosts:
+The numbers of the ALP spike below come from `prototypes/lazy/programs/alp_spike.py` at `N = 16,000,000` (best of 5 rounds) on the same two native hosts:
 
 - **ARM64:** Apple M1 Pro, Python 3.13.12, NumPy 2.5.5 (`hotkernels`: 112 of 112 hooks).
 - **x86-64:** Intel Core i5-14600KF pinned to one P-core (`taskset -c 0`) for single-core runs and `taskset -c 0-3` for 4-thread ALP runs, Python 3.14.10 (`hotkernels`: 106 of 106 hooks).
@@ -414,14 +414,14 @@ All four datasets round-trip bit-exactly (`roundtrip_bit_exact=True`), including
 - **Adaptive encoding and floats:** BtrBlocks [[4]](#ref-4) uses cheap sampling to pick lightweight encodings (dictionary, RLE, FOR) without compressing full columns blindly. ALP [[2]](#ref-2) encodes decimal-rounded IEEE-754 floats as bitpacked integers plus sparse exceptions.
 - **NumPy and Polars:** NumPy [[3]](#ref-3) fixes `ndarray` storage to strided dense bytes, which is why `hotkernels.install()` cannot change buffer layouts. Polars uses Arrow bitpacked masks and already beats dense byte masks on sparse `filter` ([polars-design.md](polars-design.md)).
 
-What carries over to `prototypes/lazy/` is the set of lightweight, SIMD-friendly layouts: 1-bit masks, zero-byte descriptors, Arrow-compatible RLE `run_ends`, 1,024-element L1-resident blocks, and O(1) prefix sampling. What does not carry over is database engines' tolerance for non-associative float sums or opaque storage formats: `LazyArray` must preserve NumPy's bit-exact IEEE-754 results at `.gather()` and keep the dense path unchanged.
+What carries over to `prototypes/lazy/` is the set of lightweight, SIMD-friendly layouts: 1-bit masks, zero-byte descriptors, Arrow-compatible RLE `run_ends`, 1,024-element L1-resident blocks, and sampling in O(1). What does not carry over is database engines' tolerance for non-associative float sums or opaque storage formats: `LazyArray` must preserve NumPy's bit-exact IEEE-754 results at `.gather()` and keep the dense path unchanged.
 
 ## References
 
-1. <a id="ref-1"></a>Azim Afroozeh, Peter Boncz. 2023. The FastLanes Compression Layout: Decoding > 100 Billion Integers per Second with Scalar Code. *Proceedings of the VLDB Endowment*, 16(9), 2132–2144. <https://doi.org/10.14778/3598581.3598587>. Defines the 1,024-element transposed block layout that `BITPACKED_INT` adopts for L1-resident SIMD unpacking.
+1. <a id="ref-1"></a>Azim Afroozeh, Peter Boncz. 2023. The FastLanes Compression Layout: Decoding > 100 Billion Integers per Second with Scalar Code. *Proceedings of the VLDB Endowment*, 16(9), 2132–2144. <https://doi.org/10.14778/3598581.3598587>. Defines the block of 1,024 values that `BITPACKED_INT` takes, small enough to unpack in the L1 cache. Its permuted order is not used.
 2. <a id="ref-2"></a>Azim Afroozeh, Leonardo X. Kuffo, Peter Boncz. 2023. ALP: Adaptive Lossless floating-Point Compression. *Proceedings of the ACM on Management of Data*, 1(4), 1–26. <https://doi.org/10.1145/3626717>. Defines the decimal-rounded integer plus exception encoding tested in the `ALP_FLOAT` spike.
 3. <a id="ref-3"></a>Charles R. Harris, K. Jarrod Millman, Stéfan J. van der Walt, Ralf Gommers, Pauli Virtanen, David Cournapeau et al. 2020. Array programming with NumPy. *Nature*, 585(7825), 357–362. <https://doi.org/10.1038/s41586-020-2649-2>. Defines the strided `ndarray` model and evaluation semantics that `.gather()` matches bit for bit.
-4. <a id="ref-4"></a>Maximilian Kuschewski, David Sauerwein, Adnan Alhomssi, Viktor Leis. 2023. BtrBlocks: Efficient Columnar Compression for Data Lakes. *Proceedings of the ACM on Management of Data*, 1(2), 1–26. <https://doi.org/10.1145/3589263>. Motivates fast prefix sampling before choosing a lightweight columnar encoding.
+4. <a id="ref-4"></a>Maximilian Kuschewski, David Sauerwein, Adnan Alhomssi, Viktor Leis. 2023. BtrBlocks: Efficient Columnar Compression for Data Lakes. *Proceedings of the ACM on Management of Data*, 1(2), 1–26. <https://doi.org/10.1145/3589263>. Motivates sampling before choosing a lightweight columnar encoding.
 5. <a id="ref-5"></a>Daniel Abadi, Samuel Madden, Miguel Ferreira. 2006. Integrating compression and execution in column-oriented database systems. *Proceedings of the 2006 ACM SIGMOD international conference on Management of data*, 671–682. <https://doi.org/10.1145/1142473.1142548>. Introduces direct compressed-domain execution over dictionary and RLE columns.
 6. <a id="ref-6"></a>M. Zukowski, S. Heman, N. Nes, P. Boncz. 2006. Super-Scalar RAM-CPU Cache Compression. *22nd International Conference on Data Engineering (ICDE'06)*, 59. <https://doi.org/10.1109/icde.2006.150>. Introduces PFOR and PFOR-DELTA patched frame-of-reference compression for RAM-bandwidth-bound scans.
 7. <a id="ref-7"></a>Yinan Li, Jignesh M. Patel. 2013. BitWeaving. *Proceedings of the 2013 ACM SIGMOD International Conference on Management of Data*, 289–300. <https://doi.org/10.1145/2463676.2465322>. Demonstrates word-parallel predicate evaluation directly on bit-packed vectors.

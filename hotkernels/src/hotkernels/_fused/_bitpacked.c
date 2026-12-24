@@ -218,7 +218,8 @@ compare_block(const bp_col *c, size_t b, int op, int64_t scalar, uint64_t inv, u
 }
 
 /* First index of `value`, which block b holds. Padding lies behind every value of the block, so
- * it is never found first. */
+ * it is never found first. A column that was packed while another thread wrote to its array may
+ * not hold the value; then the answer is wrong, as the column is, but nothing else is read. */
 static int64_t
 locate(const bp_col *c, size_t b, int64_t value)
 {
@@ -226,8 +227,9 @@ locate(const bp_col *c, size_t b, int64_t value)
     size_t i = 0;
     if (c->mins[b] != c->maxs[b]) {
         compare_block(c, b, BP_EQ, value, 0, words);
-        while (words[i] == 0) i++;
-        i = i * 64 + (size_t)__builtin_ctzll(words[i]);
+        size_t last = bp256_groups(block_len(c->n, b)) * 4 - 1;
+        while (i < last && words[i] == 0) i++;
+        i = words[i] ? i * 64 + (size_t)__builtin_ctzll(words[i]) : 0;
     }
     return (int64_t)(b * BP_BLOCK_SIZE + i);
 }

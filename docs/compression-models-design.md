@@ -74,7 +74,7 @@ Blocks stay at 1,024 values with one base and one width `w`. What changes is whe
 
 Example: at `w = 12`, `T` is 16 and `L` is 16. Value 300 of a block is value 44 of group 1, so row 2 and lane 12. Its field starts at bit 24 of that lane, which is bit 8 of word 1, and its last four bits are in word 2.
 
-One row costs one or two shifts, an OR and an AND, the same for all lanes, and rows come out in the order of the array. That order is the difference from FastLanes [[1]](#ref-1). Its layout permutes the values so that differences decode in parallel. Here the order is needed: `argmax` returns the first of equal values, and a mask has one bit for each position. The compiler generates the code for each width from one template. At widths 8, 16 and 32 the residuals are a plain array of that type.
+One row costs one or two shifts, an OR and an AND, the same for all lanes, and rows come out in the order of the array. That order is the difference from FastLanes [[1]](#ref-1). Its layout permutes the values so that differences decode in parallel. Here the order is needed: `argmax` returns the first of equal values, and a mask has one bit for each position. The compiler generates the code for each width up to 32 from one template. Wider fields share one loop whose shifts are set at run time. At widths 8, 16 and 32 the residuals are a plain array of that type.
 
 Each block also stores its true minimum and maximum. They decide most blocks of a comparison without reading the payload, and they name the block that holds `argmin` or `argmax`, so only that block is read. This costs 16 bytes for 1,024 values.
 
@@ -108,7 +108,7 @@ Through the lazy layer, with the Python call included (`prototypes/lazy/programs
 
 `sum` and comparisons now beat the dense array at every width measured, on both machines. What a user must know:
 
-- **Decoding at widths 8 to 16 costs up to 1.2 times what it did on ARM64,** and `clip`, which decodes, up to 1.1 times. Widths that had no SIMD code gain a factor of 2.6 to 5 there.
+- **Decoding at widths 8 and 16, which had SIMD code before, costs up to 1.2 times what it did on ARM64,** and `clip`, which decodes, up to 1.1 times. Widths that had no SIMD code gain a factor of 2.6 to 5 there.
 - **`clip` and `searchsorted` stay slower than on the dense array.** `clip` writes a dense result, so memory limits it.
 - **Reading single values at random positions** costs 1.1 to 1.7 times what it did in the C prototype, because a field can lie in two words 32 bytes apart. The lazy layer has no such operation today.
 
@@ -160,6 +160,8 @@ Example: `[100, 110, 121, 130]` is stored as the first value 100, the smallest d
 | stride that drifts by ± 2 | 6.7 | **3.2** | 13.2 |
 | git commit times | **18.7** | 19.7 | 19.2 |
 | line offsets in CPython's sources | **7.3** | 8.2 | 11.3 |
+
+The sizes come from the prototype. The header that was built is larger, and adds 0.2 bits for each value to the first column.
 
 Gorilla [[5]](#ref-5) stores most timestamps in one bit with second differences. It uses codes of variable length, which a fixed width cannot do, and decodes one value at a time.
 
