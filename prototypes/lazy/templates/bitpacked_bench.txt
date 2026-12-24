@@ -2,5 +2,5 @@ Bitpacked int64 benchmark ({{ arch }}, {{ python }}, NumPy {{ numpy_version }}, 
 Sizes: {{ sizes | join(", ") }} | Widths: {{ widths | join(", ") }}
 
 {% for row in rows %}
-  {{ "{:<30}".format(row.label) }}  np={{ "{:8.3f}".format(row.numpy_ms) }} ms  hk={{ "{:8.3f}".format(row.hk_ms) }} ms  bp={{ "{:8.3f}".format(row.bp_ms) }} ms  vs_hk={{ "{:6.2f}".format(row.speedup_vs_hk) }}x  vs_np={{ "{:6.2f}".format(row.speedup_vs_np) }}x  ratio={{ "{:4.1f}".format(row.ratio) }}x
+  {{ "{:<30}".format(row.label) }}  np={{ "{:8.3f}".format(row.numpy_ms) }} ms  hk={{ "{:8.3f}".format(row.hk_ms) }} ms  bp={{ "{:8.3f}".format(row.bp_ms) }} ms  vs_hk={{ "{:6.2f}".format(row.speedup_vs_hk) }}x  vs_np={{ "{:6.2f}".format(row.speedup_vs_np) }}x  ratio={{ "{:5.2f}".format(row.ratio) }}x
 {% endfor %}

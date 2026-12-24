@@ -126,18 +126,32 @@ median_of_nine(const int64_t *v, size_t n)
     return s[4];
 }
 
+/* The bit lengths seen in a sample, the longest first, and 0 at the end. */
+static unsigned
+lengths_seen(const uint32_t *seen, uint8_t *lengths)
+{
+    unsigned found = 0;
+    for (unsigned length = 64; length > 0; length--) {
+        lengths[found] = (uint8_t)length;
+        found += seen[length] != 0;
+    }
+    lengths[found] = 0;
+    return found + 1;
+}
+
 /* A window for `count` values, of which the n at v decide it (DELTA has one less than the block),
- * with patches outside it. `clean` is the window without patches, returned unless the patched one
- * is smaller by the part the format asks for.
+ * with patches outside it. `clean` is the window without patches. It is returned unless the
+ * patched one is smaller by the part the format asks for, and takes no more than `most` bytes.
  *
  * The values are sorted by their distance from a pivot, counted by bit length on each side of it.
  * Every pair of a length below and a length above is a window, and its cost is known from the
  * counts. The best pair is then made exact: its base becomes the smallest value inside. */
 static window
-patched_window(const int64_t *v, size_t n, size_t count, int64_t min, int64_t max, window clean)
+patched_window(const int64_t *v, size_t n, size_t count, int64_t min, int64_t max, window clean, size_t most)
 {
     if (n < PATCH_MIN_VALUES || clean.width < 2) return clean;
-    size_t limit = clean.bytes - clean.bytes / PATCH_SAVES_PART, best = limit;
+    size_t limit = clean.bytes - clean.bytes / PATCH_SAVES_PART, allowed = n / PATCH_MOST_PART;
+    if (most < limit) limit = most;
     size_t step = n < BP_BLOCK_SIZE - 1 ? 1 : PATCH_SAMPLE_STEP;
     int64_t pivot = median_of_nine(v, n);
     uint32_t seen[2][65] = { { 0 } };   /* [below the pivot][bit length of the distance] */
@@ -145,25 +159,21 @@ patched_window(const int64_t *v, size_t n, size_t count, int64_t min, int64_t ma
         uint64_t below = v[i] < pivot, away = (uint64_t)v[i] - (uint64_t)pivot;
         seen[below][bit_length((away ^ -below) + below)]++;
     }
-    unsigned full_down = bit_length((uint64_t)pivot - (uint64_t)min), full_up = bit_length((uint64_t)max - (uint64_t)pivot);
-    unsigned down = 0, up = 0;
-    size_t cut_up = 0;
-    int found = 0;
-    for (unsigned u = full_up;; cut_up += seen[0][u--]) {
-        size_t cut_down = 0;
-        for (unsigned d = full_down;; cut_down += seen[1][d--]) {
-            unsigned wide = u > d ? u : d, near = u > d ? u - d : d - u;
+    /* Only a length that occurs can end the best window, and there are few of those. */
+    uint8_t ups[65], downs[65];
+    unsigned nups = lengths_seen(seen[0], ups), ndowns = lengths_seen(seen[1], downs), down = 0, up = 0;
+    size_t cut_up = 0, best = limit + 1;
+    for (unsigned i = 0; i < nups && cut_up <= allowed; cut_up += seen[0][ups[i++]] * step) {
+        size_t cut = cut_up;
+        for (unsigned j = 0; j < ndowns && cut <= allowed; cut += seen[1][downs[j++]] * step) {
+            unsigned u = ups[i], d = downs[j], wide = u > d ? u : d, near = u > d ? u - d : d - u;
             /* Two sides of about the same length together need one bit more than either. */
             unsigned width = wide + (u > 0 && d > 0 && near < 2);
-            size_t bytes = window_bytes(count, width < 64 ? width : 64, (cut_up + cut_down) * step);
-            if (bytes < best && (cut_up + cut_down) * step <= n / PATCH_MOST_PART) {
-                best = bytes; down = d; up = u; found = 1;
-            }
-            if (d == 0) break;
+            size_t bytes = window_bytes(count, width < 64 ? width : 64, cut);
+            if (bytes < best) { best = bytes; down = d; up = u; }
         }
-        if (u == 0) break;
     }
-    if (!found) return clean;
+    if (best > limit) return clean;
 
     uint64_t low = bp256_mask(down), high = bp256_mask(up);
     uint64_t low_room = (uint64_t)pivot - (uint64_t)min, high_room = (uint64_t)max - (uint64_t)pivot;
@@ -175,25 +185,26 @@ patched_window(const int64_t *v, size_t n, size_t count, int64_t min, int64_t ma
     w.patches = PICK(count_outside)(v, n, w.base, bp256_mask(w.width));
     w.bytes = window_bytes(count, w.width, w.patches);
 
-    if (down == full_down) {
+    if (lo == min) {
         /* Nothing is left out below, so the base is the minimum, and a width that leaves out more
          * above may be better than any the pivot could show. */
         uint32_t lengths[65] = { 0 };
         for (size_t i = 0; i < n; i += step) lengths[bit_length((uint64_t)v[i] - (uint64_t)min)]++;
         size_t cut = 0, least = w.bytes;
-        unsigned width = clean.width, pick = clean.width;
-        for (; width > 0; width--) {
+        unsigned pick = clean.width;
+        for (unsigned width = clean.width; width > 0; width--) {
             cut += lengths[width] * step;
+            if (cut > allowed) break;
             size_t bytes = window_bytes(count, width - 1, cut);
-            if (bytes < least && cut <= n / PATCH_MOST_PART) { least = bytes; pick = width - 1; }
+            if (bytes < least) { least = bytes; pick = width - 1; }
         }
         if (pick < clean.width) {
             window one = { min, pick, PICK(count_outside)(v, n, min, bp256_mask(pick)), 0 };
             one.bytes = window_bytes(count, pick, one.patches);
-            if (one.bytes < w.bytes && one.patches <= n / PATCH_MOST_PART) w = one;
+            if (one.bytes < w.bytes && one.patches <= allowed) w = one;
         }
     }
-    return w.bytes <= limit && w.patches <= n / PATCH_MOST_PART ? w : clean;
+    return w.bytes <= limit && w.patches <= allowed ? w : clean;
 }
 
 DEF_VEC(void, differences, (const int64_t *restrict x, size_t n, int64_t *restrict d), {
@@ -209,16 +220,17 @@ choose(const int64_t *x, size_t count, const block_stats *s, int mode, int *chos
     plain.bytes = window_bytes(count, plain.width, 0);
     delta.bytes = window_bytes(count, delta.width, 0);
     *chosen = BP_MODE_FOR;
-    if (mode != BP_MODE_DELTA) plain = patched_window(x, count, count, s->min, s->max, plain);
+    if (mode != BP_MODE_DELTA) plain = patched_window(x, count, count, s->min, s->max, plain, SIZE_MAX);
     if (mode == BP_MODE_FOR || (mode == BP_MODE_AUTO && plain.width == 0)) return plain;
+    /* What differences may take at most to be worth their slower scan. */
+    size_t most = SIZE_MAX, margin = bp256_block_bytes(count, DELTA_SAVES_SORTED);
+    if (mode == BP_MODE_AUTO) {
+        most = s->falls ? plain.bytes / DELTA_SHRINKS_UNSORTED : plain.bytes > margin ? plain.bytes - margin : 0;
+    }
     int64_t d[BP_BLOCK_SIZE];
     PICK(differences)(x, count, d);
-    delta = patched_window(d, count - 1, count, s->dmin, s->dmax, delta);
-    if (mode == BP_MODE_AUTO) {
-        int worth = s->falls ? delta.bytes * DELTA_SHRINKS_UNSORTED <= plain.bytes
-                             : delta.bytes + bp256_block_bytes(count, DELTA_SAVES_SORTED) <= plain.bytes;
-        if (!worth) return plain;
-    }
+    delta = patched_window(d, count - 1, count, s->dmin, s->dmax, delta, most);
+    if (delta.bytes > most) return plain;
     *chosen = BP_MODE_DELTA;
     return delta;
 }
