@@ -247,6 +247,26 @@ def test_shared_paths_enable_both_scopes(
             },
         ),
         (
+            ["hotkernels/src/hotkernels/_fused/_dict_rle.c"],
+            {
+                "tests": "true",
+                "package_tests": "true",
+                "lazy_tests": "true",
+                "numpy_range": "true",
+                "judge_kernels": "false",
+            },
+        ),
+        (
+            ["hotkernels/src/hotkernels/lazy/fuse.py"],
+            {
+                "tests": "true",
+                "package_tests": "true",
+                "lazy_tests": "true",
+                "numpy_range": "true",
+                "judge_kernels": "false",
+            },
+        ),
+        (
             ["kernels/argmax_f64/x86_64/kernel.s", "tests/test_lazy_laws.py"],
             {
                 "tests": "true",
@@ -262,7 +282,7 @@ def test_mixed_paths_enable_both_scopes(
     paths: list[str],
     expected: dict[str, str],
 ) -> None:
-    """Mixed PRs touching both package/kernel and lazy files enable both test scopes.
+    """Changes to package and lazy files, or to the lazy files in the package, enable both scopes.
 
     Args:
         paths: List of changed paths spanning package/kernel and lazy directories.

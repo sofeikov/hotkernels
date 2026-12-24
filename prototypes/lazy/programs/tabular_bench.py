@@ -121,7 +121,7 @@ def _run_all(n: int, rounds: int) -> list[BenchRow]:
     store_codes = rng.integers(0, 200, size=n, dtype=np.uint8)
     store_dense = store_pal[store_codes]
 
-    # `quantity`: 9 values (-1..7), small palette |D| <= 16 register accumulator path.
+    # `quantity`: 9 values (-1..7), a palette small enough to sum in one byte-shuffle pass.
     qty_pal = np.arange(-1, 8, dtype=np.int64)
     qty_codes = rng.integers(0, 9, size=n, dtype=np.uint8)
     qty_dense = qty_pal[qty_codes]

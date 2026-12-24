@@ -109,7 +109,7 @@ def test_dictionary_unused_slot_warning_safety(comp_on):
 
 
 def test_dictionary_int_sum_and_f64_fallback(comp_on):
-    """Integer `sum` uses register accumulators / cached counts; float64 falls back to NumPy pairwise sum."""
+    """Integer `sum` is one byte-shuffle pass or uses cached counts; float64 falls back to NumPy pairwise sum."""
     rng = numpy.random.default_rng(SEED)
     i_pal = numpy.array([-10, 0, 5, 100, 3, -7], dtype=numpy.int64)
     i_codes = rng.integers(0, i_pal.size, size=N, dtype=numpy.uint8)

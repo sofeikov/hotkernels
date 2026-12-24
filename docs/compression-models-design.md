@@ -35,7 +35,7 @@ A comparison or `isin` on a dictionary array first computes the answer for each 
 - **Contiguous answers.** If the palette entries that match are one run `lo..hi`, a code matches when `code - lo <= hi - lo`, unsigned. Every ordered comparison on a sorted palette is this case.
 - **Any other set, `uint8` codes.** The 256 answers are a 32-byte bit set. A byte shuffle fetches the byte `code >> 3`, and a second one the bit `code & 7`.
 - **Any other set, `uint16` codes.** The same on a larger table: a gather on x86-64, a table lookup of up to 1,024 entries on ARM64. Larger dictionaries keep a scalar loop on ARM64.
-- **Small integer sums.** When the palette has at most 16 entries and spans at most 255, `sum = n * min + sum(table[code])` is a byte shuffle and a byte sum. In every other case the counts of the codes are computed once and kept, so that a repeated sum costs O(`|D|`).
+- **Small integer sums.** When the codes are `uint8` and the palette is `int64`, has at most 16 entries and spans at most 255, `sum = n * min + sum(table[code])` is a byte shuffle and a byte sum. In every other case the counts of the codes are computed once and kept, so that a repeated sum costs O(`|D|`).
 
 The kernel that is replaced also read 256 palette entries whatever the palette's length, past the end of a shorter one. The new one takes the length.
 
