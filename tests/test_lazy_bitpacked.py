@@ -329,6 +329,20 @@ def test_input_written_while_it_is_packed(share: float) -> None:
         writer.join()
 
 
+def test_extreme_that_was_lost_while_packing() -> None:
+    """An index stays inside the array when the header's minimum is no longer among the packed values."""
+    for n in (63, 65, 1030, 4 * 1024 + 300):
+        columns = []
+        for lowest in (-1, n // 1024 * 1024):
+            values = np.full(n, 6)
+            values[lowest] = 5
+            columns.append(encode_bitpacked_int(values, mode="for", max_bit_width=64)._node.value)
+        header, other = columns
+        # Together every residual of the last block is 1, a value of 6, and only its padding is 0.
+        torn = [header.payload | other.payload, *header.buffers[1:], n]
+        assert 0 <= fuse._fused.bitpacked_argmin_i64(*torn) < n
+
+
 def test_late_ticks_are_patches() -> None:
     """A clock that drops some ticks keeps the width of its jitter, and stays searchable."""
     rng = np.random.default_rng(6551)
