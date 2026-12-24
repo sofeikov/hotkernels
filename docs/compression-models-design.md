@@ -227,7 +227,28 @@ Example: `np.array([5, 7, 6], dtype=np.uint32)` has base 5 and the residuals `[0
 
 The dense array moves half the bytes, so there is less to win:
 
-@@I32@@
+| 16,000,000 `int32`, ms | times smaller | ARM64 NumPy | packed | x86-64 NumPy | packed |
+|---|---:|---:|---:|---:|---:|
+| sum, `w = 4` | 7.3 | 3.15 | 0.23 | 4.46 | 0.14 |
+| sum, `w = 8` | 3.8 | 3.15 | 0.32 | 4.53 | 0.19 |
+| sum, `w = 12` | 2.6 | 3.15 | 0.55 | 4.56 | 0.58 |
+| sum, `w = 16` | 1.9 | 3.16 | 0.60 | 4.56 | 0.88 |
+| sum, `w = 20` | 1.6 | 3.15 | 1.11 | 4.62 | 1.51 |
+| sum, `w = 24` | 1.3 | 3.16 | 1.01 | 4.60 | 1.80 |
+| `x > c`, counted, `w = 4` | 7.3 | 1.68 | 0.56 | 3.82 | 0.28 |
+| `x > c`, counted, `w = 8` | 3.8 | 1.68 | 0.50 | 3.84 | 0.34 |
+| `x > c`, counted, `w = 12` | 2.6 | 1.68 | 0.96 | 3.81 | 0.75 |
+| `x > c`, counted, `w = 16` | 1.9 | 1.68 | 0.74 | 3.81 | 1.05 |
+| `x > c`, counted, `w = 20` | 1.6 | 1.68 | 1.71 | 3.86 | 1.64 |
+| `x > c`, counted, `w = 24` | 1.3 | 1.68 | 1.64 | 3.82 | 1.95 |
+| `argmax`, `w = 8` | 3.8 | 1.14 | 0.04 | 2.63 | 0.02 |
+| `argmax`, `w = 16` | 1.9 | 1.14 | 0.04 | 2.65 | 0.02 |
+| decode, against a copy, `w = 8` | 3.8 | 1.39 | 3.68 | 7.05 | 4.29 |
+| decode, against a copy, `w = 16` | 1.9 | 1.39 | 3.62 | 7.05 | 5.28 |
+
+At 20 bits a comparison gains nothing on ARM64, and the column is only 1.6 times smaller. An `int32` or `uint32` array is therefore packed by default when 16 bits for each value are enough, against 24 for `int64`. Decoding is 2.6 times slower than a copy on ARM64, because a block is decoded as `int64` and then narrowed.
+
+`float32` stays dense. Its decimal form is described under [Decimal floats](#decimal-floats).
 
 ## Choosing the model for a column
 

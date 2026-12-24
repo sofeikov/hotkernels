@@ -503,6 +503,20 @@ def test_default_width_limit_depends_on_the_type() -> None:
     assert encode_bitpacked_int((arr >> 8).astype(np.int32))._node.rep == compressed.RepKind.BITPACKED_INT
 
 
+def test_needle_without_dimensions() -> None:
+    """`searchsorted` of a 0-d array gives a NumPy scalar, as it does for the dense array."""
+    arr = np.sort(np.random.default_rng(6583).integers(0, 1000, size=5000))
+    got = _g(get_lazy().searchsorted(encode_bitpacked_int(arr), np.array(50)))
+    assert type(got) is np.int64
+    assert got == np.searchsorted(arr, np.array(50))
+
+
+def test_c_long_long_is_int64() -> None:
+    """The other C type of 64 bits is packed too, or stays dense, and keeps its values."""
+    arr = (np.arange(5000) % 100).astype(np.longlong)
+    np.testing.assert_array_equal(_g(encode_bitpacked_int(arr)), arr)
+
+
 def test_unaligned_input() -> None:
     """An array at an odd address is packed like any other."""
     arr = np.random.default_rng(6582).integers(0, 1000, size=5000)

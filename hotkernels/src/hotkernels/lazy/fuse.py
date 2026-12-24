@@ -5049,7 +5049,8 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
         )
         if out is None:
             return False
-        result = np.int64(out[0]) if is_scalar else out
+        # NumPy answers a needle without dimensions with a scalar.
+        result = np.int64(out[0]) if is_scalar else out[()] if out.ndim == 0 else out
         _bm_settle(node, result, RepKind.DENSE, quiet)
         return True
 
