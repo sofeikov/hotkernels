@@ -5,6 +5,7 @@ Measures `sum`, `argmin`, `argmax`, scalar comparison to `Bitmask`, `clip`,
 copy of the dense array. Width 13 stands for the widths that are not a multiple of 4.
 Then it times `sum`, comparison, `argmax`, decoding and encoding of 7-bit values and
 of a clock, with a share of outliers.
+Last, the same scans and decoding of `int32` arrays, whose dense form is half as large.
 
 Run with:
     uv run python -m prototypes.lazy.programs.bitpacked_bench
@@ -36,6 +37,8 @@ DEFAULT_SIZES: tuple[int, ...] = (4_096, 65_536, 1_000_000, 16_000_000)
 DEFAULT_WIDTHS: tuple[int, ...] = (8, 13, 16, 20)
 DEFAULT_ROUNDS = 5
 SEARCH_NEEDLES = 10_000
+# Bit widths of the `int32` cases.
+INT32_WIDTHS: tuple[int, ...] = (4, 8, 12, 16, 20, 24)
 # Outliers: their shares of the data, and the value that stands for a missing one.
 OUTLIER_SHARES: tuple[float, ...] = (0.0, 0.001, 0.01, 0.05)
 MISSING = np.iinfo(np.int64).min
@@ -242,10 +245,43 @@ def _run_outliers(n: int, rounds: int) -> list[BenchRow]:
     return rows
 
 
+def _run_int32(n: int, widths: tuple[int, ...], rounds: int) -> list[BenchRow]:
+    """Time scans and decoding of `int32` arrays.
+
+    Args:
+        n: Element count.
+        widths: Bits of the values.
+        rounds: Timed rounds per case.
+
+    Returns:
+        Rows for each width.
+    """
+    rng = np.random.default_rng(RNG_SEED)
+    lz = get_lazy()
+    rows: list[BenchRow] = []
+    for width in widths:
+        arr = rng.integers(0, 1 << width, size=n, dtype=np.int32)
+        fuse.enable(bitmasks=True, symbolic=True, compressed_ops=True)
+        packed = encode_bitpacked_int(arr, mode="for", max_bit_width=64)
+        ratio = arr.nbytes / packed._node.value.physical_nbytes
+        fuse.disable()
+        middle = 1 << (width - 1)
+        rows.append(_bench_pair(f"int32/sum w={width}", lambda a=arr: np.sum(a),
+                                lambda b=packed: _g(lz.sum(b)), ratio, rounds))
+        rows.append(_bench_pair(f"int32/cmp w={width}", lambda a=arr, s=middle: np.count_nonzero(a > s),
+                                lambda b=packed, s=middle: _g(lz.count_nonzero(b > s)), ratio, rounds))
+        rows.append(_bench_pair(f"int32/argmax w={width}", lambda a=arr: np.argmax(a),
+                                lambda b=packed: _g(lz.argmax(b)), ratio, rounds))
+        rows.append(_bench_pair(f"int32/decode w={width}", lambda a=arr: a.copy(),
+                                lambda b=packed: b._node.value.materialize(), ratio, rounds))
+    return rows
+
+
 def main(
     sizes: str = typer.Option("16000000", help="Comma-separated element counts."),
     widths: str = typer.Option(",".join(map(str, DEFAULT_WIDTHS)), help="Comma-separated bit widths."),
     rounds: int = typer.Option(DEFAULT_ROUNDS, help="Timed rounds per case (best kept)."),
+    int32: bool = typer.Option(True, help="Also run the `int32` cases, at the largest size."),
     outliers: bool = typer.Option(True, help="Also run the cases with outliers, at the largest size."),
 ) -> None:
     """Run the bitpacked `int64` benchmark suite and render the report."""
@@ -255,6 +291,8 @@ def main(
     rows = _run_suite(size_tuple, width_tuple, rounds) if width_tuple else []
     if outliers:
         rows += _run_outliers(max(size_tuple), rounds)
+    if int32:
+        rows += _run_int32(max(size_tuple), INT32_WIDTHS, rounds)
     env = Environment(loader=FileSystemLoader(TEMPLATE_DIR), trim_blocks=True, lstrip_blocks=True)
     text = env.get_template(TEMPLATE_NAME).render(
         arch=platform.machine(),
