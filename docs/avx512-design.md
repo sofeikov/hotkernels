@@ -1,0 +1,290 @@
+# Runtime AVX-512 dispatch: design
+
+This document describes runtime dispatch to `x86-64-v4` (AVX-512) kernels inside the existing Linux `x86-64-v3` wheel for issue [#637](https://github.com/sofeikov/hotkernels/issues/637). It covers CPU capability detection, frequency-throttling guardrails, wheel packaging, `judge` support, target kernel families, and a testing model that runs zero cloud VMs and stores zero cloud credentials in CI.
+
+## Summary
+
+- **Keep the `x86-64-v3` wheel unchanged.** Prebuilt Linux x86-64 wheels stay compatible with Haswell-class CPUs and newer. `x86-64-v3` (AVX2) remains the universal fallback.
+- **Add runtime dispatch to `x86-64-v4` (AVX-512).** One shared C helper checks both CPUID bits and OS register-state saving at load time, then picks the highest safe tier.
+- **Guard against legacy Intel throttling.** Older Intel CPUs that downclock under 512-bit code stay on `HK_ISA_AVX2` by default unless overridden with `HOTKERNELS_ISA=avx512`.
+- **Target four high-payoff families.** Mask selection and indexing, bitpacked integer and `Bitmask` loops, clean-room inexact math ufuncs, and Stockham FFTs.
+- **Keep CI free of cloud infrastructure.** GitHub Actions runs static checks and scope-gated QEMU user-mode correctness tests at no extra cost. Native tuning and release benchmarks run on Terraform-managed ephemeral GCP VMs created manually with `gcloud` Application Default Credentials (ADC) and destroyed right after use.
+
+## Target ISA tiers and runtime detection
+
+The Linux x86-64 runtime selects one of three instruction-set tiers:
+
+| Tier | Baseline instructions | Optional extension | Purpose |
+|---|---|---|---|
+| `HK_ISA_AVX2` | `avx`, `avx2`, `fma`, `bmi1`, `bmi2`, `abm`/`lzcnt`, `movbe`, `popcnt` (`x86-64-v3`) | None | Universal fallback, unchanged from [x86-64-design.md](x86-64-design.md) |
+| `HK_ISA_AVX512` | `HK_ISA_AVX2` plus `avx512f`, `avx512cd`, `avx512bw`, `avx512dq`, `avx512vl` (`x86-64-v4`) | None | 512-bit masks, math ufuncs, FFTs, bitpacked/bitmask loops |
+| `HK_ISA_AVX512_VBMI2` | `HK_ISA_AVX512` | `avx512vbmi2` | Byte and 16-bit compress (`vpcompressb`, `vpcompressw`) for `compress_u8` and `compress_i16` |
+
+### Shared capability helper
+
+One C helper, `hk_x86_caps()`, runs once when `_binding` or `_fused` loads. It replaces separate `__builtin_cpu_supports` checks in `_bitmask.c` and `_bp256.c` so every module obeys the same tier and override rules.
+
+`hk_x86_caps()` enables `HK_ISA_AVX512` only when all three checks pass:
+
+1. `CPUID(eax=1)`: `ECX` bit 27 (`OSXSAVE`) is set. This confirms the OS allows `XGETBV`.
+2. `XGETBV(ecx=0)`: `(eax & 0xE6) == 0xE6`. Bits 1 (`XMM`), 2 (`YMM`), 5 (`opmask k0..k7`), 6 (`ZMM_Hi256`), and 7 (`Hi16_ZMM`) must all be set so the OS saves and restores all AVX-512 state across context switches.
+3. `CPUID(eax=7, ecx=0)`: `EBX` bits 16 (`AVX512F`), 17 (`AVX512DQ`), 28 (`AVX512CD`), 30 (`AVX512BW`), and 31 (`AVX512VL`) are all set. If `ECX` bit 6 (`AVX512VBMI2`) is also set, the helper upgrades the tier to `HK_ISA_AVX512_VBMI2`.
+
+Concrete example: an Intel Core i5-14600KF fails `CPUID(7, 0).EBX` bit 16 and stays on `HK_ISA_AVX2`. An AMD EPYC Turin (Zen 5) or Intel Xeon Emerald Rapids passes all `v4` bits, `AVX512VBMI2`, and `XGETBV(0) & 0xE6 == 0xE6`, so it selects `HK_ISA_AVX512_VBMI2`.
+
+### Frequency-throttling guardrails on older Intel cores
+
+Older Intel microarchitectures lower core clock frequencies during heavy 512-bit execution. A short burst of AVX-512 code can slow nearby scalar or AVX2 code on the same core, which can negate the SIMD speedup in real Python programs.
+
+AMD Zen 4/5 and Intel Sapphire Rapids and newer have minimal or zero 512-bit frequency drop. The default `auto` policy therefore applies a microarchitecture check inside `hk_x86_caps()`:
+
+| Vendor | Default-enabled for AVX-512 | Kept on `HK_ISA_AVX2` by default |
+|---|---|---|
+| AMD (`AuthenticAMD`) | Family `>= 0x19` (Zen 4, Zen 5, and newer) | Older families (no AVX-512 hardware anyway) |
+| Intel (`GenuineIntel`) | Family `0x06` server/client models from Sapphire Rapids onward (`0x8F`, `0xCF`, `0xAD`, `0xAE`, and newer verified models) | Skylake-X / Cascade Lake / Cooper Lake (`0x55`), Cannon Lake (`0x66`), Ice Lake (`0x6A`, `0x6C`, `0x7D`, `0x7E`), Tiger Lake (`0x8C`, `0x8D`), Rocket Lake (`0xA7`) |
+
+When the guardrail keeps a capable CPU on `HK_ISA_AVX2`, `hotkernels.report()` prints the reason in its header.
+
+### Manual override (`HOTKERNELS_ISA`)
+
+The environment variable `HOTKERNELS_ISA` overrides the automatic choice when the process loads the extension:
+
+- `auto` (default): select the highest tier that passes hardware, OS, and throttling checks.
+- `avx2`: force `HK_ISA_AVX2` even on an AVX-512 CPU.
+- `avx512`: force `HK_ISA_AVX512` (or `HK_ISA_AVX512_VBMI2` if present) on any CPU that passes hardware and OS checks, bypassing the Intel throttling list.
+
+Concrete example: on a single Zen 5 or Emerald Rapids VM, running `HOTKERNELS_ISA=avx2 uv run delivery check` followed by `HOTKERNELS_ISA=avx512 uv run delivery check` verifies both code paths on the same machine.
+
+## Packaging, symbol naming, and dispatch inside the `x86-64-v3` wheel
+
+### Compiler flags stay at `x86-64-v3`
+
+The wheel build in `hotkernels/pyproject.toml` and `hotkernels/meson.options` keeps `-Dkernel_cpu=x86-64-v3`. Never pass `-mavx512f` globally to `clang`. A global flag would let the auto-vectorizer emit AVX-512 instructions inside shared startup code, hook wrappers, or fallback paths, which would crash with `SIGILL` on AVX2-only hosts.
+
+Only two kinds of code may contain AVX-512 instructions:
+
+1. Hand-written assembly files under `kernels/<name>/x86_64_avx512/kernel.s`.
+2. Explicitly marked C functions using `__attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,bmi2,popcnt")))`.
+
+### Directory layout and symbol renaming
+
+Each AVX-512 kernel sits beside its AVX2 counterpart:
+
+- `kernels/<name>/x86_64_avx512/kernel.s`
+- `kernels/<name>/x86_64_avx512/attempts.md`
+
+Inside `kernels/<name>/x86_64_avx512/kernel.s`, the exported symbol stays `<name>`. This lets `judge` compile, lint, check, and benchmark the variant with the existing `spec.py` and harness unchanged.
+
+When `hotkernels/tools/generate.py` builds the `x86_64` kernel set (both for checkout builds and `meson dist` source distributions):
+
+1. It scans every kernel directory for `x86_64_avx512/kernel.s`.
+2. It copies the source to `sources/<name>_avx512.s` and renames its single exported symbol from `<name>` to `<name>_avx512` (see [Open issues](#open-issues) item 5 for rename mechanics).
+3. It emits the prototype for `<name>_avx512` in `kernels.h`.
+4. It records `"avx512": true` (and optional `"avx512_requires": ["avx512vbmi2"]` when the spec declares that extension) in `kernels.json`.
+
+Concrete example: `kernels/compress_f32/x86_64_avx512/kernel.s` exports `compress_f32` for `judge`, and `generate.py` packages it into `_binding` as `compress_f32_avx512` alongside `compress_f32` from `x86_64/kernel.s`.
+
+`generate.py`'s `write-fused` command applies the same step to `FUSED_INEXACT_MATH_KERNELS`. L1-tiled fused math expressions in `hotkernels._fused` then pick up AVX-512 math kernels automatically.
+
+### Runtime dispatch in `_binding`
+
+`_binding` holds a generated dispatch table of function pointers (`hk_fn_<name>`), one per kernel that has an `x86_64_avx512` variant. `PyInit__binding` populates every pointer once from `hk_x86_caps()` and `HOTKERNELS_ISA`:
+
+- Each pointer resolves to `<name>_avx512` when the active tier satisfies that kernel's requirements.
+- Otherwise it resolves to `<name>` (the `x86-64-v3` implementation).
+
+Hooks call through the resolved pointer. Where a hook already binds a function pointer at `apply()` time, it stores the resolved target directly and avoids even an indirect call.
+
+`hotkernels/src/hotkernels/report.py` and `hotkernels/src/hotkernels/templates/report.txt.j2` add the active x86-64 ISA tier to the report header, for example `x86-64-v4 (AVX-512)` or `x86-64-v3 (AVX2)`, along with any throttling-guardrail note or `HOTKERNELS_ISA` override.
+
+### Function multiversioning in `_fused`
+
+The C kernels in `hotkernels/src/hotkernels/_fused/_bitmask.c`, `_bp256_simd.h`, `_bp256.c`, and `_bitpacked.c` already separate `plain` and `avx2` code paths using target attributes. Each file gains a third implementation marked with:
+
+```c
+__attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,bmi2,popcnt")))
+```
+
+`bm_has_avx2_popcnt()` and `bp256_have_simd()` switch to the shared `hk_x86_caps()` helper. One capability check and one `HOTKERNELS_ISA` setting then govern `_binding` and `_fused` together.
+
+Concrete example: setting `HOTKERNELS_ISA=avx2` forces both `np.compress` in `_binding` and bitpacked comparisons in `_bitpacked.c` onto their AVX2 paths.
+
+## Changes to the `judge`
+
+The `judge` needs four small extensions to check and compare `x86_64_avx512` kernels without changing existing `x86_64` workflows:
+
+1. **Variant selection (`judge/spec.py`, `judge/build.py`, `judge/check.py`, `judge/cli.py`).** Add `X86_64_AVX512 = "x86_64_avx512"` and an `--arch x86_64_avx512` option on `judge check`, `judge compare`, and `judge run`. Default stays `x86_64`.
+2. **Static-only checking (`judge check --arch x86_64_avx512 --static-only`).** Run lint, GNU `as` ISA-level validation, symbol checks, ELF checks, and stack-probe checks without executing the binary. Any Linux x86-64 machine—including `ubuntu-latest` CI and the i5-14600KF—can run this check in seconds.
+3. **Cross-tier comparison (`judge compare --arch x86_64_avx512 --against x86_64`).** Allow comparing the AVX-512 variant directly against the shipped `x86_64` (AVX2) kernel in addition to `--against HEAD`. A new AVX-512 kernel ships only when it reports `significantly faster` (95% CI above 1.0 and at least `1.02x` overall) over AVX2 on native hardware.
+4. **Assembler ISA-level flag (`judge/build.py`).** Add `_X86_64_AVX512_LEVEL_FLAG`:
+
+```text
+-march=generic64+sse3+ssse3+sse4.1+sse4.2+popcnt+cx16+lahf_sahf+avx+avx2+bmi+bmi2+f16c+fma+lzcnt+movbe+avx512f+avx512cd+avx512bw+avx512dq+avx512vl+nommx+no87
+```
+
+Specs that require `avx512vbmi2` append `+avx512vbmi2` to the assembler check. As on `x86_64`, GNU `as` refuses any instruction outside the declared level.
+
+### Calling-convention wrapper (`judge/c/abi_x86_64.s`)
+
+Under the System V x86-64 ABI, `zmm0..zmm31` and `k0..k7` are caller-saved. The existing wrapper checks `XGETBV(ecx=1)` bit 2 (`0x4`, `AVX` YMM upper bits) to verify that the kernel ran `vzeroupper` before returning.
+
+For AVX-512, update that test from `test r10d, 0x4` to `test r10d, 0x44` (`AVX` bit 2 and `ZMM_Hi256` bit 6). Any kernel that uses `zmm0..zmm15` must clear upper halves with `vzeroupper`. Bits 5 (`opmask`) and 7 (`Hi16_ZMM`) stay unchecked because `vzeroupper` does not clear them and legacy SSE callers incur no transition penalty from them.
+
+### Selftest fixtures (`judge/fixtures/`)
+
+Add three fixture variants for `x86_64_avx512`:
+
+- A valid AVX-512 kernel that passes lint, level check, and `abi_x86_64.s`.
+- A kernel that modifies a `zmm` register and omits `vzeroupper` (must fail the calling-convention check).
+- A kernel that uses an instruction outside `x86-64-v4`, such as `avx512fp16` (must fail the assembler level check).
+
+## Candidate kernel families and ship criteria
+
+Work proceeds in payoff order matching [#637](https://github.com/sofeikov/hotkernels/issues/637):
+
+| Order | Family | Target kernels / modules | Key AVX-512 instructions and advantage over AVX2 |
+|---|---|---|---|
+| 1 | Mask selection and indexing | `compress_f32`, `compress_f64`, `compress_u8`, `compress_i16`, `nonzero_bool`, `nonzero_2d_bool`, `maskfill_f64`, `maskfill_f32`, `where_f64`, `where_f32` | `vptestmb` directly into `k` registers; `vpcompressd` / `vpcompressq` (and `vpcompressb` / `vpcompressw` with `vbmi2`) replace shuffle lookup tables; masked stores `vmovupd [dst]{k1}, zmm` for `maskfill`; `vblendmpd` / `vblendmps` for `where` |
+| 2 | Bitpacked integer and `Bitmask` | `_bitmask.c`, `_bp256_simd.h`, `_bp256.c`, `_bitpacked.c` | 64-byte pack/unpack in one `zmm` (`vptestmb` -> `kmovq`, `vmovdqu8 zmm{k1}{z}`); direct `k`-register comparisons (`vcmppd`, `vpcmpgtq`) eliminate `vpmovmskb` packing; 512-bit shifts and masks |
+| 3 | Clean-room inexact math ufuncs | `exp`, `log`, `sin`, `cos`, `tanh`, `atan2` / `arctan2`, `pow`, `erf`, `erfc`, `expit` (`f64`, `f32`) | 8 `float64` or 16 `float32` lanes per `zmm`; 32 vector registers remove spills in polynomial loops; `vrndscale`, `vscalef`, `vgetexp`, and `vgetmant` simplify range reduction while preserving `<= 1 ULP` accuracy |
+| 4 | Stockham FFTs | `fft_inexact_c128`, `fft_inexact_c64`, `fft_cols_inexact_c128`, `fft_smooth_inexact_c128` | 4 `complex128` or 8 `complex64` lanes per `zmm`; 32 registers keep radix-4 and radix-8 butterfly state in registers without spills (see [fft-design.md](fft-design.md)) |
+
+### Ship criterion
+
+Every kernel in `kernels/<name>/x86_64_avx512/` must meet both rules before it ships in the wheel:
+
+1. `uv run judge check <name> --arch x86_64_avx512` passes natively on AVX-512 hardware.
+2. `uv run judge compare <name> --arch x86_64_avx512 --against x86_64` reports `RESULT: significantly faster` (`>= 1.02x`, 95% confidence interval above `1.0`) natively on AVX-512 hardware.
+
+A kernel that ties or loses to AVX2 does not ship an `x86_64_avx512` directory.
+
+## Testing strategy, CI organization, and ephemeral GCP infrastructure
+
+CI never provisions cloud VMs and never holds GCP credentials. Verification runs across four tiers instead:
+
+| Tier | Where it runs | Extra cost | What it verifies | Timing allowed? |
+|---|---|---|---|---|
+| 1 | GitHub Actions `ubuntu-latest` | \$0 | Static assembly, lint, level, and stack checks on all AVX-512 `.s` files; full AVX2-only wheel checks (`delivery-linux`, `numpy-tests-linux`, guard pages, sanitizers, replay, `judge-linux`); scope-gated QEMU user-mode correctness on changed AVX-512 kernels and bitpacked/bitmask tests | No |
+| 2 | Local AVX2-only host (`100.68.165.35`, Intel Core i5-14600KF) | \$0 | Native AVX2-only regression checks (`judge compare`, `delivery check`, `delivery time`) and zero-`SIGILL` proof on a modern CPU that has AVX-VNNI/GFNI and no AVX-512 | Yes (AVX2 only) |
+| 3 | Ephemeral GCP VM (`infra/gcp-avx512/`, Terraform) | ~\$0.08–\$0.38/hr while running, \$0 idle | Native AVX-512 `judge check`, `judge compare --against x86_64`, `judge run`, `delivery check` under both `HOTKERNELS_ISA=avx512` and `avx2`, throttling-guardrail test on `intel_legacy` | Yes (native AVX-512) |
+| 4 | Release verification (manual before tag) | ~\$0.20 per release | Wheels build on `ubuntu-latest` with `clang`; one ephemeral `terraform apply` runs native `delivery check`, `delivery time`, and `judge run`, records results, then runs `terraform destroy` | Yes (native AVX-512) |
+
+### Tier 1: GitHub Actions (`ubuntu-latest`)
+
+Three checks run on GitHub Actions with no cloud secrets:
+
+1. **Static AVX-512 verification (every relevant PR):** `uv run judge check <kernel> --arch x86_64_avx512 --static-only` checks syntax, lint rules, GNU `as` ISA level, single-symbol export, ELF flags, `.note.GNU-stack`, and stack probing.
+2. **Existing AVX2-only suite:** `delivery-linux`, `numpy-tests-linux`, `binding-guard-pages`, `binding-sanitize`, `replay-linux`, and `judge-linux` confirm that the wheel still builds with `-Dkernel_cpu=x86-64-v3` and runs cleanly without AVX-512.
+3. **Scope-gated QEMU user-mode emulation:** `.github/scripts/ci-scope.sh` emits `avx512_tests=true` only when a PR touches `kernels/*/x86_64_avx512/`, dispatch plumbing (`_binding/`, `environment.py`, `generate.py`), or `_bitpacked.c`, `_bp256.c`, `_bp256_simd.h`, or `_bitmask.c`. That job installs `qemu-user` and runs under `qemu-x86_64 -cpu max`:
+   - `judge check` on changed `x86_64_avx512` kernels (correctness only).
+   - `pytest` on bitpacked and bitmask test files.
+   - Targeted `delivery check` on operations hooked to AVX-512 kernels.
+
+QEMU user-mode runs roughly 10x–30x slower than native hardware. Keep the emulated job scoped to changed AVX-512 surfaces, and never record timings taken under QEMU.
+
+### Tier 3: Terraform-managed ephemeral GCP VM (`infra/gcp-avx512/`)
+
+All cloud infrastructure lives in one self-contained directory so any benchmark box can be created and destroyed repeatably:
+
+```text
+infra/gcp-avx512/
+  main.tf          # compute instance, firewall rule, optional IAP config
+  variables.tf     # project_id, zone, profile, use_spot, max_run_duration, allowed_cidr
+  outputs.tf       # instance name, external IP, ready-to-run ssh command
+  cloud-init.yaml  # installs clang, binutils, gcc, git, uv, python3, qemu-user, SSH key
+  README.md        # apply, ssh, benchmark, destroy commands
+```
+
+State stays local and `.gitignore`d. A single-user ephemeral benchmark VM does not need a remote GCS state bucket.
+
+Three machine profiles select the target CPU with `-var="profile=..."`:
+
+| Profile | Machine type | CPU | Boot disk | Physical cores (`threads_per_core = 1`) | Typical Spot / On-demand | Use |
+|---|---|---|---|---|---|---|
+| `zen5` (default) | `c4d-standard-8` | AMD EPYC Turin (Zen 5) | `hyperdisk-balanced`, 50 GB | 4 | ~\$0.16 / ~\$0.37 per hr | Native 512-bit tuning, no throttling |
+| `intel` | `c4-standard-8` | Intel Xeon Emerald / Granite Rapids | `hyperdisk-balanced`, 50 GB | 4 | ~\$0.16 / ~\$0.39 per hr | Native Intel 512-bit verification |
+| `intel_legacy` | `n2-standard-4` (`min_cpu_platform = "Intel Cascade Lake"`) | Intel Cascade Lake | `pd-balanced`, 50 GB | 2 | ~\$0.08 / ~\$0.19 per hr | Throttling guardrail and `HOTKERNELS_ISA=avx512` override test |
+
+`c4` and `c4d` require `hyperdisk-balanced` boot disks; legacy `pd-standard` and `pd-balanced` disks fail validation on those series. Setting `advanced_machine_features { threads_per_core = 1 }` disables SMT so `judge` pins to a dedicated physical core with no sibling-thread noise.
+
+Two cost guardrails apply by default:
+
+- **`use_spot = true` toggle:** use Spot instances for interactive tuning (~55% cheaper) and pass `-var="use_spot=false"` for uninterrupted final benchmark runs.
+- **Hard `max_run_duration`:** set `scheduling.max_run_duration.seconds = 14400` (4 hours) and `instance_termination_action = "DELETE"` (or `"STOP"`). A forgotten VM terminates automatically instead of billing overnight.
+
+For SSH access, Terraform exposes two options:
+
+- **Direct SSH (default):** an ephemeral public IP protected by a firewall rule allowing TCP/22 only from `var.allowed_cidr` (the caller's current `/32` address).
+- **Zero public IP (optional):** omit `access_config` and connect with `gcloud compute ssh --tunnel-through-iap`.
+
+### GCP account setup and credentials
+
+No static service-account JSON keys are created, stored, or committed anywhere.
+
+1. **Create a dedicated project.** Create a separate project (for example, `hotkernels-bench`), link billing, set a **\$10/month billing budget alert**, and enable only `compute.googleapis.com` (plus `iap.googleapis.com` if you use IAP SSH).
+2. **Authenticate locally with `gcloud` ADC:**
+
+```bash
+gcloud auth login
+gcloud auth application-default login
+gcloud auth application-default set-quota-project hotkernels-bench
+```
+
+Terraform reads ADC automatically. You do not need to export `GOOGLE_APPLICATION_CREDENTIALS`.
+
+3. **Minimum IAM roles:**
+   - In a personal project, your user account already has Owner and can run `terraform apply` and `terraform destroy`.
+   - For stricter least privilege, create a deployer service account, impersonate it via `--impersonate-service-account`, and grant only:
+     - `roles/compute.instanceAdmin.v1` (create, stop, and delete VMs and boot disks)
+     - `roles/compute.networkUser` (attach VMs to the VPC subnet)
+     - `roles/compute.securityAdmin` (only if Terraform manages the SSH firewall rule)
+     - `roles/iap.tunnelResourceAccessor` (only if using IAP SSH)
+4. **VM identity:** omit the `service_account` block on `google_compute_instance`. The benchmark VM runs with no attached service account and zero GCP API permissions.
+5. **CI credentials:** GitHub Actions receives zero GCP credentials and zero cloud secrets.
+
+### PR workflow for an AVX-512 kernel
+
+1. Write the kernel in `kernels/<name>/x86_64_avx512/kernel.s`.
+2. Iterate fast locally or on `100.68.165.35` with `--static-only` and optional `qemu-x86_64 -cpu max` correctness checks.
+3. Run `terraform apply` in `infra/gcp-avx512/` to launch a `zen5` VM (about 60 seconds).
+4. SSH in, clone the branch, and run:
+   - `uv run judge check <name> --arch x86_64_avx512`
+   - `uv run judge compare <name> --arch x86_64_avx512 --against x86_64`
+   - `uv run judge run <name> --arch x86_64_avx512`
+   - `HOTKERNELS_ISA=avx512 uv run delivery check` and `HOTKERNELS_ISA=avx2 uv run delivery check`
+5. Record the native numbers in `attempts.md` and `docs/kernel-findings.md` (and `release-notes/upcoming/<PR>.<type>.md`).
+6. Push the branch and run `terraform destroy` immediately so idle cloud cost returns to \$0.
+7. PR CI runs Tier 1 checks (`--static-only`, AVX2 fallback suite, and scoped QEMU correctness) and goes green.
+
+## Order of work
+
+| Step | Work | Done when |
+|---|---|---|
+| 1 | This design document (`docs/avx512-design.md`) | Reviewed and merged |
+| 2 | `infra/gcp-avx512/` Terraform module and `cloud-init.yaml` | `terraform apply` -> `judge selftest` repeatability check -> `terraform destroy` succeeds on `zen5` and `intel` profiles |
+| 3 | `judge` `x86_64_avx512` support, `--static-only`, `--against x86_64`, `abi_x86_64.s` `0x44` check, fixtures, and scoped QEMU CI job | `uv run judge selftest` passes on AVX2-only and AVX-512 hosts; CI runs static + QEMU checks |
+| 4 | Shared `hk_x86_caps()`, `HOTKERNELS_ISA`, `generate.py` symbol renaming, `_binding` dispatch table, `_fused` dispatch switch, and `report()` header | Wheel builds at `x86-64-v3`, falls back on i5-14600KF, and dispatches on native AVX-512 hosts |
+| 5 | AVX-512 kernels in payoff order: masks -> bitpacked/bitmask -> inexact math -> Stockham FFTs | Each shipped kernel passes `judge check` and beats `x86_64` by `>= 1.02x` natively |
+| 6 | Update `docs/delivery-design.md`, `docs/kernel-findings.md`, `docs/release-design.md`, `docsite/`, and release checklist | `uv run delivery copies` and `uv run docsite build` pass; release workflow includes native AVX-512 check |
+
+## Exit criterion
+
+- `docs/avx512-design.md` is merged in `docs/`.
+- Runtime AVX-512 dispatch ships cleanly inside the standard Linux `x86-64-v3` wheel (verified safe on AVX2-only hosts such as the i5-14600KF, and active on native AVX-512 hosts).
+- `judge` and `delivery check` pass on both AVX2-only and native AVX-512 x86-64 machines, with native speedups recorded.
+- Tier 1 CI passes with zero cloud VMs and zero cloud credentials.
+
+## Out of scope
+
+- AVX-512 on Windows or macOS.
+- AVX10, APX, or AMX extensions.
+- Splitting PyPI distribution into separate `x86-64-v3` and `x86-64-v4` wheels.
+- Running cloud VMs from GitHub Actions on every PR.
+
+## Open issues
+
+1. **Cloud VM repeatability at 4–16 MB.** Small cloud VMs share L3 cache and DRAM bandwidth with neighbor tenants. Step 2 must run the `judge selftest` ten-run repeatability check on `c4d-standard-8` and `c4-standard-8` with `threads_per_core = 1` to measure actual jitter above L2 size.
+2. **QEMU user-mode compatibility.** Verify on `ubuntu-latest` that `qemu-x86_64 -cpu max` handles `judge`'s `mmap`/`mprotect` guard pages and `XGETBV(ecx=1)` `XINUSE` check cleanly without false positives. If `XGETBV(1)` is unsupported under QEMU, the wrapper already skips the check when `CPUID(0xD, 1)` clears the `XGETBV1` bit.
+3. **256-bit EVEX mid-tier on throttling Intel chips.** Skylake-X through Rocket Lake often sustain higher clocks with 256-bit EVEX (`vl`/`bw`/`dq`) than with 512-bit `zmm`. Decide after measuring `intel_legacy` whether a 256-bit EVEX path is worth the complexity over a binary `v3`/`v4` split.
+4. **Masked loads and stores for array tails.** `vmovupd [p]{k1}` can handle leftover elements without a scalar tail or overlapping vector. Revisit open issue 3 of [x86-64-design.md](x86-64-design.md) against `judge`'s strict guard-page memory rule before using masked accesses past buffer ends.
+5. **Symbol renaming mechanics in `generate.py`.** Decide between rewriting the single `.globl`/`.type`/`.size` directive of `sources/<name>_avx512.s` in Python (simple, inspectable sdist) versus post-processing the assembled `.o` file with `objcopy --redefine-sym` inside `meson.build` (avoids touching assembly text).
