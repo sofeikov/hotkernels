@@ -1,0 +1,14 @@
+Decimal float64 bit-packed comparison benchmark ({{ arch }}, {{ python }}, NumPy {{ numpy_version }}, N = {{ "{:,}".format(n) }}, best of {{ rounds }})
+
+Per-operation timings (ms)
+{% for row in op_rows %}
+  {{ "{:<24}".format(row.name) }}  ratio={{ "{:5.2f}".format(row.ratio) }}x  enc={{ "{:6.2f}".format(row.encode_ms) }}  op={{ "{:<6}".format(row.op) }}  np={{ "{:6.2f}".format(row.numpy_ms) }}  hk={{ "{:6.2f}".format(row.hk_ms) }}  lz={{ "{:6.2f}".format(row.lz_ms) }}  dec={{ "{:6.2f}".format(row.dec_ms) }}  vs_np={{ "{:5.2f}".format(row.vs_np) }}x  vs_hk={{ "{:5.2f}".format(row.vs_hk) }}x  vs_lz={{ "{:5.2f}".format(row.vs_lz) }}x  be_lz={{ row.breakeven_lz }}
+{% endfor %}
+
+End-to-end multi-comparison programs (encoding INCLUDED in dec)
+{% for row in prog_rows %}
+  {{ "{:<42}".format(row.name) }}  scans={{ "{:2d}".format(row.scans) }}  np={{ "{:7.2f}".format(row.numpy_ms) }}  hk={{ "{:7.2f}".format(row.hk_ms) }}  lz={{ "{:7.2f}".format(row.lz_ms) }}  dec={{ "{:7.2f}".format(row.dec_ms) }}  vs_np={{ "{:5.2f}".format(row.vs_np) }}x  vs_hk={{ "{:5.2f}".format(row.vs_hk) }}x  vs_lz={{ "{:5.2f}".format(row.vs_lz) }}x
+{% endfor %}
+
+Probe rejection (non-decimal float64)
+  {{ "{:<24}".format(probe_name) }}  probe={{ "{:6.3f}".format(probe_ms) }} ms  rep={{ probe_rep }}

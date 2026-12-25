@@ -47,6 +47,7 @@
 #include "_dict_rle.h"
 #include "_bitpacked.h"
 #include "_bp256.h"
+#include "_decimal.h"
 #include "_alp_spike.h"
 #include "hk_pool.h"
 #if defined(__aarch64__)
@@ -9447,6 +9448,243 @@ py_bitpacked_force_portable(PyObject *module, PyObject *obj)
     return PyBool_FromLong(old);
 }
 
+/* Python bindings for decimal float64 columns compared without decoding (`_decimal.c`).
+ *
+ * A column is passed as its buffers in the order of `dec_col`, then its element count:
+ * payload, bases, q_maxs, widths, modes, scales, offsets, exc_ends, exc_pos, exc_bits, n. */
+#define DEC_COLUMN_ARGS 11
+
+static void
+dec_buf_destructor(PyObject *cap)
+{
+    void *ptr = PyCapsule_GetPointer(cap, "dec_buf");
+    free(ptr);
+}
+
+/* Wrap a malloc'd buffer as a 1-D NumPy array transferring ownership via PyCapsule.
+ * Takes ownership of `ptr` on both success and failure. */
+static PyObject *
+dec_wrap_owned(void *ptr, size_t len, int typenum)
+{
+    npy_intp n = (npy_intp)len;
+    if (len == 0 || ptr == NULL) {
+        free(ptr);
+        return PyArray_SimpleNew(1, &n, typenum);
+    }
+    PyObject *arr = PyArray_SimpleNewFromData(1, &n, typenum, ptr);
+    if (arr == NULL) {
+        free(ptr);
+        return NULL;
+    }
+    PyObject *cap = PyCapsule_New(ptr, "dec_buf", dec_buf_destructor);
+    if (cap == NULL) {
+        /* Transfer failed: free via manual call before decref since no base owns `ptr` yet. */
+        free(ptr);
+        Py_DECREF(arr);
+        return NULL;
+    }
+    if (PyArray_SetBaseObject((PyArrayObject *)arr, cap) < 0) {
+        /* PyArray_SetBaseObject steals `cap`, which frees `ptr` when decref'd. */
+        Py_DECREF(arr);
+        return NULL;
+    }
+    return arr;
+}
+
+static int
+dec_parse_column(PyObject *const *args, Py_ssize_t nargs, Py_ssize_t extra, dec_col *c)
+{
+    if (nargs != DEC_COLUMN_ARGS + extra) {
+        PyErr_Format(PyExc_TypeError, "expected %zd arguments, got %zd", DEC_COLUMN_ARGS + extra, nargs);
+        return 0;
+    }
+    Py_ssize_t n = PyLong_AsSsize_t(args[DEC_COLUMN_ARGS - 1]);
+    if (n < 0) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "decimal column: negative size");
+        return 0;
+    }
+    size_t nblocks = ((size_t)n + DEC_BLOCK_SIZE - 1) / DEC_BLOCK_SIZE;
+    c->n = (size_t)n;
+    if (!(c->bases = bp_buffer(args[1], NPY_INT64, nblocks, "bases"))
+        || !(c->q_maxs = bp_buffer(args[2], NPY_INT64, nblocks, "q_maxs"))
+        || !(c->widths = bp_buffer(args[3], NPY_UINT8, nblocks, "widths"))
+        || !(c->modes = bp_buffer(args[4], NPY_UINT8, nblocks, "modes"))
+        || !(c->scales = bp_buffer(args[5], NPY_UINT8, nblocks, "scales"))
+        || !(c->offsets = bp_buffer(args[6], NPY_UINT64, nblocks + 1, "offsets"))
+        || !(c->payload = bp_buffer(args[0], NPY_UINT8, c->offsets[nblocks], "payload"))
+        || !(c->exc_ends = bp_buffer(args[7], NPY_UINT64, nblocks + 1, "exc_ends"))
+        || !(c->exc_pos = bp_buffer(args[8], NPY_UINT16, c->exc_ends[nblocks], "exc_pos"))
+        || !(c->exc_bits = bp_buffer(args[9], NPY_UINT64, c->exc_ends[nblocks], "exc_bits"))) {
+        return 0;
+    }
+    return 1;
+}
+
+static PyObject *
+py_decimal_probe_bits(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2 || !PyArray_Check(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "decimal_probe_bits(arr, samples) expects (ndarray, int)");
+        return NULL;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    size_t samples = PyLong_AsSize_t(args[1]);
+    if (PyErr_Occurred()) return NULL;
+    if (PyArray_TYPE(arr) != NPY_DOUBLE || !PyArray_IS_C_CONTIGUOUS(arr) || !PyArray_ISBEHAVED_RO(arr)) {
+        Py_RETURN_NONE;
+    }
+    return PyFloat_FromDouble(dec_probe_bits((const double *)PyArray_DATA(arr), (size_t)PyArray_SIZE(arr), samples));
+}
+
+static PyObject *
+py_decimal_encode(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2 || !PyArray_Check(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "decimal_encode(arr, samples) expects (ndarray, int)");
+        return NULL;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    size_t samples = PyLong_AsSize_t(args[1]);
+    if (PyErr_Occurred()) return NULL;
+    if (PyArray_TYPE(arr) != NPY_DOUBLE || !PyArray_IS_C_CONTIGUOUS(arr) || !PyArray_ISBEHAVED_RO(arr)) {
+        Py_RETURN_NONE;
+    }
+    size_t n = (size_t)PyArray_SIZE(arr);
+    const double *src = (const double *)PyArray_DATA(arr);
+    dec_owned enc;
+    int ok;
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        ok = dec_encode(src, n, samples, &enc);
+        Py_END_ALLOW_THREADS
+    } else {
+        ok = dec_encode(src, n, samples, &enc);
+    }
+    if (!ok) return PyErr_NoMemory();
+
+    /* Transfer ownership of each buffer directly to its NumPy array (zero-copy). */
+    PyObject *made[10] = {NULL};
+    made[0] = dec_wrap_owned(enc.payload, enc.payload_bytes, NPY_UINT8);   enc.payload = NULL;
+    made[1] = dec_wrap_owned(enc.bases, enc.nblocks, NPY_INT64);           enc.bases = NULL;
+    made[2] = dec_wrap_owned(enc.q_maxs, enc.nblocks, NPY_INT64);          enc.q_maxs = NULL;
+    made[3] = dec_wrap_owned(enc.widths, enc.nblocks, NPY_UINT8);          enc.widths = NULL;
+    made[4] = dec_wrap_owned(enc.modes, enc.nblocks, NPY_UINT8);           enc.modes = NULL;
+    made[5] = dec_wrap_owned(enc.scales, enc.nblocks, NPY_UINT8);          enc.scales = NULL;
+    made[6] = dec_wrap_owned(enc.offsets, enc.nblocks + 1, NPY_UINT64);    enc.offsets = NULL;
+    made[7] = dec_wrap_owned(enc.exc_ends, enc.nblocks + 1, NPY_UINT64);   enc.exc_ends = NULL;
+    made[8] = dec_wrap_owned(enc.exc_pos, enc.total_exc, NPY_UINT16);      enc.exc_pos = NULL;
+    made[9] = dec_wrap_owned(enc.exc_bits, enc.total_exc, NPY_UINT64);     enc.exc_bits = NULL;
+    for (int k = 0; k < 10; k++) {
+        if (made[k] == NULL) {
+            for (int j = 0; j < 10; j++) Py_XDECREF(made[j]);
+            return NULL;
+        }
+    }
+    PyObject *tup = Py_BuildValue("(OOOOOOOOOO)", made[0], made[1], made[2], made[3], made[4],
+                                  made[5], made[6], made[7], made[8], made[9]);
+    for (int k = 0; k < 10; k++) Py_DECREF(made[k]);
+    return tup;
+}
+
+static PyObject *
+py_decimal_decode(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    dec_col c;
+    if (!dec_parse_column(args, nargs, 0, &c)) return NULL;
+    npy_intp n = (npy_intp)c.n;
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &n, NPY_DOUBLE);
+    if (out == NULL) return NULL;
+    double *dst = (double *)PyArray_DATA(out);
+    if (c.n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        dec_decode(&c, dst);
+        Py_END_ALLOW_THREADS
+    } else {
+        dec_decode(&c, dst);
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_decimal_cmp_bitmask_f64(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    dec_col c;
+    if (!dec_parse_column(args, nargs, 2, &c)) return NULL;
+    int op = (int)PyLong_AsLong(args[DEC_COLUMN_ARGS]);
+    double scalar = PyFloat_AsDouble(args[DEC_COLUMN_ARGS + 1]);
+    if (PyErr_Occurred()) return NULL;
+    if (op < 0 || op > 5) {
+        PyErr_SetString(PyExc_ValueError, "decimal column: bad comparison op");
+        return NULL;
+    }
+    npy_intp nwords = (npy_intp)((c.n + 63) / 64);
+    PyArrayObject *words = (PyArrayObject *)PyArray_SimpleNew(1, &nwords, NPY_UINT64);
+    if (words == NULL) return NULL;
+    uint64_t *dst = (uint64_t *)PyArray_DATA(words);
+    if (c.n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        dec_cmp_bitmask_f64(&c, op, scalar, dst);
+        Py_END_ALLOW_THREADS
+    } else {
+        dec_cmp_bitmask_f64(&c, op, scalar, dst);
+    }
+    return (PyObject *)words;
+}
+
+static PyObject *
+py_decimal_cmp_range_f64(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    dec_col c;
+    if (!dec_parse_column(args, nargs, 5, &c)) return NULL;
+    int op1 = (int)PyLong_AsLong(args[DEC_COLUMN_ARGS]);
+    double c1 = PyFloat_AsDouble(args[DEC_COLUMN_ARGS + 1]);
+    int op2 = (int)PyLong_AsLong(args[DEC_COLUMN_ARGS + 2]);
+    double c2 = PyFloat_AsDouble(args[DEC_COLUMN_ARGS + 3]);
+    int combine = (int)PyLong_AsLong(args[DEC_COLUMN_ARGS + 4]);
+    if (PyErr_Occurred()) return NULL;
+    if (op1 < 0 || op1 > 5 || op2 < 0 || op2 > 5 || combine < 0 || combine > 2) {
+        PyErr_SetString(PyExc_ValueError, "decimal column: bad range op or combine code");
+        return NULL;
+    }
+    npy_intp nwords = (npy_intp)((c.n + 63) / 64);
+    PyArrayObject *words = (PyArrayObject *)PyArray_SimpleNew(1, &nwords, NPY_UINT64);
+    if (words == NULL) return NULL;
+    uint64_t *dst = (uint64_t *)PyArray_DATA(words);
+    if (c.n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        dec_cmp_range_f64(&c, op1, c1, op2, c2, combine, dst);
+        Py_END_ALLOW_THREADS
+    } else {
+        dec_cmp_range_f64(&c, op1, c1, op2, c2, combine, dst);
+    }
+    return (PyObject *)words;
+}
+
+static PyObject *
+py_decimal_unary_pred_f64(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    dec_col c;
+    if (!dec_parse_column(args, nargs, 1, &c)) return NULL;
+    int pred = (int)PyLong_AsLong(args[DEC_COLUMN_ARGS]);
+    if (PyErr_Occurred()) return NULL;
+    if (pred < 0 || pred > 2) {
+        PyErr_SetString(PyExc_ValueError, "decimal column: bad unary predicate code");
+        return NULL;
+    }
+    npy_intp nwords = (npy_intp)((c.n + 63) / 64);
+    PyArrayObject *words = (PyArrayObject *)PyArray_SimpleNew(1, &nwords, NPY_UINT64);
+    if (words == NULL) return NULL;
+    uint64_t *dst = (uint64_t *)PyArray_DATA(words);
+    if (c.n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        dec_unary_pred_f64(&c, pred, dst);
+        Py_END_ALLOW_THREADS
+    } else {
+        dec_unary_pred_f64(&c, pred, dst);
+    }
+    return (PyObject *)words;
+}
+
 /* Python bindings for the time-boxed ALP lossless float64 spike (`_alp_spike.c`). */
 
 static void
@@ -9678,6 +9916,18 @@ static PyMethodDef methods[] = {
      "bitpacked_searchsorted_i64(*column, n, needles, side_right) -> int64 ndarray"},
     {"bitpacked_probe_bits", (PyCFunction)(void (*)(void))py_bitpacked_probe_bits, METH_FASTCALL,
      "bitpacked_probe_bits(arr, mode, samples) -> bits for each value over that many blocks"},
+    {"decimal_probe_bits", (PyCFunction)(void (*)(void))py_decimal_probe_bits, METH_FASTCALL,
+     "decimal_probe_bits(arr, samples) -> estimated bits per value over that many blocks"},
+    {"decimal_encode", (PyCFunction)(void (*)(void))py_decimal_encode, METH_FASTCALL,
+     "decimal_encode(arr, samples) -> 10-tuple of buffers in the order of `dec_col`"},
+    {"decimal_decode", (PyCFunction)(void (*)(void))py_decimal_decode, METH_FASTCALL,
+     "decimal_decode(*column, n) -> 1D float64 ndarray"},
+    {"decimal_cmp_bitmask_f64", (PyCFunction)(void (*)(void))py_decimal_cmp_bitmask_f64, METH_FASTCALL,
+     "decimal_cmp_bitmask_f64(*column, n, op, scalar) -> uint64 words"},
+    {"decimal_cmp_range_f64", (PyCFunction)(void (*)(void))py_decimal_cmp_range_f64, METH_FASTCALL,
+     "decimal_cmp_range_f64(*column, n, op1, c1, op2, c2, combine) -> uint64 words"},
+    {"decimal_unary_pred_f64", (PyCFunction)(void (*)(void))py_decimal_unary_pred_f64, METH_FASTCALL,
+     "decimal_unary_pred_f64(*column, n, pred) -> uint64 words"},
     {"alp_encode_f64", py_alp_encode_f64, METH_O,
      "alp_encode_f64(arr) -> capsule"},
     {"alp_physical_bytes", py_alp_physical_bytes, METH_O,

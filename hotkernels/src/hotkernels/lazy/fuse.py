@@ -63,7 +63,7 @@ from .._threads import (
 )
 from . import array, compressed, evaluate, graph, laws, namespace, rules
 from .compressed import (
-    Arange, Bitmask, BitpackedInt, Broadcast, Constant, Dictionary, Repeat, RepKind, RLE, RLELinear,
+    Arange, Bitmask, BitpackedInt, Broadcast, Constant, DecimalFloat, Dictionary, Repeat, RepKind, RLE, RLELinear,
 )
 from .graph import Node
 
@@ -5108,14 +5108,62 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
     return False
 
 
+def _eval_decimal_node(node: Node, quiet: Any = None) -> bool:
+    """Execute a comparison or unary FP predicate on a `DecimalFloat` without decoding.
+
+    Returns:
+        True when `node` was computed and settled as a `Bitmask`, else False.
+    """
+    if not _bitmasks_enabled or _fused is None or not hasattr(_fused, "decimal_cmp_bitmask_f64"):
+        return False
+    if node.kwargs or node.dtype != BOOLEAN:
+        return False
+    op = node.operation
+    args = node.args
+    if len(args) == 1 and op in _BM_PRED_CODES:
+        a = args[0]
+        if type(a) is Node and type(a.value) is DecimalFloat:
+            dec: DecimalFloat = a.value
+            words = _fused.decimal_unary_pred_f64(*dec.buffers, dec.size, _BM_PRED_CODES[op])
+            _bm_settle(node, Bitmask(words, dec.shape, dec.size, clean=True), RepKind.BITMASK, quiet)
+            return True
+        return False
+    if op in _BM_CMP_CODES and len(args) == 2:
+        a, b = args
+        ta = type(a.value) if type(a) is Node else type(a)
+        tb = type(b.value) if type(b) is Node else type(b)
+        cmp_code = _BM_CMP_CODES[op]
+        if ta is DecimalFloat and not (type(b) is Node and b.shape != ()):
+            dec = a.value
+            sc_raw = b.value if type(b) is Node else b
+        elif tb is DecimalFloat and not (type(a) is Node and a.shape != ()):
+            dec = b.value
+            sc_raw = a.value if type(a) is Node else a
+            cmp_code = _BM_CMP_FLIP[cmp_code]
+        else:
+            return False
+        ok, scalar = _bm_scalar_for(sc_raw, FLOAT64)
+        if not ok:
+            return False
+        words = _fused.decimal_cmp_bitmask_f64(*dec.buffers, dec.size, cmp_code, scalar)
+        _bm_settle(node, Bitmask(words, dec.shape, dec.size, clean=True), RepKind.BITMASK, quiet)
+        return True
+    return False
+
+
 def _eval_compressed_node(node: Node, quiet: Any = None) -> bool:
-    """Execute one bitmask, symbolic, dictionary, RLE, or bitpacked node via SIMD kernels or O(1)/O(|D|)/O(R) paths.
+    """Execute one bitmask, symbolic, dictionary, RLE, bitpacked, or decimal node via SIMD kernels or O(1)/O(|D|)/O(R) paths.
 
     Returns:
         True when `node` was computed and settled. False when preconditions fail
         and `evaluate._compute_one` should fall back to dense NumPy.
     """
     if _compressed_ops_enabled:
+        for arg in node.args:
+            if type(arg) is Node and arg.rep == RepKind.ALP_FLOAT:
+                if _eval_decimal_node(node, quiet):
+                    return True
+                break
         for arg in node.args:
             if type(arg) is Node and arg.rep == RepKind.BITPACKED_INT:
                 if _eval_bitpacked_node(node, quiet):
@@ -5382,6 +5430,23 @@ class _BitmaskRangeGroup:
 
     def run(self, node: Node, quiet: Any = None) -> bool:
         """Compute the fused range predicate directly into a `Bitmask`."""
+        val = self.arr_arg.value if type(self.arr_arg) is Node else self.arr_arg
+        if type(val) is DecimalFloat and val.shape == self.shape and hasattr(_fused, "decimal_cmp_range_f64"):
+            c1, c2 = self.c1, self.c2
+            if type(c1) is Node:
+                ok, c1 = _bm_scalar_for(c1.value, FLOAT64)
+                if not ok:
+                    self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+                    return False
+            if type(c2) is Node:
+                ok, c2 = _bm_scalar_for(c2.value, FLOAT64)
+                if not ok:
+                    self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+                    return False
+            words = _fused.decimal_cmp_range_f64(*val.buffers, val.size, self.op1, c1, self.op2, c2, self.combine)
+            _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
+            self.status = STATUS_RAN
+            return True
         arr = _bm_extract_array(self.arr_arg)
         if arr is None or arr.shape != self.shape or arr.dtype not in _BM_IN_DTYPES:
             self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
@@ -5436,6 +5501,24 @@ class _BitmaskCmpGroup:
 
     def run(self, node: Node, quiet: Any = None) -> bool:
         """Compute the comparison or unary predicate directly into a `Bitmask`."""
+        val_a = self.a.value if type(self.a) is Node else self.a
+        if type(val_a) is DecimalFloat and val_a.shape == self.shape and self.mode in ("scalar", "pred"):
+            if self.mode == "scalar" and hasattr(_fused, "decimal_cmp_bitmask_f64"):
+                sc = self.b
+                if type(sc) is Node:
+                    ok, sc = _bm_scalar_for(sc.value, FLOAT64)
+                    if not ok:
+                        self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+                        return False
+                words = _fused.decimal_cmp_bitmask_f64(*val_a.buffers, val_a.size, self.code, sc)
+                _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
+                self.status = STATUS_RAN
+                return True
+            if self.mode == "pred" and hasattr(_fused, "decimal_unary_pred_f64"):
+                words = _fused.decimal_unary_pred_f64(*val_a.buffers, val_a.size, self.code)
+                _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
+                self.status = STATUS_RAN
+                return True
         arr_a = _bm_extract_array(self.a)
         if arr_a is None or arr_a.shape != self.shape:
             self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
@@ -7834,10 +7917,17 @@ def enable(install: bool = True, inexact: bool | None = None, pool: bool | None 
             )
         else:
             compressed.set_bitpacked_kernels(None, None, None)
+        if hasattr(_fused, "decimal_encode"):
+            compressed.set_decimal_kernels(
+                _fused.decimal_encode, _fused.decimal_decode, _fused.decimal_probe_bits,
+            )
+        else:
+            compressed.set_decimal_kernels(None, None, None)
     else:
         compressed.set_dict_rle_kernels(None, None, None, None)
         compressed.set_probe_kernels(None, None)
         compressed.set_bitpacked_kernels(None, None, None)
+        compressed.set_decimal_kernels(None, None, None)
     if _bitmasks_enabled or _symbolic_enabled or _compressed_ops_enabled:
         evaluate.compressed_eval = _eval_compressed_node
     else:
@@ -7891,6 +7981,7 @@ def disable(keep_pool: bool = False) -> None:
     compressed.set_dict_rle_kernels(None, None, None, None)
     compressed.set_probe_kernels(None, None)
     compressed.set_bitpacked_kernels(None, None, None)
+    compressed.set_decimal_kernels(None, None, None)
     array.set_bitmasks(False)
     evaluate.compressed_eval = None
     if _saved_watermark is not None:
