@@ -5,11 +5,42 @@ extern void {{ symbol }}(void);
 {% if has_math_steps %}
 #include "_math_steps.h"
 {% endif %}
+{% for symbol in avx512_direct_symbols %}
+extern void {{ symbol }}_avx512(void);
+{% endfor %}
+{% for decl in avx512_wrapper_decls %}
+{{ decl }};
+{% endfor %}
+{% for wrapper in avx512_wrappers %}
 
-static const fused_kernel KERNELS[] = {
+static void
+{{ wrapper.name }}_avx512({{ wrapper.params }})
+{
+    {{ wrapper.body }}
+}
+{% endfor %}
+
+static{% if not avx512_updates %} const{% endif %} fused_kernel KERNELS[] = {
 {% for kernel in kernels %}
     {"{{ kernel.name }}", (void (*)(void)){{ kernel.name }}, {{ kernel.vectors }}, {{ kernel.scalars }}, {{ 1 if kernel.reduces else 0 }}, {{ 1 if kernel.dtype == "f32" else 0 }}, {{ 1 if kernel.inexact else 0 }}},
 {% endfor %}
 };
 
 #define KERNEL_COUNT {{ kernels|length }}
+
+static inline void
+hk_fused_init_dispatch(void)
+{
+{% if avx512_updates %}
+    const hk_x86_caps_info *caps = hk_x86_caps();
+    const bool has_v4 = caps != NULL && caps->level >= HK_ISA_AVX512;
+    const bool has_vbmi2 = caps != NULL && caps->level >= HK_ISA_AVX512_VBMI2;
+    (void)has_v4;
+    (void)has_vbmi2;
+{% for update in avx512_updates %}
+    if ({{ update.guard }}) {
+        KERNELS[{{ update.index }}].function = (void (*)(void)){{ update.symbol }};
+    }
+{% endfor %}
+{% endif %}
+}
