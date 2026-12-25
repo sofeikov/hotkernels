@@ -8,7 +8,7 @@ This document describes runtime dispatch to `x86-64-v4` (AVX-512) kernels inside
 - **Add runtime dispatch to `x86-64-v4` (AVX-512).** One shared C helper checks both CPUID bits and OS register-state saving at load time, then picks the highest safe tier.
 - **Guard against legacy Intel throttling.** Older Intel CPUs that downclock under 512-bit code stay on `HK_ISA_AVX2` by default unless overridden with `HOTKERNELS_ISA=avx512`.
 - **Target four high-payoff families.** Mask selection and indexing, bitpacked integer and `Bitmask` loops, clean-room inexact math ufuncs, and Stockham FFTs.
-- **Keep CI free of cloud infrastructure.** GitHub Actions runs static checks and scope-gated QEMU user-mode correctness tests at no extra cost. Native tuning and release benchmarks run on Terraform-managed ephemeral GCP VMs created manually with `gcloud` Application Default Credentials (ADC) and destroyed right after use.
+- **Keep CI free of cloud infrastructure.** GitHub Actions runs static checks and scope-gated QEMU user-mode correctness tests at no extra cost. Native tuning and release benchmarks run on Terraform-managed ephemeral GCP VMs created with a locked-down Compute-only service account (`hotkernels-tf@hotkernels-bench.iam.gserviceaccount.com`) and destroyed right after use. Design, infrastructure, and implementation land together in PR #671.
 
 ## Target ISA tiers and runtime detection
 
@@ -188,11 +188,11 @@ All cloud infrastructure lives in one self-contained directory so any benchmark 
 
 ```text
 infra/gcp-avx512/
-  main.tf          # compute instance, firewall rule, optional IAP config
-  variables.tf     # project_id, zone, profile, use_spot, max_run_duration, allowed_cidr
-  outputs.tf       # instance name, external IP, ready-to-run ssh command
-  cloud-init.yaml  # installs clang, binutils, gcc, git, uv, python3, qemu-user, SSH key
-  README.md        # apply, ssh, benchmark, destroy commands
+  main.tf          # compute instance (GVNIC, Ubuntu 24.04), firewall rule, no VM service account
+  variables.tf     # project_id, region, zone, profile, use_spot, max_run_duration_seconds, allowed_cidr
+  outputs.tf       # instance name, zone, profile, machine type, external IP, ssh command
+  startup.sh       # installs clang, binutils, gcc, git, curl, qemu-user, rsync, python3-dev, pkg-config, uv
+  README.md        # apply, ssh, rsync thin-client workflow, destroy commands
 ```
 
 State stays local and `.gitignore`d. A single-user ephemeral benchmark VM does not need a remote GCS state bucket.
@@ -205,42 +205,46 @@ Three machine profiles select the target CPU with `-var="profile=..."`:
 | `intel` | `c4-standard-8` | Intel Xeon Emerald / Granite Rapids | `hyperdisk-balanced`, 50 GB | 4 | ~\$0.16 / ~\$0.39 per hr | Native Intel 512-bit verification |
 | `intel_legacy` | `n2-standard-4` (`min_cpu_platform = "Intel Cascade Lake"`) | Intel Cascade Lake | `pd-balanced`, 50 GB | 2 | ~\$0.08 / ~\$0.19 per hr | Throttling guardrail and `HOTKERNELS_ISA=avx512` override test |
 
-`c4` and `c4d` require `hyperdisk-balanced` boot disks; legacy `pd-standard` and `pd-balanced` disks fail validation on those series. Setting `advanced_machine_features { threads_per_core = 1 }` disables SMT so `judge` pins to a dedicated physical core with no sibling-thread noise.
-
-Two cost guardrails apply by default:
-
-- **`use_spot = true` toggle:** use Spot instances for interactive tuning (~55% cheaper) and pass `-var="use_spot=false"` for uninterrupted final benchmark runs.
-- **Hard `max_run_duration`:** set `scheduling.max_run_duration.seconds = 14400` (4 hours) and `instance_termination_action = "DELETE"` (or `"STOP"`). A forgotten VM terminates automatically instead of billing overnight.
-
-For SSH access, Terraform exposes two options:
-
-- **Direct SSH (default):** an ephemeral public IP protected by a firewall rule allowing TCP/22 only from `var.allowed_cidr` (the caller's current `/32` address).
-- **Zero public IP (optional):** omit `access_config` and connect with `gcloud compute ssh --tunnel-through-iap`.
+`c4` and `c4d` require `hyperdisk-balanced` boot disks and use `nic_type = "GVNIC"` with `ubuntu-os-cloud/ubuntu-2404-lts-amd64`; legacy `pd-standard` and `pd-balanced` disks fail validation on those series. Setting `advanced_machine_features { threads_per_core = 1 }` disables SMT so `judge` pins to a dedicated physical core with no sibling-thread noise.
 
 ### GCP account setup and credentials
 
-No static service-account JSON keys are created, stored, or committed anywhere.
+No personal Owner login or VM service account is used for Terraform runs.
 
-1. **Create a dedicated project.** Create a separate project (for example, `hotkernels-bench`), link billing, set a **\$10/month billing budget alert**, and enable only `compute.googleapis.com` (plus `iap.googleapis.com` if you use IAP SSH).
-2. **Authenticate locally with `gcloud` ADC:**
-
-```bash
-gcloud auth login
-gcloud auth application-default login
-gcloud auth application-default set-quota-project hotkernels-bench
-```
-
-Terraform reads ADC automatically. You do not need to export `GOOGLE_APPLICATION_CREDENTIALS`.
-
-3. **Minimum IAM roles:**
-   - In a personal project, your user account already has Owner and can run `terraform apply` and `terraform destroy`.
-   - For stricter least privilege, create a deployer service account, impersonate it via `--impersonate-service-account`, and grant only:
-     - `roles/compute.instanceAdmin.v1` (create, stop, and delete VMs and boot disks)
-     - `roles/compute.networkUser` (attach VMs to the VPC subnet)
-     - `roles/compute.securityAdmin` (only if Terraform manages the SSH firewall rule)
-     - `roles/iap.tunnelResourceAccessor` (only if using IAP SSH)
-4. **VM identity:** omit the `service_account` block on `google_compute_instance`. The benchmark VM runs with no attached service account and zero GCP API permissions.
+1. **Dedicated project (`hotkernels-bench`).** Billing is linked, a **\$10/month budget alert** notifies on spend, and `compute.googleapis.com` is enabled.
+2. **Hard project quotas.** `GPUS_ALL_REGIONS` is locked at `0`. `CPUS_ALL_REGIONS` is `32` (default; can be lowered to `8` with Quota Adjuster disabled to cap worst-case burn below ~\$0.40/hr).
+3. **Locked-down deployer service account (`hotkernels-tf@hotkernels-bench.iam.gserviceaccount.com`).** Key stored outside the repo at `~/.config/hotkernels/bench-sa.json` (`chmod 600`) and passed via `GOOGLE_APPLICATION_CREDENTIALS`. It holds only three Compute roles:
+   - `roles/compute.instanceAdmin.v1` (create, stop, and delete VMs and boot disks)
+   - `roles/compute.networkUser` (attach VMs to the VPC subnet)
+   - `roles/compute.securityAdmin` (manage the `/32` SSH firewall rule)
+   Calls to unrelated APIs (verified with `gcloud services enable bigquery.googleapis.com`) return `403 PERMISSION_DENIED`.
+4. **VM identity:** the `service_account` block is omitted on `google_compute_instance`, so the benchmark VM has **no attached service account** and zero GCP API permissions.
 5. **CI credentials:** GitHub Actions receives zero GCP credentials and zero cloud secrets.
+
+### Observed Zen 5 baseline (`c4d-standard-8`, `us-central1-a`)
+
+A live Spot `c4d-standard-8` VM provisioned in 39 seconds and destroyed cleanly (`0` resources left in state):
+
+- **CPU:** `AMD EPYC 9B45`, `4` physical cores (`threads_per_core = 1`), `48 KiB` L1d per core, `1 MiB` L2 per core, `32 MiB` shared L3.
+- **SIMD flags:** full `x86-64-v4` (`avx512f`, `avx512dq`, `avx512cd`, `avx512bw`, `avx512vl`) plus `avx512_vbmi2`, `avx512vbmi`, `avx512ifma`, `avx512_bf16`, `avx512_vnni`, `avx512_bitalg`, `avx512_vpopcntdq`, `avx512_vp2intersect`, `avx_vnni`, `gfni`, `vaes`, `vpclmulqdq`.
+- **Toolchain note:** Ubuntu 24.04 ships `clang 18.1.3` and GNU `as 2.42`. All assembly fixtures and all 16 C-shipped kernels passed `uv run judge selftest`; only `frame_u8 (correct)` failed because `clang 18.1.3`'s `-fstack-clash-protection` omits the final probe before `call memset@PLT` (leaving `rsp` 4,104 bytes below the last touched page). CI uses `ubuntu-26.04` / `clang 21`.
+- **10-run repeatability (`uv run judge selftest --stability`, `argmax_f32`):**
+
+| `n` | Fastest | Slowest | Spread |
+|---:|---:|---:|---:|
+| `16` | `7.1 ns` | `8.0 ns` | `12.4%` |
+| `64` | `26.1 ns` | `33.1 ns` | `26.6%` |
+| `256` | `128.1 ns` | `162.4 ns` | `26.8%` |
+| `1,024` | `443.1 ns` | `445.2 ns` | `0.5%` |
+| `4,096` | `1.6 us` | `1.6 us` | `3.9%` |
+| `16,384` | `6.1 us` | `6.1 us` | `0.2%` |
+| `65,536` | `24.0 us` | `24.0 us` | `0.1%` |
+| `262,144` | `95.8 us` | `96.0 us` | `0.2%` |
+| `1,048,576` | `383.7 us` | `386.6 us` | `0.8%` |
+| `4,194,304` | `1.53 ms` | `1.54 ms` | `0.2%` |
+| `16,777,216` | `6.13 ms` | `6.68 ms` | `8.9%` |
+
+Medium and L2/L3-resident sizes (`1,024` to `4,194,304`, except `3.9%` at `4,096`) stayed between `0.1%` and `0.8%`. Tiny sizes (`16`–`256`) and DRAM-bound `16,777,216` (`64 MiB` > `32 MiB` L3) exceeded the `3.0%` target, confirming that `judge compare` multi-round confidence intervals should be used when judging AVX-512 edits at those ends.
 
 ### PR workflow for an AVX-512 kernel
 
@@ -260,8 +264,8 @@ Terraform reads ADC automatically. You do not need to export `GOOGLE_APPLICATION
 
 | Step | Work | Done when |
 |---|---|---|
-| 1 | This design document (`docs/avx512-design.md`) | Reviewed and merged |
-| 2 | `infra/gcp-avx512/` Terraform module and `cloud-init.yaml` | `terraform apply` -> `judge selftest` repeatability check -> `terraform destroy` succeeds on `zen5` and `intel` profiles |
+| 1 | This design document (`docs/avx512-design.md`) | Reviewed in PR #671 |
+| 2 | `infra/gcp-avx512/` Terraform module and `startup.sh` | Done in PR #671: `c4d-standard-8` (AMD EPYC 9B45) provisioned, `judge selftest` + `--stability` measured, and VM destroyed (`0` resources left) |
 | 3 | `judge` `x86_64_avx512` support, `--static-only`, `--against x86_64`, `abi_x86_64.s` `0x44` check, fixtures, and scoped QEMU CI job | `uv run judge selftest` passes on AVX2-only and AVX-512 hosts; CI runs static + QEMU checks |
 | 4 | Shared `hk_x86_caps()`, `HOTKERNELS_ISA`, `generate.py` symbol renaming, `_binding` dispatch table, `_fused` dispatch switch, and `report()` header | Wheel builds at `x86-64-v3`, falls back on i5-14600KF, and dispatches on native AVX-512 hosts |
 | 5 | AVX-512 kernels in payoff order: masks -> bitpacked/bitmask -> inexact math -> Stockham FFTs | Each shipped kernel passes `judge check` and beats `x86_64` by `>= 1.02x` natively |
@@ -283,7 +287,7 @@ Terraform reads ADC automatically. You do not need to export `GOOGLE_APPLICATION
 
 ## Open issues
 
-1. **Cloud VM repeatability at 4–16 MB.** Small cloud VMs share L3 cache and DRAM bandwidth with neighbor tenants. Step 2 must run the `judge selftest` ten-run repeatability check on `c4d-standard-8` and `c4-standard-8` with `threads_per_core = 1` to measure actual jitter above L2 size.
+1. **Cloud VM repeatability at 4–16 MB.** Measured on `c4d-standard-8` (`AMD EPYC 9B45`, `threads_per_core = 1`): `0.1%`–`0.8%` from `1,024` to `4,194,304` elements (`3.9%` at `4,096`), `12.4%`–`26.8%` at `16`–`256`, and `8.9%` at `16,777,216` (`64 MiB` > `32 MiB` L3). Still to verify: `intel` (`c4-standard-8`) and whether upgrading `startup.sh` to `clang 21` (or Ubuntu 26.04) resolves the `frame_u8` stack-probe listing difference.
 2. **QEMU user-mode compatibility.** Verify on `ubuntu-latest` that `qemu-x86_64 -cpu max` handles `judge`'s `mmap`/`mprotect` guard pages and `XGETBV(ecx=1)` `XINUSE` check cleanly without false positives. If `XGETBV(1)` is unsupported under QEMU, the wrapper already skips the check when `CPUID(0xD, 1)` clears the `XGETBV1` bit.
 3. **256-bit EVEX mid-tier on throttling Intel chips.** Skylake-X through Rocket Lake often sustain higher clocks with 256-bit EVEX (`vl`/`bw`/`dq`) than with 512-bit `zmm`. Decide after measuring `intel_legacy` whether a 256-bit EVEX path is worth the complexity over a binary `v3`/`v4` split.
 4. **Masked loads and stores for array tails.** `vmovupd [p]{k1}` can handle leftover elements without a scalar tail or overlapping vector. Revisit open issue 3 of [x86-64-design.md](x86-64-design.md) against `judge`'s strict guard-page memory rule before using masked accesses past buffer ends.
