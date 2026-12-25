@@ -453,6 +453,12 @@ class Repeat:
         return f"Repeat(source_shape={self.source.shape}, repeats={self.repeats}, axis={self.axis}, shape={self.shape})"
 
 
+# Number of distinct code values representable by `uint8` dictionary codes.
+_DICT_U8_DOMAIN = 256
+# Number of distinct code values representable by `uint16` dictionary codes.
+_DICT_U16_DOMAIN = 65_536
+
+
 class Dictionary:
     """Immutable dictionary-encoded array (`codes` into a compact 1D `palette`).
 
@@ -480,6 +486,10 @@ class Dictionary:
             palette_exact: True if every slot in `palette` is referenced by at least one code.
             sorted_palette: True if `palette` is strictly sorted (e.g. from `unique`).
             clean: Skip validation when caller already guarantees invariants.
+
+        Raises:
+            ValueError: If `codes` or `palette` violates layout, dtype, or shape requirements.
+            IndexError: If any code in `codes` is greater than or equal to `palette.size`.
         """
         resolved_shape = codes.shape if shape is None else tuple(int(d) for d in shape)
         resolved_size = _shape_size(resolved_shape) if size is None else int(size)
@@ -490,6 +500,15 @@ class Dictionary:
                 raise ValueError("Dictionary palette must be a 1D C-contiguous array")
             if codes.size != resolved_size:
                 raise ValueError(f"Dictionary codes size {codes.size} does not match shape {resolved_shape}")
+            domain = _DICT_U8_DOMAIN if codes.dtype == np.dtype(np.uint8) else _DICT_U16_DOMAIN
+            if codes.size > 0 and palette.size < domain:
+                if palette.size == 0:
+                    raise IndexError("Dictionary palette is empty for non-empty codes")
+                max_code = int(codes.max())
+                if max_code >= palette.size:
+                    raise IndexError(
+                        f"Dictionary code {max_code} is out of bounds for palette of size {palette.size}"
+                    )
         self.codes = codes
         self.palette = palette
         self.shape = resolved_shape

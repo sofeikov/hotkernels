@@ -4598,26 +4598,39 @@ def _eval_symbolic_node(node: Node, quiet: Any = None) -> bool:
     return False
 
 
+# `np.errstate` modes whose side effects cannot be caught and discarded after running on unused palette slots.
+_DICT_SIDE_EFFECT_ERR_MODES = frozenset(("call", "print", "log"))
+
+
 def _dict_apply_palette_ufunc(d: Dictionary, fn: Callable[[np.ndarray], np.ndarray],
                               node: Node, quiet: Any) -> tuple[bool, np.ndarray | None]:
-    """Apply an elementwise callable to `d.palette` with unused-slot warning safety.
+    """Apply an elementwise callable to `d.palette` with unused-slot error and warning safety.
 
-    When `d.palette_exact` is False, an unused slot (such as `-1.0` passed to
-    `np.log`) must not emit a spurious FP warning. If a warning fires, we run
-    only on verified used slots and compute unused slots silently.
+    When `d.palette_exact` is False, an unused slot (such as `0.0` in `1.0 / d`
+    or `-1.0` in `np.log(d)`) must not raise, warn, or invoke error callbacks.
+    If an error or warning occurs (or the active `errstate` has side effects),
+    evaluate only the verified used slots under the active `errstate`.
     """
     import warnings as _warnings
     if d.palette_exact or d.palette.size == 0:
         out_pal = fn(d.palette)
         return True, out_pal
-    with _warnings.catch_warnings(record=True) as caught:
-        _warnings.simplefilter("always")
-        out_pal = fn(d.palette)
-    if not caught:
-        return True, out_pal
+    err = node.errstate if node.errstate is not None else np.geterr()
+    has_side_effect_err = any(mode in _DICT_SIDE_EFFECT_ERR_MODES for mode in err.values())
+    if not has_side_effect_err:
+        raised = False
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter("always")
+            try:
+                out_pal = fn(d.palette)
+            except FloatingPointError:
+                raised = True
+        if not raised and not caught:
+            return True, out_pal
     used = d.used_mask()
     if not np.any(used):
-        with np.errstate(all="ignore"):
+        with np.errstate(all="ignore"), _warnings.catch_warnings():
+            _warnings.simplefilter("ignore")
             out_pal = fn(d.palette)
         return True, out_pal
     with _warnings.catch_warnings(record=True) as used_caught:
@@ -4627,11 +4640,14 @@ def _dict_apply_palette_ufunc(d: Dictionary, fn: Callable[[np.ndarray], np.ndarr
     out_pal[used] = used_res
     unused = ~used
     if np.any(unused):
-        with np.errstate(all="ignore"):
-            out_pal[unused] = fn(d.palette[unused])
-    if used_caught and quiet is not None and hasattr(quiet, "found"):
-        for w in used_caught:
-            quiet.found.append((w, node.origin))
+        out_pal[unused] = used_res[0]
+    if used_caught:
+        if quiet is not None and hasattr(quiet, "found"):
+            for w in used_caught:
+                quiet.found.append((w, node.origin))
+        else:
+            for w in used_caught:
+                _warnings.warn(w.message, w.category)
     return True, out_pal
 
 
@@ -4745,16 +4761,18 @@ def _eval_dict_node(node: Node, quiet: Any = None) -> bool:
                 _bm_settle(node, res_u.copy(), RepKind.DENSE, quiet)
                 return True
             if op is np.bincount and len(d.shape) == 1 and d.dtype.kind in ("i", "u"):
-                used_pal = d.palette if d.palette_exact else d.palette[d.used_mask()]
+                used = d.used_mask()
+                used_pal = d.palette if d.palette_exact else d.palette[used]
                 if used_pal.size == 0:
                     _bm_settle(node, np.empty(0, dtype=np.int64), RepKind.DENSE, quiet)
                     return True
                 if np.min(used_pal) < 0:
                     raise ValueError("'list' argument must have no negative elements")
                 counts = d.counts()
+                used_cnt = counts if d.palette_exact else counts[used]
                 max_v = int(np.max(used_pal))
                 out_bc = np.zeros(max_v + 1, dtype=np.int64)
-                np.add.at(out_bc, d.palette.astype(np.intp, copy=False), counts)
+                np.add.at(out_bc, used_pal.astype(np.intp, copy=False), used_cnt)
                 _bm_settle(node, out_bc, RepKind.DENSE, quiet)
                 return True
         if op is np.unique and set(node.kwargs) == {"return_counts"} and node.kwargs["return_counts"]:
@@ -4811,7 +4829,7 @@ def _eval_dict_node(node: Node, quiet: Any = None) -> bool:
         a, b = vals
         ta, tb = types
         if ta is Dictionary and (np.isscalar(b) or (tb is np.ndarray and b.ndim == 0)):
-            b_val = b.item() if tb is np.ndarray else b
+            b_val = b[()] if tb is np.ndarray else b
             ok, out_pal = _dict_apply_palette_ufunc(a, lambda p: op(p, b_val), node, quiet)
             if ok and out_pal is not None and out_pal.dtype == node.dtype:
                 if op in _BM_CMP_CODES and out_pal.dtype == BOOLEAN and _bitmasks_enabled and a.size >= MIN_ELEMENTS:
@@ -4823,7 +4841,7 @@ def _eval_dict_node(node: Node, quiet: Any = None) -> bool:
                 _bm_settle(node, a.with_palette(out_pal), RepKind.DICTIONARY, quiet)
                 return True
         if tb is Dictionary and (np.isscalar(a) or (ta is np.ndarray and a.ndim == 0)):
-            a_val = a.item() if ta is np.ndarray else a
+            a_val = a[()] if ta is np.ndarray else a
             ok, out_pal = _dict_apply_palette_ufunc(b, lambda p: op(a_val, p), node, quiet)
             if ok and out_pal is not None and out_pal.dtype == node.dtype:
                 if op in _BM_CMP_CODES and out_pal.dtype == BOOLEAN and _bitmasks_enabled and b.size >= MIN_ELEMENTS:
@@ -4922,13 +4940,13 @@ def _eval_rle_node(node: Node, quiet: Any = None) -> bool:
         a, b = vals
         ta, tb = types
         if ta is RLE and (np.isscalar(b) or (tb is np.ndarray and b.ndim == 0)):
-            b_val = b.item() if tb is np.ndarray else b
+            b_val = b[()] if tb is np.ndarray else b
             out_vals = op(a.values, b_val)
             if out_vals.dtype == node.dtype:
                 _bm_settle(node, a.with_values(out_vals), RepKind.RLE, quiet)
                 return True
         if tb is RLE and (np.isscalar(a) or (ta is np.ndarray and a.ndim == 0)):
-            a_val = a.item() if ta is np.ndarray else a
+            a_val = a[()] if ta is np.ndarray else a
             out_vals = op(a_val, b.values)
             if out_vals.dtype == node.dtype:
                 _bm_settle(node, b.with_values(out_vals), RepKind.RLE, quiet)

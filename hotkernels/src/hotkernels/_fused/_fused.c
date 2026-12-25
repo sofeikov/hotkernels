@@ -8959,7 +8959,8 @@ py_dict_materialize(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
     }
     PyArrayObject *codes = (PyArrayObject *)args[0];
     PyArrayObject *palette = (PyArrayObject *)args[1];
-    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(palette) || PyArray_NDIM(palette) != 1) {
+    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_ISNOTSWAPPED(codes)
+        || !PyArray_IS_C_CONTIGUOUS(palette) || PyArray_NDIM(palette) != 1) {
         Py_RETURN_NONE;
     }
     int ctype = PyArray_TYPE(codes);
@@ -8967,8 +8968,22 @@ py_dict_materialize(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
         Py_RETURN_NONE;
     }
     size_t n = (size_t)PyArray_SIZE(codes);
+    if (n > 0 && PyArray_SIZE(palette) == 0) {
+        Py_RETURN_NONE;
+    }
     npy_intp itemsize = PyArray_ITEMSIZE(palette);
-    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(PyArray_NDIM(codes), PyArray_DIMS(codes), PyArray_TYPE(palette));
+    if (itemsize != 8 && itemsize != 4 && itemsize != 1) {
+        Py_RETURN_NONE;
+    }
+    PyArray_Descr *descr = PyArray_DESCR(palette);
+    if (PyDataType_REFCHK(descr)) {
+        Py_RETURN_NONE;
+    }
+    /* PyArray_NewFromDescr steals the descr reference even on failure. */
+    Py_INCREF(descr);
+    PyArrayObject *out = (PyArrayObject *)PyArray_NewFromDescr(
+        &PyArray_Type, descr, PyArray_NDIM(codes), PyArray_DIMS(codes),
+        NULL, NULL, 0, NULL);
     if (out == NULL) {
         return NULL;
     }
@@ -8989,15 +9004,11 @@ py_dict_materialize(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
         Py_END_ALLOW_THREADS
         return (PyObject *)out;
     }
-    if (itemsize == 1) {
-        Py_BEGIN_ALLOW_THREADS
-        if (ctype == NPY_UINT8) dict_mat_u8_1B((const uint8_t *)cptr, (const uint8_t *)pptr, (uint8_t *)optr, n);
-        else dict_mat_u16_1B((const uint16_t *)cptr, (const uint8_t *)pptr, (uint8_t *)optr, n);
-        Py_END_ALLOW_THREADS
-        return (PyObject *)out;
-    }
-    Py_DECREF(out);
-    Py_RETURN_NONE;
+    Py_BEGIN_ALLOW_THREADS
+    if (ctype == NPY_UINT8) dict_mat_u8_1B((const uint8_t *)cptr, (const uint8_t *)pptr, (uint8_t *)optr, n);
+    else dict_mat_u16_1B((const uint16_t *)cptr, (const uint8_t *)pptr, (uint8_t *)optr, n);
+    Py_END_ALLOW_THREADS
+    return (PyObject *)out;
 }
 
 static PyObject *
@@ -9008,7 +9019,7 @@ py_dict_bincount(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
         return NULL;
     }
     PyArrayObject *codes = (PyArrayObject *)args[0];
-    if (!PyArray_IS_C_CONTIGUOUS(codes)) {
+    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_ISNOTSWAPPED(codes)) {
         Py_RETURN_NONE;
     }
     int ctype = PyArray_TYPE(codes);
@@ -9065,7 +9076,7 @@ py_dict_cmp_bitmask(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
     }
     PyArrayObject *codes = (PyArrayObject *)args[0];
     PyArrayObject *bpal = (PyArrayObject *)args[1];
-    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(bpal)
+    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(bpal) || PyArray_NDIM(bpal) != 1
         || !PyArray_ISBEHAVED_RO(codes) || !PyArray_ISBEHAVED_RO(bpal) || PyArray_TYPE(bpal) != NPY_BOOL) {
         Py_RETURN_NONE;
     }
@@ -9097,12 +9108,22 @@ py_rle_materialize(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
     PyArrayObject *run_ends = (PyArrayObject *)args[1];
     npy_intp n = (npy_intp)PyLong_AsSsize_t(args[2]);
     if (PyErr_Occurred() || !PyArray_IS_C_CONTIGUOUS(values) || !PyArray_IS_C_CONTIGUOUS(run_ends)
-        || PyArray_TYPE(run_ends) != NPY_INT64) {
+        || !PyArray_ISNOTSWAPPED(run_ends) || PyArray_TYPE(run_ends) != NPY_INT64) {
         return PyErr_Occurred() ? NULL : Py_NewRef(Py_None);
     }
     size_t num_runs = (size_t)PyArray_SIZE(values);
     npy_intp itemsize = PyArray_ITEMSIZE(values);
-    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &n, PyArray_TYPE(values));
+    if (itemsize != 8 && itemsize != 4 && itemsize != 1) {
+        Py_RETURN_NONE;
+    }
+    PyArray_Descr *descr = PyArray_DESCR(values);
+    if (PyDataType_REFCHK(descr)) {
+        Py_RETURN_NONE;
+    }
+    /* PyArray_NewFromDescr steals the descr reference even on failure. */
+    Py_INCREF(descr);
+    PyArrayObject *out = (PyArrayObject *)PyArray_NewFromDescr(
+        &PyArray_Type, descr, 1, &n, NULL, NULL, 0, NULL);
     if (out == NULL) {
         return NULL;
     }
@@ -9119,14 +9140,10 @@ py_rle_materialize(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
         Py_END_ALLOW_THREADS
         return (PyObject *)out;
     }
-    if (itemsize == 1) {
-        Py_BEGIN_ALLOW_THREADS
-        rle_mat_1B((const uint8_t *)PyArray_DATA(values), ends, num_runs, (uint8_t *)PyArray_DATA(out), (size_t)n);
-        Py_END_ALLOW_THREADS
-        return (PyObject *)out;
-    }
-    Py_DECREF(out);
-    Py_RETURN_NONE;
+    Py_BEGIN_ALLOW_THREADS
+    rle_mat_1B((const uint8_t *)PyArray_DATA(values), ends, num_runs, (uint8_t *)PyArray_DATA(out), (size_t)n);
+    Py_END_ALLOW_THREADS
+    return (PyObject *)out;
 }
 
 static PyObject *
