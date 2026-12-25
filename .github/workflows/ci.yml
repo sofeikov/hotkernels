@@ -32,6 +32,7 @@ jobs:
       lazy_tests: ${{ steps.scope.outputs.lazy_tests }}
       numpy_range: ${{ steps.scope.outputs.numpy_range }}
       judge_kernels: ${{ steps.scope.outputs.judge_kernels }}
+      avx512_tests: ${{ steps.scope.outputs.avx512_tests }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -412,3 +413,85 @@ jobs:
       - run: |
           uv sync --no-install-package hotkernels
           uv run --no-sync python -m delivery.sanitize --memory-only --shard "${{ matrix.shard }}"
+
+  # Static x86-64-v4 checks on any AVX-512 kernels and scope-gated QEMU
+  # user-mode correctness checks (no timings, no cloud VMs, no secrets).
+  avx512-linux:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.avx512_tests == 'true')
+    runs-on: ubuntu-latest # x86-64, with clang and GNU binutils installed
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+      - name: Static AVX-512 kernel checks
+        run: |
+          uv sync --group dev
+          shopt -s nullglob
+          found=(kernels/*/x86_64_avx512/kernel.s)
+          for path in "${found[@]}"; do
+            kernel=$(basename "$(dirname "$(dirname "$path")")")
+            uv run --no-sync judge check "$kernel" --arch x86_64_avx512 --static-only --unlocked
+          done
+          uv run --no-sync python - <<'PY'
+          from judge.check import check, format_result
+          from judge.cli import FIXTURES
+
+          result = check(FIXTURES / "argmax_f32", arch="x86_64_avx512", static_only=True)
+          print(format_result(result, "argmax_f32"))
+          if not result.ok:
+              raise SystemExit(1)
+          PY
+      - name: QEMU user-mode AVX-512 kernel correctness checks
+        run: |
+          uv run --no-sync python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          from judge.check import build_all
+          from judge.cli import FIXTURES, KERNELS
+
+          targets = [FIXTURES / "argmax_f32"]
+          for asm in sorted(KERNELS.glob("*/x86_64_avx512/kernel.s")):
+              targets.append(asm.parent.parent)
+
+          for kernel_dir in targets:
+              built, failure, k = build_all(kernel_dir, arch="x86_64_avx512")
+              if failure is not None:
+                  raise SystemExit(f"build failed for {k.name}: {failure.category}: {failure.message}")
+              with tempfile.TemporaryDirectory() as tmp:
+                  progress = Path(tmp) / "progress"
+                  result = Path(tmp) / "result.json"
+                  cmd = [
+                      "qemu-x86_64", "-cpu", "max",
+                      ".venv/bin/python", "-m", "judge.worker",
+                      str(built.kernel_dir), str(built.kernel), str(built.harness),
+                      str(progress), str(result), str(int.from_bytes(os.urandom(4), "little")),
+                  ]
+                  proc = subprocess.run(cmd, check=False)
+                  if proc.returncode != 0 or not result.exists():
+                      raise SystemExit(f"QEMU worker crashed for {k.name} (rc={proc.returncode})")
+                  outcome = json.loads(result.read_text())
+                  if not outcome.get("ok"):
+                      raise SystemExit(f"QEMU check failed for {k.name}: {outcome}")
+                  print(f"PASS {k.name} (x86_64_avx512, QEMU): {outcome['cases']} cases")
+          PY
+      - name: QEMU user-mode bitpacked and bitmask tests
+        env:
+          HOTKERNELS_ISA: avx512
+        run: |
+          files=(tests/test_lazy_bitpacked.py tests/test_lazy_replay_bitmask.py)
+          for extra in tests/test_avx512_bitpacked.py tests/test_avx512_dispatch.py; do
+            if [ -f "$extra" ]; then
+              files+=("$extra")
+            fi
+          done
+          qemu-x86_64 -cpu max .venv/bin/python -m pytest "${files[@]}"
