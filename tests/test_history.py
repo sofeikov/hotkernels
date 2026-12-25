@@ -296,6 +296,14 @@ def test_history_check_quiet_severe_collapse_respects_noise_spread(tmp_path: Pat
     res = H.check_fusion_runs([r1, r2, collapse], MACHINE, workload_names=_WORKLOADS, cwd=tmp_path)
     assert [(f.kind, f.program) for f in res.findings] == [(H.FINDING_COLLAPSE, "flame")]
 
+    # A quiet rerun collapse on the same commit must not inflate its own noise spread.
+    prev_commit = _make_fusion_run(COMMIT, "2026-12-01T02:00:00+00:00", [_row("flame", speedup=2.0)])
+    good_same = _make_fusion_run(OTHER, "2026-12-02T02:00:00+00:00", [_row("flame", speedup=2.0)])
+    bad_rerun = _make_fusion_run(OTHER, "2026-12-02T04:00:00+00:00", [_row("flame", speedup=1.0)])
+    res_rerun = H.check_fusion_runs([prev_commit, good_same, bad_rerun], MACHINE, workload_names=_WORKLOADS, cwd=tmp_path)
+    assert [(f.kind, f.program) for f in res_rerun.findings] == [(H.FINDING_COLLAPSE, "flame")]
+    assert res_rerun.movers[0].noise_spread is None
+
 
 def test_history_check_separates_workloads_and_corpus_geomeans(tmp_path: Path):
     """A large gain in corpus programs cannot mask a drop in workload programs."""

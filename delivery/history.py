@@ -889,6 +889,7 @@ def check_fusion_runs(
                            None, None, (), (), (),
                            f"version change immediately before {current.commit[:SHORT_COMMIT]}; no comparable baseline")
 
+    prior_runs = machine_runs[:-1]
     baseline_commit = prior_groups[0][0].commit
     baseline_commit_list = tuple(group[0].commit for group in prior_groups)
     current_replay_enabled = bool(current.meta.get("replay"))
@@ -935,7 +936,7 @@ def check_fusion_runs(
         else:
             corpus_pairs.append((base_speedup, curr_speedup))
 
-        spread = _noise_spread(program_series(machine_runs, machine, name, FUSED), requires, version_key)
+        spread = _noise_spread(program_series(prior_runs, machine, name, FUSED), requires, version_key)
         movers.append(TimingMover(name, "workload" if is_workload else "corpus",
                                   base_speedup, curr_speedup, delta, spread))
 
