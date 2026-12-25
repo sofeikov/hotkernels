@@ -448,6 +448,7 @@ jobs:
               raise SystemExit(1)
           PY
       - name: QEMU user-mode AVX-512 kernel correctness checks
+        id: qemu_v4
         run: |
           uv run --no-sync python - <<'PY'
           import json
@@ -461,6 +462,14 @@ jobs:
           from judge.cli import FIXTURES, KERNELS
 
           V4_FEATURES = ("avx512f", "avx512cd", "avx512bw", "avx512dq", "avx512vl")
+
+
+          def write_output(key: str, value: str) -> None:
+              """Append a key=value line to `$GITHUB_OUTPUT` when running in Actions."""
+              out = os.environ.get("GITHUB_OUTPUT")
+              if out:
+                  with open(out, "a") as fh:
+                      fh.write(f"{key}={value}\n")
 
 
           def qemu_supports_v4() -> tuple[bool, str]:
@@ -503,6 +512,7 @@ jobs:
 
 
           supported, reason = qemu_supports_v4()
+          write_output("has_v4", "true" if supported else "false")
           if not supported:
               print(f"SKIP QEMU AVX-512 kernel runtime checks: {reason} (covered on native AVX-512 hardware)")
               raise SystemExit(0)
@@ -532,9 +542,10 @@ jobs:
                       raise SystemExit(f"QEMU check failed for {k.name}: {outcome}")
                   print(f"PASS {k.name} (x86_64_avx512, QEMU): {outcome['cases']} cases")
           PY
-      - name: QEMU user-mode bitpacked and bitmask tests
+      - name: Bitpacked, bitmask, and AVX-512 dispatch tests
         env:
           HOTKERNELS_ISA: avx512
+          HAS_V4: ${{ steps.qemu_v4.outputs.has_v4 }}
         run: |
           files=(tests/test_lazy_bitpacked.py tests/test_lazy_replay_bitmask.py)
           for extra in tests/test_avx512_bitpacked.py tests/test_avx512_dispatch.py; do
@@ -542,4 +553,9 @@ jobs:
               files+=("$extra")
             fi
           done
-          qemu-x86_64 -cpu max .venv/bin/python -m pytest "${files[@]}"
+          if [ "$HAS_V4" = "true" ]; then
+            qemu-x86_64 -cpu max .venv/bin/python -m pytest "${files[@]}"
+          else
+            echo "Running natively (QEMU TCG lacks x86-64-v4; verifies HOTKERNELS_ISA=avx512 fallback)."
+            .venv/bin/python -m pytest "${files[@]}"
+          fi
