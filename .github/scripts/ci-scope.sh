@@ -50,7 +50,7 @@ JUDGE_KERNELS="^(judge/|kernels/(interp_f64|nanstd_cols_f64|nanstd_rows_f64|nans
 # What the AVX-512 static and QEMU user-mode job checks: any AVX-512 kernel,
 # runtime dispatch plumbing, bitpacked/bitmask SIMD C files, AVX-512 tests,
 # judge, or shared environment.
-AVX512_TESTS="^(kernels/[^/]+/x86_64_avx512/|hotkernels/src/hotkernels/(_x86_caps\.h|_binding/|environment\.py|_fused/(_bitpacked|_bp256|_bp256_simd|_bitmask)\.(c|h))$|hotkernels/tools/|tests/test_avx512_[^/]+\.py$|judge/|${SHARED_ENV})"
+AVX512_TESTS="^(kernels/[^/]+/x86_64_avx512/|hotkernels/src/hotkernels/(_binding/|_x86_caps\.h$|environment\.py$|_fused/(_bitpacked|_bp256|_bp256_simd|_bitmask)\.(c|h)$)|hotkernels/tools/|tests/test_avx512_[^/]+\.py$|judge/|${SHARED_ENV})"
 
 emit_match() {
   local key="$1" pattern="$2" content="$3"

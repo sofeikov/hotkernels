@@ -438,7 +438,15 @@ jobs:
             kernel=$(basename "$(dirname "$(dirname "$path")")")
             uv run --no-sync judge check "$kernel" --arch x86_64_avx512 --static-only --unlocked
           done
-          uv run --no-sync judge check argmax_f32 --arch x86_64_avx512 --static-only --unlocked
+          uv run --no-sync python - <<'PY'
+          from judge.check import check, format_result
+          from judge.cli import FIXTURES
+
+          result = check(FIXTURES / "argmax_f32", arch="x86_64_avx512", static_only=True)
+          print(format_result(result, "argmax_f32"))
+          if not result.ok:
+              raise SystemExit(1)
+          PY
       - name: QEMU user-mode AVX-512 kernel correctness checks
         run: |
           uv run --no-sync python - <<'PY'
