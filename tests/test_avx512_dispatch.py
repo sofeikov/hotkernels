@@ -80,6 +80,22 @@ def test_rename_exported_symbol_without_size_directive() -> None:
     assert "\ncos_inexact_f64_avx512:\n" in out
 
 
+def test_rename_exported_symbol_spaced_size_expr() -> None:
+    """`.size` expressions written as `. - <name>` rename both occurrences."""
+    gen = _load_generate_module()
+    src = textwrap.dedent(
+        """\
+            .globl exp_inexact_f64
+            .type exp_inexact_f64, @function
+        exp_inexact_f64:
+            ret
+            .size exp_inexact_f64, . - exp_inexact_f64
+        """
+    )
+    out = gen.rename_exported_symbol(src, "exp_inexact_f64", "exp_inexact_f64_avx512")
+    assert ".size exp_inexact_f64_avx512, . - exp_inexact_f64_avx512" in out
+
+
 @pytest.mark.parametrize(
     ("asm", "match"),
     [
@@ -210,12 +226,12 @@ def test_write_fused_kernel_set_synthetic_avx512(tmp_path: Path, monkeypatch: py
         src_dir = ROOT / "kernels" / math_name
         dst_dir = fake_kernels / math_name
         shutil.copytree(src_dir, dst_dir)
-    # Add synthetic AVX-512 variants for one unary math kernel and one wrapped binary kernel.
-    for target in ("cos_inexact_f64", "pow_inexact_f64"):
+    # Add synthetic AVX-512 variants for one unary math kernel and wrapped binary kernels.
+    for target in ("cos_inexact_f64", "pow_inexact_f64", "atan2_inexact_f64"):
         avx_dir = fake_kernels / target / "x86_64_avx512"
         avx_dir.mkdir(parents=True)
         avx_dir.joinpath("kernel.s").write_text(
-            f".globl {target}\n.type {target}, @function\n{target}:\n    ret\n.size {target}, .-{target}\n"
+            f".globl {target}\n.type {target}, @function\n{target}:\n    ret\n.size {target}, . - {target}\n"
         )
     monkeypatch.setattr(gen, "KERNELS_DIR", fake_kernels)
     out_dir = tmp_path / "fused_x86_64"
@@ -224,11 +240,16 @@ def test_write_fused_kernel_set_synthetic_avx512(tmp_path: Path, monkeypatch: py
     asm_list = (out_dir / "assembly-sources.txt").read_text().splitlines()
     assert "cos_inexact_f64_avx512.s" in asm_list
     assert "pow_inexact_f64_avx512.s" in asm_list
+    assert "atan2_inexact_f64_avx512.s" in asm_list
     header = (out_dir / "_fused_kernels.h").read_text()
     assert "extern void cos_inexact_f64_avx512(void);" in header
     assert "extern void pow_inexact_f64_avx512(" in header
+    assert "extern void atan2_inexact_f64_avx512(void);" not in header
+    assert "extern void atan2_inexact_f64_avx512(" in header
     assert "fused_pow_vs_inexact_f64_avx512(" in header
     assert "fused_pow_sv_inexact_f64_avx512(" in header
+    assert "fused_atan2_vs_inexact_f64_avx512(" in header
+    assert "fused_atan2_sv_inexact_f64_avx512(" in header
     assert "static fused_kernel KERNELS[]" in header
     assert "hk_fused_init_dispatch(void)" in header
 

@@ -275,7 +275,7 @@ def rename_exported_symbol(source_text: str, name: str, new_name: str) -> str:
     vis_re = re.compile(rf"^(\s*\.(?:hidden|protected|internal)\s+){esc}(\b.*)$")
     type_re = re.compile(rf"^(\s*\.type\s+){esc}(\s*,.*)$")
     size_re = re.compile(rf"^(\s*\.size\s+){esc}(\s*,\s*)(.*)$")
-    size_end_re = re.compile(rf"(\.-\s*){esc}(\b)")
+    size_end_re = re.compile(rf"(\.\s*-\s*){esc}(\b)")
     label_re = re.compile(rf"^(\s*){esc}(\s*:.*)$")
 
     globl_count = 0
@@ -670,6 +670,9 @@ def _write_fused_kernel_set(out_dir: Path, arch: str) -> None:
             "vector_order": list(vector_order),
             "scalar_order": list(scalar_order),
         })
+    # Skip untyped `(void)` prototypes for symbols that already receive a typed
+    # backing declaration for scalar-broadcast wrappers (e.g. `atan2_inexact_f64`).
+    avx512_direct_symbols = [s for s in avx512_direct_symbols if s not in emitted_backing_decls]
     (out_dir / FUSED_HEADER).write_text(
         env.get_template("fused_kernels.h.j2").render(
             kernels=entries,
