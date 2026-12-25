@@ -21,9 +21,10 @@ import warnings
 from dataclasses import dataclass
 
 import hotkernels
+import numpy as np
 import pytest
 
-from prototypes.lazy import compressed, fuse, get_lazy, graph, replay
+from prototypes.lazy import array, compressed, fuse, get_lazy, graph, replay
 from prototypes.lazy.programs import corpus, fusion_time
 
 # Only the production C-core path uses `at_once_below` and matches `fusion_time`.
@@ -221,6 +222,30 @@ BUDGETS: dict[str, Budget] = {
 }
 
 
+# Small float64 vector length used to trigger `_core.c`'s one-time elision probe.
+CALIBRATION_SIZE = 8
+
+
+def _calibrate_core_elision() -> None:
+    """Trigger `_core.c`'s one-time temporary-elision calibration outside any graph.
+
+    The first call to a `call_loop` binary op in a fresh process runs
+    `_local_check` inside `_core.c`. If that fires while `graph._pending` is
+    non-empty (for example, when `attention` runs first in a fresh xdist
+    worker), `_local_check` triggers one extra `evaluate.compute()` call.
+    Running it once here keeps `attention`'s `graphs` count deterministic
+    before `_clear_lazy_caches()` empties all shape, plan, and fitting caches.
+    """
+    fuse.enable(install=False)
+    try:
+        array.bare_arrays(False)
+        lazy_np = get_lazy()
+        sample = lazy_np.asarray(np.ones(CALIBRATION_SIZE, dtype=np.float64))
+        _ = sample + 1.0
+    finally:
+        fuse.disable()
+
+
 def _clear_lazy_caches() -> None:
     """Clear all shape, plan, fitting, and replay caches before a cold or replay pass."""
     graph._specs.clear()
@@ -342,6 +367,8 @@ def test_program_structural_budgets(name: str, lazy_core: str) -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             with hotkernels.enabled():
+                # Run `_core.c`'s one-time elision self-check outside any pending graph.
+                _calibrate_core_elision()
                 # Cold pass: empty shape, plan, fitting, and replay caches.
                 _clear_lazy_caches()
                 _reset_materializations()
