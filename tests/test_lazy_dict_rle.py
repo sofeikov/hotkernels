@@ -330,3 +330,10 @@ def test_dictionary_comparisons_and_repeated_sums(comp_on, card):
     first = np.sum(encoded).gather()
     again = np.sum(encoded).gather()
     assert same_bits(dense.sum(), first) and same_bits(first, again)
+
+
+def test_dict_kernels_reject_non_native_byte_order(comp_on):
+    """The dictionary C kernels return None for byte-swapped buffers instead of reading raw bytes."""
+    codes_u8 = numpy.zeros(10, dtype=numpy.uint8)
+    assert fuse._fused.dict_sum_i64_small(codes_u8, numpy.array([0, 1], dtype=">i8")) is None
+    assert fuse._fused.dict_cmp_bitmask(numpy.zeros(10, dtype=">u2"), numpy.array([True, False])) is None

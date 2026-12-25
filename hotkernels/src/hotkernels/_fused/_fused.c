@@ -9039,6 +9039,7 @@ py_dict_sum_i64_small(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
     PyArrayObject *codes = (PyArrayObject *)args[0];
     PyArrayObject *palette = (PyArrayObject *)args[1];
     if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(palette)
+        || !PyArray_ISBEHAVED_RO(codes) || !PyArray_ISBEHAVED_RO(palette)
         || PyArray_TYPE(palette) != NPY_INT64 || PyArray_TYPE(codes) != NPY_UINT8) {
         Py_RETURN_NONE;
     }
@@ -9063,7 +9064,8 @@ py_dict_cmp_bitmask(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
     }
     PyArrayObject *codes = (PyArrayObject *)args[0];
     PyArrayObject *bpal = (PyArrayObject *)args[1];
-    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(bpal) || PyArray_TYPE(bpal) != NPY_BOOL) {
+    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(bpal)
+        || !PyArray_ISBEHAVED_RO(codes) || !PyArray_ISBEHAVED_RO(bpal) || PyArray_TYPE(bpal) != NPY_BOOL) {
         Py_RETURN_NONE;
     }
     int ctype = PyArray_TYPE(codes);
