@@ -24,10 +24,57 @@
 /* ------------------------------------------------------------------ AVX2 */
 #if defined(__x86_64__)
 #include <immintrin.h>
+
+#if __has_include("../_x86_caps.h")
+#include "../_x86_caps.h"
+#elif !defined(HK_X86_CAPS_FALLBACK_STUB)
+#define HK_X86_CAPS_FALLBACK_STUB
+#include <stdbool.h>
+typedef enum {
+    HK_ISA_SCALAR = 0,
+    HK_ISA_AVX2 = 1,
+    HK_ISA_AVX512 = 2,
+    HK_ISA_AVX512_VBMI2 = 3
+} hk_isa_level;
+typedef struct {
+    hk_isa_level level;
+    hk_isa_level hw_level;
+    bool throttled_intel;
+    bool forced_override;
+    const char *label;
+    const char *note;
+} hk_x86_caps_info;
+static inline const hk_x86_caps_info *
+hk_x86_caps(void)
+{
+    static hk_x86_caps_info info;
+    static int inited = 0;
+    if (!inited) {
+        int avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")
+                   && __builtin_cpu_supports("popcnt");
+        info.hw_level = avx2 ? HK_ISA_AVX2 : HK_ISA_SCALAR;
+        info.level = info.hw_level;
+        info.throttled_intel = false;
+        info.forced_override = false;
+        info.label = info.level == HK_ISA_AVX2 ? "x86-64-v3 (AVX2)" : "scalar";
+        info.note = "";
+        inited = 1;
+    }
+    return &info;
+}
+static inline __attribute__((unused)) hk_isa_level hk_x86_isa_level(void) { return hk_x86_caps()->level; }
+static inline __attribute__((unused)) bool hk_has_avx2(void) { return hk_x86_isa_level() >= HK_ISA_AVX2; }
+static inline __attribute__((unused)) bool hk_has_avx512(void) { return hk_x86_isa_level() >= HK_ISA_AVX512; }
+static inline __attribute__((unused)) bool hk_has_avx512_vbmi2(void) { return hk_x86_isa_level() >= HK_ISA_AVX512_VBMI2; }
+#endif
+
 #define BP_HAVE_SIMD 1
 #define BP_TGT __attribute__((target("avx2,bmi2,popcnt")))
 #define BP_INL static inline __attribute__((always_inline, target("avx2,bmi2,popcnt")))
+#define BP512_TGT __attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,bmi2,popcnt")))
+#define BP512_INL static inline __attribute__((always_inline, target("avx512f,avx512vl,avx512bw,avx512dq,bmi2,popcnt")))
 typedef __m256i bv;
+typedef __m512i bv512;
 
 BP_INL bv bv_load(const void *p) { return _mm256_loadu_si256((const __m256i *)p); }
 BP_INL void bv_store(void *p, bv v) { _mm256_storeu_si256((__m256i *)p, v); }
@@ -151,6 +198,164 @@ BP_INL void bv_dec64(unsigned T, bv v, __m256i base, int64_t *out)
             bv_store(out + 4 * q, _mm256_add_epi64(base, _mm256_cvtepu32_epi64(h[q])));
         }
     }
+}
+
+/* ------------------------------------------------------------------ AVX-512 (x86-64-v4) */
+/* Pairs two 256-bit groups (512 values) into one zmm register for field extraction, shifts,
+ * sums, and direct k-register unsigned compares with zero movemask/pack shuffles. Single-group
+ * tails also use EVEX 256-bit k-register compares and 512-bit widened stores. */
+BP512_INL bv512 bv512_load(const void *p) { return _mm512_loadu_si512(p); }
+BP512_INL void bv512_store(void *p, bv512 v) { _mm512_storeu_si512(p, v); }
+BP512_INL bv512 bv512_and(bv512 a, bv512 b) { return _mm512_and_si512(a, b); }
+BP512_INL bv512 bv512_or(bv512 a, bv512 b) { return _mm512_or_si512(a, b); }
+BP512_INL bv512 bv512_xor(bv512 a, bv512 b) { return _mm512_xor_si512(a, b); }
+BP512_INL bv512 bv512_zero(void) { return _mm512_setzero_si512(); }
+BP512_INL bv512 bv512_join(bv lo, bv hi)
+{
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+BP512_INL bv512 bv512_load_pair(const void *lo, const void *hi)
+{
+    return bv512_join(_mm256_loadu_si256((const __m256i *)lo),
+                      _mm256_loadu_si256((const __m256i *)hi));
+}
+BP512_INL void bv512_store_pair(void *lo, void *hi, bv512 v)
+{
+    _mm256_storeu_si256((__m256i *)lo, _mm512_castsi512_si256(v));
+    _mm256_storeu_si256((__m256i *)hi, _mm512_extracti64x4_epi64(v, 1));
+}
+BP512_INL bv512 bv512_set1(unsigned T, uint64_t x)
+{
+    return T == 8 ? _mm512_set1_epi8((char)x) : T == 16 ? _mm512_set1_epi16((short)x)
+         : T == 32 ? _mm512_set1_epi32((int)x) : _mm512_set1_epi64((long long)x);
+}
+BP512_INL bv512 bv512_shr_dirty(unsigned T, bv512 v, unsigned s)
+{
+    __m128i c = _mm_cvtsi32_si128((int)s);
+    return T <= 16 ? _mm512_srl_epi16(v, c) : T == 32 ? _mm512_srl_epi32(v, c) : _mm512_srl_epi64(v, c);
+}
+BP512_INL bv512 bv512_shl_dirty(unsigned T, bv512 v, unsigned s)
+{
+    __m128i c = _mm_cvtsi32_si128((int)s);
+    return T <= 16 ? _mm512_sll_epi16(v, c) : T == 32 ? _mm512_sll_epi32(v, c) : _mm512_sll_epi64(v, c);
+}
+BP512_INL bv512 bv512_add(unsigned T, bv512 a, bv512 b)
+{
+    return T == 8 ? _mm512_add_epi8(a, b) : T == 16 ? _mm512_add_epi16(a, b)
+         : T == 32 ? _mm512_add_epi32(a, b) : _mm512_add_epi64(a, b);
+}
+BP512_INL bv512 bv512_sub(unsigned T, bv512 a, bv512 b)
+{
+    return T == 8 ? _mm512_sub_epi8(a, b) : T == 16 ? _mm512_sub_epi16(a, b)
+         : T == 32 ? _mm512_sub_epi32(a, b) : _mm512_sub_epi64(a, b);
+}
+BP512_INL bv512 bv512_addw(unsigned T, bv512 acc, bv512 v)
+{
+    if (T == 8) return _mm512_add_epi64(acc, _mm512_sad_epu8(v, _mm512_setzero_si512()));
+    if (T == 16) return _mm512_add_epi32(acc, _mm512_add_epi32(_mm512_and_si512(v, _mm512_set1_epi32(0xFFFF)),
+                                                               _mm512_srli_epi32(v, 16)));
+    if (T == 32) return _mm512_add_epi64(acc, _mm512_add_epi64(_mm512_and_si512(v, _mm512_set1_epi64(0xFFFFFFFF)),
+                                                               _mm512_srli_epi64(v, 32)));
+    return _mm512_add_epi64(acc, v);
+}
+BP512_INL uint64_t bv512_acc_total(unsigned T, bv512 acc)
+{
+    if (T == 16)
+        acc = _mm512_add_epi64(_mm512_and_si512(acc, _mm512_set1_epi64(0xFFFFFFFF)), _mm512_srli_epi64(acc, 32));
+    return (uint64_t)_mm512_reduce_add_epi64(acc);
+}
+/* Direct unsigned compare masks across 512 bits (no sign-bit XOR bias needed even at w == T). */
+BP512_INL uint64_t bv512_gt_mask(unsigned T, bv512 a, bv512 b)
+{
+    return T == 8  ? (uint64_t)_mm512_cmp_epu8_mask(a, b, _MM_CMPINT_NLE)
+         : T == 16 ? (uint64_t)_mm512_cmp_epu16_mask(a, b, _MM_CMPINT_NLE)
+         : T == 32 ? (uint64_t)_mm512_cmp_epu32_mask(a, b, _MM_CMPINT_NLE)
+                   : (uint64_t)_mm512_cmp_epu64_mask(a, b, _MM_CMPINT_NLE);
+}
+BP512_INL uint64_t bv512_eq_mask(unsigned T, bv512 a, bv512 b)
+{
+    return T == 8  ? (uint64_t)_mm512_cmp_epu8_mask(a, b, _MM_CMPINT_EQ)
+         : T == 16 ? (uint64_t)_mm512_cmp_epu16_mask(a, b, _MM_CMPINT_EQ)
+         : T == 32 ? (uint64_t)_mm512_cmp_epu32_mask(a, b, _MM_CMPINT_EQ)
+                   : (uint64_t)_mm512_cmp_epu64_mask(a, b, _MM_CMPINT_EQ);
+}
+/* Direct unsigned compare masks for a single 256-bit row using EVEX VL/BW/DQ. */
+BP512_INL uint64_t bv256_gt_mask_evex(unsigned T, bv a, bv b)
+{
+    return T == 8  ? (uint64_t)_mm256_cmp_epu8_mask(a, b, _MM_CMPINT_NLE)
+         : T == 16 ? (uint64_t)_mm256_cmp_epu16_mask(a, b, _MM_CMPINT_NLE)
+         : T == 32 ? (uint64_t)_mm256_cmp_epu32_mask(a, b, _MM_CMPINT_NLE)
+                   : (uint64_t)(_mm256_cmp_epu64_mask(a, b, _MM_CMPINT_NLE) & 0xFu);
+}
+BP512_INL uint64_t bv256_eq_mask_evex(unsigned T, bv a, bv b)
+{
+    return T == 8  ? (uint64_t)_mm256_cmp_epu8_mask(a, b, _MM_CMPINT_EQ)
+         : T == 16 ? (uint64_t)_mm256_cmp_epu16_mask(a, b, _MM_CMPINT_EQ)
+         : T == 32 ? (uint64_t)_mm256_cmp_epu32_mask(a, b, _MM_CMPINT_EQ)
+                   : (uint64_t)(_mm256_cmp_epu64_mask(a, b, _MM_CMPINT_EQ) & 0xFu);
+}
+BP512_INL bv512 bv512_addp(unsigned T, bv512 acc, bv512 v)
+{
+    if (T == 8) return _mm512_add_epi16(acc, _mm512_maddubs_epi16(v, _mm512_set1_epi8(1)));
+    return bv512_addw(T, acc, v);
+}
+/* One 256-bit row widened to int64 with base added using 512-bit stores. */
+BP512_INL void bv512_dec64_row(unsigned T, bv v, bv512 base, int64_t *out)
+{
+    if (T == 64) {
+        _mm256_storeu_si256((__m256i *)out, _mm256_add_epi64(_mm512_castsi512_si256(base), v));
+        return;
+    }
+    if (T == 32) {
+        bv512_store(out, _mm512_add_epi64(base, _mm512_cvtepu32_epi64(v)));
+        return;
+    }
+    __m128i h[2] = { _mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1) };
+    BP_UNROLL
+    for (int q = 0; q < 2; q++) {
+        if (T == 16) {
+            bv512_store(out + 8 * q, _mm512_add_epi64(base, _mm512_cvtepu16_epi64(h[q])));
+        } else {
+            bv512_store(out + 16 * q,     _mm512_add_epi64(base, _mm512_cvtepu8_epi64(h[q])));
+            bv512_store(out + 16 * q + 8, _mm512_add_epi64(base, _mm512_cvtepu8_epi64(_mm_srli_si128(h[q], 8))));
+        }
+    }
+}
+/* Row r of a pair of groups starting at src0 and src1 (separated by 32 * w bytes). */
+BP512_INL bv512 bp512_field_pair(const uint8_t *restrict src0, const uint8_t *restrict src1,
+                                 unsigned T, unsigned w, unsigned r)
+{
+    unsigned bit = r * w, k = bit / T, s = bit % T;
+    uint64_t ones = T == 64 ? ~UINT64_C(0) : (UINT64_C(1) << T) - 1;
+    uint64_t wmask = w == 64 ? ~UINT64_C(0) : (UINT64_C(1) << w) - 1;
+    bv512 cur = bv512_load_pair(src0 + 32 * (size_t)k, src1 + 32 * (size_t)k);
+    if (w == T) return cur;
+    if (s == 0) return bv512_and(cur, bv512_set1(T, wmask));
+    if (s + w <= T) {
+        bv512 v = bv512_shr_dirty(T, cur, s);
+        return (s + w < T || T == 8) ? bv512_and(v, bv512_set1(T, wmask)) : v;
+    }
+    bv512 next = bv512_load_pair(src0 + 32 * (size_t)(k + 1), src1 + 32 * (size_t)(k + 1));
+    bv512 lo = bv512_shr_dirty(T, cur, s), hi = bv512_shl_dirty(T, next, T - s);
+    if (T == 8) {
+        uint64_t m = ones >> s;
+        return bv512_or(bv512_and(lo, bv512_set1(T, m)), bv512_and(hi, bv512_set1(T, wmask & ~m)));
+    }
+    return bv512_and(bv512_or(lo, hi), bv512_set1(T, wmask));
+}
+BP512_INL bv512 bp512_field_pair_var(const uint8_t *restrict src0, const uint8_t *restrict src1,
+                                     unsigned T, unsigned w, unsigned r, bv512 wmask)
+{
+    unsigned bit = r * w, s = bit % T;
+    size_t k0 = (size_t)(bit / T), k1 = (size_t)((bit + w - 1) / T);
+    bv512 lo = bv512_shr_dirty(T, bv512_load_pair(src0 + 32 * k0, src1 + 32 * k0), s);
+    bv512 hi = bv512_shl_dirty(T, bv512_load_pair(src0 + 32 * k1, src1 + 32 * k1), T - s);
+    if (T == 8) {
+        bv512 m = bv512_set1(8, 0xFFu >> s);
+        lo = bv512_and(lo, m);
+        hi = bv512_xor(hi, bv512_and(hi, m));
+    }
+    return bv512_and(bv512_or(lo, hi), wmask);
 }
 
 /* ------------------------------------------------------------------ NEON */
@@ -570,6 +775,250 @@ BP_INL void bp_prefix_rows(const uint8_t *restrict rows, size_t n, unsigned T, u
     }
 #endif
 }
+#if defined(__x86_64__)
+typedef struct { bv512 part, acc[2]; uint64_t wlo, whi; } bp512_state;
+
+BP512_INL void bp512_sink_pair(bp512_state *st, const bp_ctx *c, bv512 v, unsigned T, unsigned w,
+                               int op, bv512 k, bv512 vlo, uint64_t *restrict words,
+                               int64_t *restrict out, uint8_t *restrict raw, unsigned r)
+{
+    unsigned L = 256 / T, R = T / 4;
+    if (op == BP_SUM) {
+        unsigned run = T - w >= 6 ? 64 : 1u << (T - w);
+        bv512 *acc = &st->acc[(r / run) & 1];
+        if (T == 64) { *acc = bv512_add(64, *acc, v); return; }
+        if (run == 1) { *acc = bv512_addw(T, *acc, v); return; }
+        st->part = r % run == 0 ? v : bv512_add(T, st->part, v);
+        if (r % run == run - 1 || r == T - 1) *acc = bv512_addw(T, *acc, st->part);
+    } else if (op == BP_GT || op == BP_EQ || op == BP_RANGE) {
+        uint64_t mk = op == BP_GT ? bv512_gt_mask(T, v, k)
+                    : op == BP_EQ ? bv512_eq_mask(T, v, k)
+                                  : bv512_gt_mask(T, bv512_sub(T, v, vlo), k);
+        uint64_t half_bits = L;
+        uint64_t half_mask = half_bits == 64 ? ~UINT64_C(0) : (UINT64_C(1) << half_bits) - 1;
+        unsigned slot = r % R;
+        if (slot == 0) {
+            st->wlo = mk & half_mask;
+            st->whi = (mk >> half_bits) & half_mask;
+        } else {
+            st->wlo |= (mk & half_mask) << (slot * half_bits);
+            st->whi |= ((mk >> half_bits) & half_mask) << (slot * half_bits);
+        }
+        if (slot == R - 1) {
+            uint64_t flip = op == BP_RANGE ? ~c->inv : c->inv;
+            words[r / R] = st->wlo ^ flip;
+            words[4 + r / R] = st->whi ^ flip;
+        }
+    } else if (op == BP_DEC64) {
+        bv512_dec64_row(T, _mm512_castsi512_si256(v), k, out + (size_t)r * L);
+        bv512_dec64_row(T, _mm512_extracti64x4_epi64(v, 1), k, out + 256 + (size_t)r * L);
+    } else {
+        bv512_store_pair(raw + 32 * (size_t)r, raw + 32 * (size_t)(T + r), v);
+    }
+}
+
+BP512_INL uint64_t bp512_finish(const bp512_state *st, unsigned T, int op)
+{
+    return op == BP_SUM ? bv512_acc_total(T, st->acc[0]) + bv512_acc_total(T, st->acc[1]) : 0;
+}
+
+BP512_INL bv512 bp512_operand(const bp_ctx *c, unsigned T, int op)
+{
+    return op == BP_DEC64 ? bv512_set1(64, (uint64_t)c->base) : bv512_set1(T, c->thr);
+}
+
+/* Single-group EVEX fallback for an odd group count: still uses direct k-register compares and
+ * 512-bit widened stores. */
+BP512_INL void bp512_kernel_one(const uint8_t *restrict src, bp_ctx *c, unsigned T, unsigned w, int op,
+                                bv512 k512, bv k, bv vlo, uint64_t *words, int64_t *out, uint8_t *raw,
+                                uint64_t *acc_out)
+{
+    unsigned L = 256 / T, R = T / 4;
+    bv acc0 = bv_zero(), acc1 = bv_zero(), part = bv_zero();
+    uint64_t word = 0;
+    BP_UNROLL
+    for (unsigned r = 0; r < T; r++) {
+        bv v = bp_field(src, T, w, r);
+        if (op == BP_SUM) {
+            unsigned run = T - w >= 6 ? 64 : 1u << (T - w);
+            bv *acc = ((r / run) & 1) ? &acc1 : &acc0;
+            if (T == 64) { *acc = bv_add(64, *acc, v); }
+            else if (run == 1) { *acc = bv_addw(T, *acc, v); }
+            else {
+                part = r % run == 0 ? v : bv_add(T, part, v);
+                if (r % run == run - 1 || r == T - 1) *acc = bv_addw(T, *acc, part);
+            }
+        } else if (op == BP_GT || op == BP_EQ || op == BP_RANGE) {
+            uint64_t mk = op == BP_GT ? bv256_gt_mask_evex(T, v, k)
+                        : op == BP_EQ ? bv256_eq_mask_evex(T, v, k)
+                                      : bv256_gt_mask_evex(T, bv_sub(T, v, vlo), k);
+            unsigned slot = r % R;
+            word = slot == 0 ? mk : (word | (mk << (slot * L)));
+            if (slot == R - 1) words[r / R] = word ^ (op == BP_RANGE ? ~c->inv : c->inv);
+        } else if (op == BP_DEC64) {
+            bv512_dec64_row(T, v, k512, out + (size_t)r * L);
+        } else {
+            bv_store(raw + 32 * (size_t)r, v);
+        }
+    }
+    if (op == BP_SUM) *acc_out += bv_acc_total(T, acc0) + bv_acc_total(T, acc1);
+}
+
+BP512_INL void bp512_kernel_one_var(const uint8_t *restrict src, bp_ctx *c, unsigned T, unsigned w, int op,
+                                    bv512 k512, bv k, bv vlo, bv wmask, uint64_t *words, int64_t *out,
+                                    uint8_t *raw, uint64_t *acc_out)
+{
+    unsigned L = 256 / T, R = T / 4;
+    bv acc0 = bv_zero(), acc1 = bv_zero();
+    for (unsigned r0 = 0; r0 < T; r0 += R) {
+        uint64_t word = 0;
+        BP_UNROLL
+        for (unsigned j = 0; j < R; j++) {
+            unsigned r = r0 + j;
+            bv v = bp_field_var(src, T, w, r, wmask);
+            if (op == BP_SUM) {
+                bv *acc = (r & 1) ? &acc1 : &acc0;
+                *acc = T == 64 ? bv_add(64, *acc, v) : bv_addw(T, *acc, v);
+            } else if (op == BP_GT || op == BP_EQ || op == BP_RANGE) {
+                uint64_t mk = op == BP_GT ? bv256_gt_mask_evex(T, v, k)
+                            : op == BP_EQ ? bv256_eq_mask_evex(T, v, k)
+                                          : bv256_gt_mask_evex(T, bv_sub(T, v, vlo), k);
+                word = j == 0 ? mk : (word | (mk << (j * L)));
+                if (j == R - 1) words[r0 / R] = word ^ (op == BP_RANGE ? ~c->inv : c->inv);
+            } else if (op == BP_DEC64) {
+                bv512_dec64_row(T, v, k512, out + (size_t)r * L);
+            } else {
+                bv_store(raw + 32 * (size_t)r, v);
+            }
+        }
+    }
+    if (op == BP_SUM) *acc_out += bv_acc_total(T, acc0) + bv_acc_total(T, acc1);
+}
+
+/* AVX-512 kernel for `groups` groups of 256 values, `w` a compile-time constant. */
+BP512_INL void bp512_kernel(const uint8_t *restrict src, size_t groups, bp_ctx *c, unsigned T, unsigned w, int op)
+{
+    bp512_state st;
+    st.acc[0] = st.acc[1] = st.part = bv512_zero();
+    st.wlo = st.whi = 0;
+    bv512 k = bp512_operand(c, T, op), vlo = bv512_set1(T, c->base);
+    uint64_t *words = c->words; int64_t *out = c->out; uint8_t *raw = c->raw;
+    size_t g = 0;
+    for (; g + 1 < groups; g += 2) {
+        const uint8_t *s0 = src, *s1 = src + 32 * (size_t)w;
+        BP_UNROLL
+        for (unsigned r = 0; r < T; r++)
+            bp512_sink_pair(&st, c, bp512_field_pair(s0, s1, T, w, r), T, w, op, k, vlo, words, out, raw, r);
+        src += 64 * (size_t)w;
+        if (op == BP_GT || op == BP_EQ || op == BP_RANGE) words += 8;
+        if (op == BP_DEC64) out += 512;
+        if (op == BP_UNPACK) raw += 64 * (size_t)T;
+    }
+    uint64_t total = bp512_finish(&st, T, op);
+    if (g < groups) {
+        bp512_kernel_one(src, c, T, w, op, k, _mm512_castsi512_si256(k), _mm512_castsi512_si256(vlo),
+                         words, out, raw, &total);
+    }
+    c->result = total;
+}
+
+/* AVX-512 kernel for run-time width `w` (used for 33..64 bit columns). */
+BP512_INL void bp512_kernel_var(const uint8_t *restrict src, size_t groups, bp_ctx *c, unsigned T, unsigned w, int op)
+{
+    bp512_state st;
+    st.acc[0] = st.acc[1] = st.part = bv512_zero();
+    st.wlo = st.whi = 0;
+    unsigned R = T / 4;
+    bv512 k = bp512_operand(c, T, op);
+    bv512 wmask = bv512_set1(T, w == 64 ? ~UINT64_C(0) : (UINT64_C(1) << w) - 1);
+    bv512 vlo = bv512_set1(T, c->base);
+    uint64_t *words = c->words; int64_t *out = c->out; uint8_t *raw = c->raw;
+    size_t g = 0;
+    for (; g + 1 < groups; g += 2) {
+        const uint8_t *s0 = src, *s1 = src + 32 * (size_t)w;
+        for (unsigned r0 = 0; r0 < T; r0 += R) {
+            BP_UNROLL
+            for (unsigned j = 0; j < R; j++) {
+                bv512 v = bp512_field_pair_var(s0, s1, T, w, r0 + j, wmask);
+                bp512_sink_pair(&st, c, v, T, T, op, k, vlo, words, out, raw, r0 + j);
+            }
+        }
+        src += 64 * (size_t)w;
+        if (op == BP_GT || op == BP_EQ || op == BP_RANGE) words += 8;
+        if (op == BP_DEC64) out += 512;
+        if (op == BP_UNPACK) raw += 64 * (size_t)T;
+    }
+    uint64_t total = bp512_finish(&st, T, op);
+    if (g < groups) {
+        bp512_kernel_one_var(src, c, T, w, op, k, _mm512_castsi512_si256(k),
+                             _mm512_castsi512_si256(vlo), _mm512_castsi512_si256(wmask),
+                             words, out, raw, &total);
+    }
+    c->result = total;
+}
+
+/* AVX-512 operation over contiguous unpacked T-bit rows (two consecutive rows per zmm load). */
+BP512_INL void bp512_kernel_rows(const uint8_t *restrict rows, size_t groups, bp_ctx *c, unsigned T, int op)
+{
+    unsigned L = 256 / T, R = T / 4;
+    bv512 k = bp512_operand(c, T, op), vlo = bv512_set1(T, c->base);
+    uint64_t *words = c->words; int64_t *out = c->out;
+    uint64_t flip = op == BP_RANGE ? ~c->inv : c->inv;
+    for (size_t g = 0; g < groups; g++) {
+        if (op == BP_GT || op == BP_EQ || op == BP_RANGE) {
+            BP_UNROLL
+            for (unsigned r = 0; r < T; r += R) {
+                uint64_t word = 0;
+                BP_UNROLL
+                for (unsigned j = 0; j < R; j += 2) {
+                    bv512 v = bv512_load(rows + 32 * (size_t)(r + j));
+                    uint64_t mk = op == BP_GT ? bv512_gt_mask(T, v, k)
+                                : op == BP_EQ ? bv512_eq_mask(T, v, k)
+                                              : bv512_gt_mask(T, bv512_sub(T, v, vlo), k);
+                    word |= mk << (j * L);
+                }
+                words[r / R] = word ^ flip;
+            }
+            words += 4;
+        } else if (op == BP_DEC64) {
+            BP_UNROLL
+            for (unsigned r = 0; r < T; r += 2) {
+                bv512 v = bv512_load(rows + 32 * (size_t)r);
+                bv512_dec64_row(T, _mm512_castsi512_si256(v), k, out + (size_t)r * L);
+                bv512_dec64_row(T, _mm512_extracti64x4_epi64(v, 1), k, out + (size_t)(r + 1) * L);
+            }
+            out += 256;
+        }
+        rows += 32 * (size_t)T;
+    }
+    c->result = 0;
+}
+
+/* AVX-512 prefix sum over unpacked T-bit rows with 512-bit 8-lane int64 stores. */
+BP512_INL void bp512_prefix_rows(const uint8_t *restrict rows, size_t n, unsigned T, uint64_t base, uint64_t step,
+                                 int64_t *restrict out)
+{
+    const __m256i last = _mm256_set1_epi32(7);
+    const __m512i inc = _mm512_set1_epi64((long long)(8 * step));
+    __m256i carry = _mm256_setzero_si256();
+    __m512i at = _mm512_setr_epi64(
+        (long long)base, (long long)(base + step), (long long)(base + 2 * step), (long long)(base + 3 * step),
+        (long long)(base + 4 * step), (long long)(base + 5 * step), (long long)(base + 6 * step), (long long)(base + 7 * step));
+    for (size_t i = 0; i < n; i += 8) {
+        const uint8_t *p = rows + i * (T / 8);
+        __m256i x = T == 8 ? _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)p))
+                  : T == 16 ? _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p))
+                  : _mm256_loadu_si256((const __m256i *)p);
+        x = _mm256_add_epi32(x, _mm256_slli_si256(x, 4));
+        x = _mm256_add_epi32(x, _mm256_slli_si256(x, 8));
+        x = _mm256_add_epi32(x, _mm256_shuffle_epi32(_mm256_permute2x128_si256(x, x, 0x08), 0xFF));
+        __m256i y = _mm256_add_epi32(x, carry);
+        carry = _mm256_add_epi32(carry, _mm256_permutevar8x32_epi32(x, last));
+        _mm512_storeu_si512(out + i, _mm512_add_epi64(at, _mm512_cvtepu32_epi64(y)));
+        at = _mm512_add_epi64(at, inc);
+    }
+}
+#endif
 #endif /* BP_HAVE_SIMD */
 
 typedef void (*bp_fn)(const uint8_t *src, size_t groups, bp_ctx *c);
