@@ -19,15 +19,50 @@
 #if defined(__x86_64__)
 #include <immintrin.h>
 
-static inline int
-bm_has_avx2_popcnt(void)
+#if __has_include("../_x86_caps.h")
+#include "../_x86_caps.h"
+#elif !defined(HK_X86_CAPS_FALLBACK_STUB)
+#define HK_X86_CAPS_FALLBACK_STUB
+#include <stdbool.h>
+typedef enum {
+    HK_ISA_SCALAR = 0,
+    HK_ISA_AVX2 = 1,
+    HK_ISA_AVX512 = 2,
+    HK_ISA_AVX512_VBMI2 = 3
+} hk_isa_level;
+typedef struct {
+    hk_isa_level level;
+    hk_isa_level hw_level;
+    bool throttled_intel;
+    bool forced_override;
+    const char *label;
+    const char *note;
+} hk_x86_caps_info;
+static inline const hk_x86_caps_info *
+hk_x86_caps(void)
 {
-    static int cached = -1;
-    if (cached < 0) {
-        cached = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) ? 1 : 0;
+    static hk_x86_caps_info info;
+    static int inited = 0;
+    if (!inited) {
+        int avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")
+                   && __builtin_cpu_supports("popcnt");
+        info.hw_level = avx2 ? HK_ISA_AVX2 : HK_ISA_SCALAR;
+        info.level = info.hw_level;
+        info.throttled_intel = false;
+        info.forced_override = false;
+        info.label = info.level == HK_ISA_AVX2 ? "x86-64-v3 (AVX2)" : "scalar";
+        info.note = "";
+        inited = 1;
     }
-    return cached;
+    return &info;
 }
+static inline __attribute__((unused)) hk_isa_level hk_x86_isa_level(void) { return hk_x86_caps()->level; }
+static inline __attribute__((unused)) bool hk_has_avx2(void) { return hk_x86_isa_level() >= HK_ISA_AVX2; }
+static inline __attribute__((unused)) bool hk_has_avx512(void) { return hk_x86_isa_level() >= HK_ISA_AVX512; }
+static inline __attribute__((unused)) bool hk_has_avx512_vbmi2(void) { return hk_x86_isa_level() >= HK_ISA_AVX512_VBMI2; }
+#endif
+
+#define BM_AVX512_TGT __attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,bmi2,popcnt")))
 #endif
 
 /* Bit-weight vector {1, 2, 4, 8, 16, 32, 64, 128} repeated twice for NEON pack/unpack. */
@@ -174,6 +209,45 @@ bm_unpack_avx2(const uint64_t *src, uint8_t *dst, size_t n)
         }
     }
 }
+
+BM_AVX512_TGT
+static void
+bm_pack_avx512(const uint8_t *src, uint64_t *dst, size_t n)
+{
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        __m512i v = _mm512_loadu_si512((const void *)(src + (i << 6)));
+        dst[i] = (uint64_t)_mm512_test_epi8_mask(v, v);
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const uint8_t *tail = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)(tail[k] != 0)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_unpack_avx512(const uint64_t *src, uint8_t *dst, size_t n)
+{
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        __m512i v = _mm512_maskz_set1_epi8((__mmask64)src[i], 1);
+        _mm512_storeu_si512((void *)(dst + (i << 6)), v);
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = src[full];
+        uint8_t *tail = dst + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            tail[k] = (uint8_t)((w >> k) & 1ULL);
+        }
+    }
+}
 #endif
 
 void
@@ -183,7 +257,11 @@ bm_pack(const uint8_t *src, uint64_t *dst, size_t n)
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_pack_avx512(src, dst, n);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_pack_avx2(src, dst, n);
         return;
     }
@@ -219,7 +297,11 @@ bm_unpack(const uint64_t *src, uint8_t *dst, size_t n)
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_unpack_avx512(src, dst, n);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_unpack_avx2(src, dst, n);
         return;
     }
@@ -814,6 +896,729 @@ bm_count_avx2(const uint64_t *src, size_t n)
     }
     return total;
 }
+
+/* ---- AVX-512 (x86-64-v4) direct k-register comparisons ---- */
+
+BM_AVX512_TGT
+static inline __mmask8
+avx512_cmp_i64(__m512i a, __m512i b, int op)
+{
+    switch (op) {
+    case BM_CMP_GT: return _mm512_cmp_epi64_mask(a, b, _MM_CMPINT_NLE);
+    case BM_CMP_GE: return _mm512_cmp_epi64_mask(a, b, _MM_CMPINT_NLT);
+    case BM_CMP_LT: return _mm512_cmp_epi64_mask(a, b, _MM_CMPINT_LT);
+    case BM_CMP_LE: return _mm512_cmp_epi64_mask(a, b, _MM_CMPINT_LE);
+    case BM_CMP_EQ: return _mm512_cmp_epi64_mask(a, b, _MM_CMPINT_EQ);
+    default:        return _mm512_cmp_epi64_mask(a, b, _MM_CMPINT_NE);
+    }
+}
+
+BM_AVX512_TGT
+static inline __mmask16
+avx512_cmp_i32(__m512i a, __m512i b, int op)
+{
+    switch (op) {
+    case BM_CMP_GT: return _mm512_cmp_epi32_mask(a, b, _MM_CMPINT_NLE);
+    case BM_CMP_GE: return _mm512_cmp_epi32_mask(a, b, _MM_CMPINT_NLT);
+    case BM_CMP_LT: return _mm512_cmp_epi32_mask(a, b, _MM_CMPINT_LT);
+    case BM_CMP_LE: return _mm512_cmp_epi32_mask(a, b, _MM_CMPINT_LE);
+    case BM_CMP_EQ: return _mm512_cmp_epi32_mask(a, b, _MM_CMPINT_EQ);
+    default:        return _mm512_cmp_epi32_mask(a, b, _MM_CMPINT_NE);
+    }
+}
+
+BM_AVX512_TGT
+static inline __mmask8
+avx512_cmp_pd_dyn(__m512d a, __m512d b, int op)
+{
+    switch (op) {
+    case BM_CMP_GT: return _mm512_cmp_pd_mask(a, b, _CMP_GT_OQ);
+    case BM_CMP_GE: return _mm512_cmp_pd_mask(a, b, _CMP_GE_OQ);
+    case BM_CMP_LT: return _mm512_cmp_pd_mask(a, b, _CMP_LT_OQ);
+    case BM_CMP_LE: return _mm512_cmp_pd_mask(a, b, _CMP_LE_OQ);
+    case BM_CMP_EQ: return _mm512_cmp_pd_mask(a, b, _CMP_EQ_OQ);
+    default:        return _mm512_cmp_pd_mask(a, b, _CMP_NEQ_UQ);
+    }
+}
+
+BM_AVX512_TGT
+static inline __mmask16
+avx512_cmp_ps_dyn(__m512 a, __m512 b, int op)
+{
+    switch (op) {
+    case BM_CMP_GT: return _mm512_cmp_ps_mask(a, b, _CMP_GT_OQ);
+    case BM_CMP_GE: return _mm512_cmp_ps_mask(a, b, _CMP_GE_OQ);
+    case BM_CMP_LT: return _mm512_cmp_ps_mask(a, b, _CMP_LT_OQ);
+    case BM_CMP_LE: return _mm512_cmp_ps_mask(a, b, _CMP_LE_OQ);
+    case BM_CMP_EQ: return _mm512_cmp_ps_mask(a, b, _CMP_EQ_OQ);
+    default:        return _mm512_cmp_ps_mask(a, b, _CMP_NEQ_UQ);
+    }
+}
+
+#define DEFINE_AVX512_CMP_SCALAR_F64(OP_NAME, PRED)                                                   \
+    BM_AVX512_TGT                                                                                     \
+    static void                                                                                       \
+    avx512_cmp_scalar_f64_##OP_NAME(const double *src, uint64_t *dst, size_t full, __m512d vc)        \
+    {                                                                                                 \
+        for (size_t i = 0; i < full; i++) {                                                           \
+            const double *p = src + (i << 6);                                                         \
+            uint64_t w = 0;                                                                           \
+            for (int j = 0; j < 8; j++) {                                                             \
+                w |= (uint64_t)_mm512_cmp_pd_mask(_mm512_loadu_pd(p + j * 8), vc, PRED) << (j * 8);   \
+            }                                                                                         \
+            dst[i] = w;                                                                               \
+        }                                                                                             \
+    }
+
+DEFINE_AVX512_CMP_SCALAR_F64(gt, _CMP_GT_OQ)
+DEFINE_AVX512_CMP_SCALAR_F64(ge, _CMP_GE_OQ)
+DEFINE_AVX512_CMP_SCALAR_F64(lt, _CMP_LT_OQ)
+DEFINE_AVX512_CMP_SCALAR_F64(le, _CMP_LE_OQ)
+DEFINE_AVX512_CMP_SCALAR_F64(eq, _CMP_EQ_OQ)
+DEFINE_AVX512_CMP_SCALAR_F64(ne, _CMP_NEQ_UQ)
+
+BM_AVX512_TGT
+static void
+bm_cmp_scalar_f64_avx512(const double *src, uint64_t *dst, size_t n, int op, double scalar)
+{
+    __m512d vc = _mm512_set1_pd(scalar);
+    size_t full = n >> 6;
+    switch (op) {
+    case BM_CMP_GT: avx512_cmp_scalar_f64_gt(src, dst, full, vc); break;
+    case BM_CMP_GE: avx512_cmp_scalar_f64_ge(src, dst, full, vc); break;
+    case BM_CMP_LT: avx512_cmp_scalar_f64_lt(src, dst, full, vc); break;
+    case BM_CMP_LE: avx512_cmp_scalar_f64_le(src, dst, full, vc); break;
+    case BM_CMP_EQ: avx512_cmp_scalar_f64_eq(src, dst, full, vc); break;
+    default:        avx512_cmp_scalar_f64_ne(src, dst, full, vc); break;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const double *p = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)cmp_f64(p[k], scalar, op)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+#define DEFINE_AVX512_CMP_SCALAR_F32(OP_NAME, PRED)                                                   \
+    BM_AVX512_TGT                                                                                     \
+    static void                                                                                       \
+    avx512_cmp_scalar_f32_##OP_NAME(const float *src, uint64_t *dst, size_t full, __m512 vc)          \
+    {                                                                                                 \
+        for (size_t i = 0; i < full; i++) {                                                           \
+            const float *p = src + (i << 6);                                                          \
+            uint64_t w = 0;                                                                           \
+            for (int j = 0; j < 4; j++) {                                                             \
+                w |= (uint64_t)_mm512_cmp_ps_mask(_mm512_loadu_ps(p + j * 16), vc, PRED) << (j * 16); \
+            }                                                                                         \
+            dst[i] = w;                                                                               \
+        }                                                                                             \
+    }
+
+DEFINE_AVX512_CMP_SCALAR_F32(gt, _CMP_GT_OQ)
+DEFINE_AVX512_CMP_SCALAR_F32(ge, _CMP_GE_OQ)
+DEFINE_AVX512_CMP_SCALAR_F32(lt, _CMP_LT_OQ)
+DEFINE_AVX512_CMP_SCALAR_F32(le, _CMP_LE_OQ)
+DEFINE_AVX512_CMP_SCALAR_F32(eq, _CMP_EQ_OQ)
+DEFINE_AVX512_CMP_SCALAR_F32(ne, _CMP_NEQ_UQ)
+
+BM_AVX512_TGT
+static void
+bm_cmp_scalar_f32_avx512(const float *src, uint64_t *dst, size_t n, int op, float scalar)
+{
+    __m512 vc = _mm512_set1_ps(scalar);
+    size_t full = n >> 6;
+    switch (op) {
+    case BM_CMP_GT: avx512_cmp_scalar_f32_gt(src, dst, full, vc); break;
+    case BM_CMP_GE: avx512_cmp_scalar_f32_ge(src, dst, full, vc); break;
+    case BM_CMP_LT: avx512_cmp_scalar_f32_lt(src, dst, full, vc); break;
+    case BM_CMP_LE: avx512_cmp_scalar_f32_le(src, dst, full, vc); break;
+    case BM_CMP_EQ: avx512_cmp_scalar_f32_eq(src, dst, full, vc); break;
+    default:        avx512_cmp_scalar_f32_ne(src, dst, full, vc); break;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const float *p = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)cmp_f32(p[k], scalar, op)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+#define DEFINE_AVX512_CMP_SCALAR_I64(OP_NAME, PRED)                                                   \
+    BM_AVX512_TGT                                                                                     \
+    static void                                                                                       \
+    avx512_cmp_scalar_i64_##OP_NAME(const int64_t *src, uint64_t *dst, size_t full, __m512i vc)       \
+    {                                                                                                 \
+        for (size_t i = 0; i < full; i++) {                                                           \
+            const int64_t *p = src + (i << 6);                                                        \
+            uint64_t w = 0;                                                                           \
+            for (int j = 0; j < 8; j++) {                                                             \
+                __m512i v = _mm512_loadu_si512((const void *)(p + j * 8));                            \
+                w |= (uint64_t)_mm512_cmp_epi64_mask(v, vc, PRED) << (j * 8);                         \
+            }                                                                                         \
+            dst[i] = w;                                                                               \
+        }                                                                                             \
+    }
+
+DEFINE_AVX512_CMP_SCALAR_I64(gt, _MM_CMPINT_NLE)
+DEFINE_AVX512_CMP_SCALAR_I64(ge, _MM_CMPINT_NLT)
+DEFINE_AVX512_CMP_SCALAR_I64(lt, _MM_CMPINT_LT)
+DEFINE_AVX512_CMP_SCALAR_I64(le, _MM_CMPINT_LE)
+DEFINE_AVX512_CMP_SCALAR_I64(eq, _MM_CMPINT_EQ)
+DEFINE_AVX512_CMP_SCALAR_I64(ne, _MM_CMPINT_NE)
+
+BM_AVX512_TGT
+static void
+bm_cmp_scalar_i64_avx512(const int64_t *src, uint64_t *dst, size_t n, int op, int64_t scalar)
+{
+    __m512i vc = _mm512_set1_epi64(scalar);
+    size_t full = n >> 6;
+    switch (op) {
+    case BM_CMP_GT: avx512_cmp_scalar_i64_gt(src, dst, full, vc); break;
+    case BM_CMP_GE: avx512_cmp_scalar_i64_ge(src, dst, full, vc); break;
+    case BM_CMP_LT: avx512_cmp_scalar_i64_lt(src, dst, full, vc); break;
+    case BM_CMP_LE: avx512_cmp_scalar_i64_le(src, dst, full, vc); break;
+    case BM_CMP_EQ: avx512_cmp_scalar_i64_eq(src, dst, full, vc); break;
+    default:        avx512_cmp_scalar_i64_ne(src, dst, full, vc); break;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const int64_t *p = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)cmp_i64(p[k], scalar, op)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+#define DEFINE_AVX512_CMP_SCALAR_I32(OP_NAME, PRED)                                                   \
+    BM_AVX512_TGT                                                                                     \
+    static void                                                                                       \
+    avx512_cmp_scalar_i32_##OP_NAME(const int32_t *src, uint64_t *dst, size_t full, __m512i vc)       \
+    {                                                                                                 \
+        for (size_t i = 0; i < full; i++) {                                                           \
+            const int32_t *p = src + (i << 6);                                                        \
+            uint64_t w = 0;                                                                           \
+            for (int j = 0; j < 4; j++) {                                                             \
+                __m512i v = _mm512_loadu_si512((const void *)(p + j * 16));                           \
+                w |= (uint64_t)_mm512_cmp_epi32_mask(v, vc, PRED) << (j * 16);                        \
+            }                                                                                         \
+            dst[i] = w;                                                                               \
+        }                                                                                             \
+    }
+
+DEFINE_AVX512_CMP_SCALAR_I32(gt, _MM_CMPINT_NLE)
+DEFINE_AVX512_CMP_SCALAR_I32(ge, _MM_CMPINT_NLT)
+DEFINE_AVX512_CMP_SCALAR_I32(lt, _MM_CMPINT_LT)
+DEFINE_AVX512_CMP_SCALAR_I32(le, _MM_CMPINT_LE)
+DEFINE_AVX512_CMP_SCALAR_I32(eq, _MM_CMPINT_EQ)
+DEFINE_AVX512_CMP_SCALAR_I32(ne, _MM_CMPINT_NE)
+
+BM_AVX512_TGT
+static void
+bm_cmp_scalar_i32_avx512(const int32_t *src, uint64_t *dst, size_t n, int op, int32_t scalar)
+{
+    __m512i vc = _mm512_set1_epi32(scalar);
+    size_t full = n >> 6;
+    switch (op) {
+    case BM_CMP_GT: avx512_cmp_scalar_i32_gt(src, dst, full, vc); break;
+    case BM_CMP_GE: avx512_cmp_scalar_i32_ge(src, dst, full, vc); break;
+    case BM_CMP_LT: avx512_cmp_scalar_i32_lt(src, dst, full, vc); break;
+    case BM_CMP_LE: avx512_cmp_scalar_i32_le(src, dst, full, vc); break;
+    case BM_CMP_EQ: avx512_cmp_scalar_i32_eq(src, dst, full, vc); break;
+    default:        avx512_cmp_scalar_i32_ne(src, dst, full, vc); break;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const int32_t *p = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)cmp_i32(p[k], scalar, op)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+#define DEFINE_AVX512_CMP_ARRAY_F64(OP_NAME, PRED)                                                    \
+    BM_AVX512_TGT                                                                                     \
+    static void                                                                                       \
+    avx512_cmp_array_f64_##OP_NAME(const double *a, const double *b, uint64_t *dst, size_t full)      \
+    {                                                                                                 \
+        for (size_t i = 0; i < full; i++) {                                                           \
+            const double *pa = a + (i << 6);                                                          \
+            const double *pb = b + (i << 6);                                                          \
+            uint64_t w = 0;                                                                           \
+            for (int j = 0; j < 8; j++) {                                                             \
+                w |= (uint64_t)_mm512_cmp_pd_mask(_mm512_loadu_pd(pa + j * 8),                        \
+                                                  _mm512_loadu_pd(pb + j * 8), PRED) << (j * 8);      \
+            }                                                                                         \
+            dst[i] = w;                                                                               \
+        }                                                                                             \
+    }
+
+DEFINE_AVX512_CMP_ARRAY_F64(gt, _CMP_GT_OQ)
+DEFINE_AVX512_CMP_ARRAY_F64(ge, _CMP_GE_OQ)
+DEFINE_AVX512_CMP_ARRAY_F64(lt, _CMP_LT_OQ)
+DEFINE_AVX512_CMP_ARRAY_F64(le, _CMP_LE_OQ)
+DEFINE_AVX512_CMP_ARRAY_F64(eq, _CMP_EQ_OQ)
+DEFINE_AVX512_CMP_ARRAY_F64(ne, _CMP_NEQ_UQ)
+
+BM_AVX512_TGT
+static void
+bm_cmp_array_f64_avx512(const double *a, const double *b, uint64_t *dst, size_t n, int op)
+{
+    size_t full = n >> 6;
+    switch (op) {
+    case BM_CMP_GT: avx512_cmp_array_f64_gt(a, b, dst, full); break;
+    case BM_CMP_GE: avx512_cmp_array_f64_ge(a, b, dst, full); break;
+    case BM_CMP_LT: avx512_cmp_array_f64_lt(a, b, dst, full); break;
+    case BM_CMP_LE: avx512_cmp_array_f64_le(a, b, dst, full); break;
+    case BM_CMP_EQ: avx512_cmp_array_f64_eq(a, b, dst, full); break;
+    default:        avx512_cmp_array_f64_ne(a, b, dst, full); break;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const double *pa = a + (full << 6);
+        const double *pb = b + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)cmp_f64(pa[k], pb[k], op)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+#define DEFINE_AVX512_CMP_ARRAY_F32(OP_NAME, PRED)                                                    \
+    BM_AVX512_TGT                                                                                     \
+    static void                                                                                       \
+    avx512_cmp_array_f32_##OP_NAME(const float *a, const float *b, uint64_t *dst, size_t full)        \
+    {                                                                                                 \
+        for (size_t i = 0; i < full; i++) {                                                           \
+            const float *pa = a + (i << 6);                                                           \
+            const float *pb = b + (i << 6);                                                           \
+            uint64_t w = 0;                                                                           \
+            for (int j = 0; j < 4; j++) {                                                             \
+                w |= (uint64_t)_mm512_cmp_ps_mask(_mm512_loadu_ps(pa + j * 16),                       \
+                                                  _mm512_loadu_ps(pb + j * 16), PRED) << (j * 16);    \
+            }                                                                                         \
+            dst[i] = w;                                                                               \
+        }                                                                                             \
+    }
+
+DEFINE_AVX512_CMP_ARRAY_F32(gt, _CMP_GT_OQ)
+DEFINE_AVX512_CMP_ARRAY_F32(ge, _CMP_GE_OQ)
+DEFINE_AVX512_CMP_ARRAY_F32(lt, _CMP_LT_OQ)
+DEFINE_AVX512_CMP_ARRAY_F32(le, _CMP_LE_OQ)
+DEFINE_AVX512_CMP_ARRAY_F32(eq, _CMP_EQ_OQ)
+DEFINE_AVX512_CMP_ARRAY_F32(ne, _CMP_NEQ_UQ)
+
+BM_AVX512_TGT
+static void
+bm_cmp_array_f32_avx512(const float *a, const float *b, uint64_t *dst, size_t n, int op)
+{
+    size_t full = n >> 6;
+    switch (op) {
+    case BM_CMP_GT: avx512_cmp_array_f32_gt(a, b, dst, full); break;
+    case BM_CMP_GE: avx512_cmp_array_f32_ge(a, b, dst, full); break;
+    case BM_CMP_LT: avx512_cmp_array_f32_lt(a, b, dst, full); break;
+    case BM_CMP_LE: avx512_cmp_array_f32_le(a, b, dst, full); break;
+    case BM_CMP_EQ: avx512_cmp_array_f32_eq(a, b, dst, full); break;
+    default:        avx512_cmp_array_f32_ne(a, b, dst, full); break;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const float *pa = a + (full << 6);
+        const float *pb = b + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)cmp_f32(pa[k], pb[k], op)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+#define DEFINE_AVX512_CMP_ARRAY_I64(OP_NAME, PRED)                                                    \
+    BM_AVX512_TGT                                                                                     \
+    static void                                                                                       \
+    avx512_cmp_array_i64_##OP_NAME(const int64_t *a, const int64_t *b, uint64_t *dst, size_t full)    \
+    {                                                                                                 \
+        for (size_t i = 0; i < full; i++) {                                                           \
+            const int64_t *pa = a + (i << 6);                                                         \
+            const int64_t *pb = b + (i << 6);                                                         \
+            uint64_t w = 0;                                                                           \
+            for (int j = 0; j < 8; j++) {                                                             \
+                __m512i va = _mm512_loadu_si512((const void *)(pa + j * 8));                          \
+                __m512i vb = _mm512_loadu_si512((const void *)(pb + j * 8));                          \
+                w |= (uint64_t)_mm512_cmp_epi64_mask(va, vb, PRED) << (j * 8);                        \
+            }                                                                                         \
+            dst[i] = w;                                                                               \
+        }                                                                                             \
+    }
+
+DEFINE_AVX512_CMP_ARRAY_I64(gt, _MM_CMPINT_NLE)
+DEFINE_AVX512_CMP_ARRAY_I64(ge, _MM_CMPINT_NLT)
+DEFINE_AVX512_CMP_ARRAY_I64(lt, _MM_CMPINT_LT)
+DEFINE_AVX512_CMP_ARRAY_I64(le, _MM_CMPINT_LE)
+DEFINE_AVX512_CMP_ARRAY_I64(eq, _MM_CMPINT_EQ)
+DEFINE_AVX512_CMP_ARRAY_I64(ne, _MM_CMPINT_NE)
+
+BM_AVX512_TGT
+static void
+bm_cmp_array_i64_avx512(const int64_t *a, const int64_t *b, uint64_t *dst, size_t n, int op)
+{
+    size_t full = n >> 6;
+    switch (op) {
+    case BM_CMP_GT: avx512_cmp_array_i64_gt(a, b, dst, full); break;
+    case BM_CMP_GE: avx512_cmp_array_i64_ge(a, b, dst, full); break;
+    case BM_CMP_LT: avx512_cmp_array_i64_lt(a, b, dst, full); break;
+    case BM_CMP_LE: avx512_cmp_array_i64_le(a, b, dst, full); break;
+    case BM_CMP_EQ: avx512_cmp_array_i64_eq(a, b, dst, full); break;
+    default:        avx512_cmp_array_i64_ne(a, b, dst, full); break;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const int64_t *pa = a + (full << 6);
+        const int64_t *pb = b + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)cmp_i64(pa[k], pb[k], op)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+#define DEFINE_AVX512_CMP_ARRAY_I32(OP_NAME, PRED)                                                    \
+    BM_AVX512_TGT                                                                                     \
+    static void                                                                                       \
+    avx512_cmp_array_i32_##OP_NAME(const int32_t *a, const int32_t *b, uint64_t *dst, size_t full)    \
+    {                                                                                                 \
+        for (size_t i = 0; i < full; i++) {                                                           \
+            const int32_t *pa = a + (i << 6);                                                         \
+            const int32_t *pb = b + (i << 6);                                                         \
+            uint64_t w = 0;                                                                           \
+            for (int j = 0; j < 4; j++) {                                                             \
+                __m512i va = _mm512_loadu_si512((const void *)(pa + j * 16));                         \
+                __m512i vb = _mm512_loadu_si512((const void *)(pb + j * 16));                         \
+                w |= (uint64_t)_mm512_cmp_epi32_mask(va, vb, PRED) << (j * 16);                       \
+            }                                                                                         \
+            dst[i] = w;                                                                               \
+        }                                                                                             \
+    }
+
+DEFINE_AVX512_CMP_ARRAY_I32(gt, _MM_CMPINT_NLE)
+DEFINE_AVX512_CMP_ARRAY_I32(ge, _MM_CMPINT_NLT)
+DEFINE_AVX512_CMP_ARRAY_I32(lt, _MM_CMPINT_LT)
+DEFINE_AVX512_CMP_ARRAY_I32(le, _MM_CMPINT_LE)
+DEFINE_AVX512_CMP_ARRAY_I32(eq, _MM_CMPINT_EQ)
+DEFINE_AVX512_CMP_ARRAY_I32(ne, _MM_CMPINT_NE)
+
+BM_AVX512_TGT
+static void
+bm_cmp_array_i32_avx512(const int32_t *a, const int32_t *b, uint64_t *dst, size_t n, int op)
+{
+    size_t full = n >> 6;
+    switch (op) {
+    case BM_CMP_GT: avx512_cmp_array_i32_gt(a, b, dst, full); break;
+    case BM_CMP_GE: avx512_cmp_array_i32_ge(a, b, dst, full); break;
+    case BM_CMP_LT: avx512_cmp_array_i32_lt(a, b, dst, full); break;
+    case BM_CMP_LE: avx512_cmp_array_i32_le(a, b, dst, full); break;
+    case BM_CMP_EQ: avx512_cmp_array_i32_eq(a, b, dst, full); break;
+    default:        avx512_cmp_array_i32_ne(a, b, dst, full); break;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const int32_t *pa = a + (full << 6);
+        const int32_t *pb = b + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            w |= ((uint64_t)cmp_i32(pa[k], pb[k], op)) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_cmp_range_f64_avx512(const double *src, uint64_t *dst, size_t n, int op1, double c1, int op2, double c2, int combine)
+{
+    __m512d vc1 = _mm512_set1_pd(c1);
+    __m512d vc2 = _mm512_set1_pd(c2);
+    size_t full = n >> 6;
+    if (op1 == BM_CMP_GE && op2 == BM_CMP_LT && combine == BM_OP_AND) {
+        for (size_t i = 0; i < full; i++) {
+            const double *p = src + (i << 6);
+            uint64_t w = 0;
+            for (int j = 0; j < 8; j++) {
+                __m512d v = _mm512_loadu_pd(p + j * 8);
+                __mmask8 m = (__mmask8)(_mm512_cmp_pd_mask(v, vc1, _CMP_GE_OQ)
+                                        & _mm512_cmp_pd_mask(v, vc2, _CMP_LT_OQ));
+                w |= (uint64_t)m << (j * 8);
+            }
+            dst[i] = w;
+        }
+    } else if (op1 == BM_CMP_GT && op2 == BM_CMP_LT && combine == BM_OP_AND) {
+        for (size_t i = 0; i < full; i++) {
+            const double *p = src + (i << 6);
+            uint64_t w = 0;
+            for (int j = 0; j < 8; j++) {
+                __m512d v = _mm512_loadu_pd(p + j * 8);
+                __mmask8 m = (__mmask8)(_mm512_cmp_pd_mask(v, vc1, _CMP_GT_OQ)
+                                        & _mm512_cmp_pd_mask(v, vc2, _CMP_LT_OQ));
+                w |= (uint64_t)m << (j * 8);
+            }
+            dst[i] = w;
+        }
+    } else {
+        for (size_t i = 0; i < full; i++) {
+            const double *p = src + (i << 6);
+            uint64_t w = 0;
+            for (int j = 0; j < 8; j++) {
+                __m512d v = _mm512_loadu_pd(p + j * 8);
+                __mmask8 m1 = avx512_cmp_pd_dyn(v, vc1, op1);
+                __mmask8 m2 = avx512_cmp_pd_dyn(v, vc2, op2);
+                __mmask8 mc = combine == BM_OP_AND ? (__mmask8)(m1 & m2)
+                            : combine == BM_OP_OR  ? (__mmask8)(m1 | m2)
+                            :                        (__mmask8)(m1 ^ m2);
+                w |= (uint64_t)mc << (j * 8);
+            }
+            dst[i] = w;
+        }
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const double *p = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            uint64_t b1 = (uint64_t)cmp_f64(p[k], c1, op1);
+            uint64_t b2 = (uint64_t)cmp_f64(p[k], c2, op2);
+            w |= combine_word(b1, b2, combine) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_cmp_range_f32_avx512(const float *src, uint64_t *dst, size_t n, int op1, float c1, int op2, float c2, int combine)
+{
+    __m512 vc1 = _mm512_set1_ps(c1);
+    __m512 vc2 = _mm512_set1_ps(c2);
+    size_t full = n >> 6;
+    if (op1 == BM_CMP_GE && op2 == BM_CMP_LT && combine == BM_OP_AND) {
+        for (size_t i = 0; i < full; i++) {
+            const float *p = src + (i << 6);
+            uint64_t w = 0;
+            for (int j = 0; j < 4; j++) {
+                __m512 v = _mm512_loadu_ps(p + j * 16);
+                __mmask16 m = (__mmask16)(_mm512_cmp_ps_mask(v, vc1, _CMP_GE_OQ)
+                                          & _mm512_cmp_ps_mask(v, vc2, _CMP_LT_OQ));
+                w |= (uint64_t)m << (j * 16);
+            }
+            dst[i] = w;
+        }
+    } else if (op1 == BM_CMP_GT && op2 == BM_CMP_LT && combine == BM_OP_AND) {
+        for (size_t i = 0; i < full; i++) {
+            const float *p = src + (i << 6);
+            uint64_t w = 0;
+            for (int j = 0; j < 4; j++) {
+                __m512 v = _mm512_loadu_ps(p + j * 16);
+                __mmask16 m = (__mmask16)(_mm512_cmp_ps_mask(v, vc1, _CMP_GT_OQ)
+                                          & _mm512_cmp_ps_mask(v, vc2, _CMP_LT_OQ));
+                w |= (uint64_t)m << (j * 16);
+            }
+            dst[i] = w;
+        }
+    } else {
+        for (size_t i = 0; i < full; i++) {
+            const float *p = src + (i << 6);
+            uint64_t w = 0;
+            for (int j = 0; j < 4; j++) {
+                __m512 v = _mm512_loadu_ps(p + j * 16);
+                __mmask16 m1 = avx512_cmp_ps_dyn(v, vc1, op1);
+                __mmask16 m2 = avx512_cmp_ps_dyn(v, vc2, op2);
+                __mmask16 mc = combine == BM_OP_AND ? (__mmask16)(m1 & m2)
+                             : combine == BM_OP_OR  ? (__mmask16)(m1 | m2)
+                             :                        (__mmask16)(m1 ^ m2);
+                w |= (uint64_t)mc << (j * 16);
+            }
+            dst[i] = w;
+        }
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const float *p = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            uint64_t b1 = (uint64_t)cmp_f32(p[k], c1, op1);
+            uint64_t b2 = (uint64_t)cmp_f32(p[k], c2, op2);
+            w |= combine_word(b1, b2, combine) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_cmp_range_i64_avx512(const int64_t *src, uint64_t *dst, size_t n, int op1, int64_t c1, int op2, int64_t c2, int combine)
+{
+    __m512i vc1 = _mm512_set1_epi64(c1);
+    __m512i vc2 = _mm512_set1_epi64(c2);
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        const int64_t *p = src + (i << 6);
+        uint64_t w = 0;
+        for (int j = 0; j < 8; j++) {
+            __m512i v = _mm512_loadu_si512((const void *)(p + j * 8));
+            __mmask8 m1 = avx512_cmp_i64(v, vc1, op1);
+            __mmask8 m2 = avx512_cmp_i64(v, vc2, op2);
+            __mmask8 mc = combine == BM_OP_AND ? (__mmask8)(m1 & m2)
+                        : combine == BM_OP_OR  ? (__mmask8)(m1 | m2)
+                        :                        (__mmask8)(m1 ^ m2);
+            w |= (uint64_t)mc << (j * 8);
+        }
+        dst[i] = w;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const int64_t *p = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            uint64_t b1 = (uint64_t)cmp_i64(p[k], c1, op1);
+            uint64_t b2 = (uint64_t)cmp_i64(p[k], c2, op2);
+            w |= combine_word(b1, b2, combine) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_cmp_range_i32_avx512(const int32_t *src, uint64_t *dst, size_t n, int op1, int32_t c1, int op2, int32_t c2, int combine)
+{
+    __m512i vc1 = _mm512_set1_epi32(c1);
+    __m512i vc2 = _mm512_set1_epi32(c2);
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        const int32_t *p = src + (i << 6);
+        uint64_t w = 0;
+        for (int j = 0; j < 4; j++) {
+            __m512i v = _mm512_loadu_si512((const void *)(p + j * 16));
+            __mmask16 m1 = avx512_cmp_i32(v, vc1, op1);
+            __mmask16 m2 = avx512_cmp_i32(v, vc2, op2);
+            __mmask16 mc = combine == BM_OP_AND ? (__mmask16)(m1 & m2)
+                         : combine == BM_OP_OR  ? (__mmask16)(m1 | m2)
+                         :                        (__mmask16)(m1 ^ m2);
+            w |= (uint64_t)mc << (j * 16);
+        }
+        dst[i] = w;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const int32_t *p = src + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            uint64_t b1 = (uint64_t)cmp_i32(p[k], c1, op1);
+            uint64_t b2 = (uint64_t)cmp_i32(p[k], c2, op2);
+            w |= combine_word(b1, b2, combine) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_unary_pred_f64_avx512(const double *src, uint64_t *dst, size_t n, int pred)
+{
+    const __m512i abs_mask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+    const __m512i exp_mask = _mm512_set1_epi64(0x7ff0000000000000LL);
+    const uint64_t *bits = (const uint64_t *)src;
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        const uint64_t *p = bits + (i << 6);
+        uint64_t w = 0;
+        for (int j = 0; j < 8; j++) {
+            __m512i a = _mm512_and_si512(_mm512_loadu_si512((const void *)(p + j * 8)), abs_mask);
+            __mmask8 m = pred == BM_PRED_ISFINITE ? _mm512_cmp_epu64_mask(a, exp_mask, _MM_CMPINT_LT)
+                       : pred == BM_PRED_ISNAN    ? _mm512_cmp_epu64_mask(a, exp_mask, _MM_CMPINT_NLE)
+                                                  : _mm512_cmp_epu64_mask(a, exp_mask, _MM_CMPINT_EQ);
+            w |= (uint64_t)m << (j * 8);
+        }
+        dst[i] = w;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const uint64_t *p = bits + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            uint64_t a = p[k] & 0x7fffffffffffffffULL;
+            int b = pred == BM_PRED_ISFINITE ? (a < 0x7ff0000000000000ULL)
+                  : pred == BM_PRED_ISNAN    ? (a > 0x7ff0000000000000ULL)
+                                             : (a == 0x7ff0000000000000ULL);
+            w |= ((uint64_t)b) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_unary_pred_f32_avx512(const float *src, uint64_t *dst, size_t n, int pred)
+{
+    const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i exp_mask = _mm512_set1_epi32(0x7f800000);
+    const uint32_t *bits = (const uint32_t *)src;
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        const uint32_t *p = bits + (i << 6);
+        uint64_t w = 0;
+        for (int j = 0; j < 4; j++) {
+            __m512i a = _mm512_and_si512(_mm512_loadu_si512((const void *)(p + j * 16)), abs_mask);
+            __mmask16 m = pred == BM_PRED_ISFINITE ? _mm512_cmp_epu32_mask(a, exp_mask, _MM_CMPINT_LT)
+                        : pred == BM_PRED_ISNAN    ? _mm512_cmp_epu32_mask(a, exp_mask, _MM_CMPINT_NLE)
+                                                   : _mm512_cmp_epu32_mask(a, exp_mask, _MM_CMPINT_EQ);
+            w |= (uint64_t)m << (j * 16);
+        }
+        dst[i] = w;
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t w = 0;
+        const uint32_t *p = bits + (full << 6);
+        for (size_t k = 0; k < rem; k++) {
+            uint32_t a = p[k] & 0x7fffffffU;
+            int b = pred == BM_PRED_ISFINITE ? (a < 0x7f800000U)
+                  : pred == BM_PRED_ISNAN    ? (a > 0x7f800000U)
+                                             : (a == 0x7f800000U);
+            w |= ((uint64_t)b) << k;
+        }
+        dst[full] = w;
+    }
+}
+
+BM_AVX512_TGT
+static size_t
+bm_count_avx512(const uint64_t *src, size_t n)
+{
+    size_t nwords = bm_word_count(n);
+    size_t total = 0;
+    size_t i = 0;
+    for (; i + 4 <= nwords; i += 4) {
+        total += (size_t)__builtin_popcountll(src[i])
+                 + (size_t)__builtin_popcountll(src[i + 1])
+                 + (size_t)__builtin_popcountll(src[i + 2])
+                 + (size_t)__builtin_popcountll(src[i + 3]);
+    }
+    for (; i < nwords; i++) {
+        total += (size_t)__builtin_popcountll(src[i]);
+    }
+    return total;
+}
 #endif
 
 /* ---- ARM64 NEON comparison helpers ---- */
@@ -1166,7 +1971,11 @@ bm_cmp_scalar_f64(const double *src, uint64_t *dst, size_t n, int op, double sca
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_scalar_f64_avx512(src, dst, n, op, scalar);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_scalar_f64_avx2(src, dst, n, op, scalar);
         return;
     }
@@ -1214,7 +2023,11 @@ bm_cmp_scalar_f32(const float *src, uint64_t *dst, size_t n, int op, float scala
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_scalar_f32_avx512(src, dst, n, op, scalar);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_scalar_f32_avx2(src, dst, n, op, scalar);
         return;
     }
@@ -1262,7 +2075,11 @@ bm_cmp_scalar_i64(const int64_t *src, uint64_t *dst, size_t n, int op, int64_t s
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_scalar_i64_avx512(src, dst, n, op, scalar);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_scalar_i64_avx2(src, dst, n, op, scalar);
         return;
     }
@@ -1306,7 +2123,11 @@ bm_cmp_scalar_i32(const int32_t *src, uint64_t *dst, size_t n, int op, int32_t s
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_scalar_i32_avx512(src, dst, n, op, scalar);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_scalar_i32_avx2(src, dst, n, op, scalar);
         return;
     }
@@ -1350,7 +2171,11 @@ bm_cmp_array_f64(const double *a, const double *b, uint64_t *dst, size_t n, int 
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_array_f64_avx512(a, b, dst, n, op);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_array_f64_avx2(a, b, dst, n, op);
         return;
     }
@@ -1399,7 +2224,11 @@ bm_cmp_array_f32(const float *a, const float *b, uint64_t *dst, size_t n, int op
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_array_f32_avx512(a, b, dst, n, op);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_array_f32_avx2(a, b, dst, n, op);
         return;
     }
@@ -1448,7 +2277,11 @@ bm_cmp_array_i64(const int64_t *a, const int64_t *b, uint64_t *dst, size_t n, in
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_array_i64_avx512(a, b, dst, n, op);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_array_i64_avx2(a, b, dst, n, op);
         return;
     }
@@ -1493,7 +2326,11 @@ bm_cmp_array_i32(const int32_t *a, const int32_t *b, uint64_t *dst, size_t n, in
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_array_i32_avx512(a, b, dst, n, op);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_array_i32_avx2(a, b, dst, n, op);
         return;
     }
@@ -1538,7 +2375,11 @@ bm_cmp_range_f64(const double *src, uint64_t *dst, size_t n, int op1, double c1,
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_range_f64_avx512(src, dst, n, op1, c1, op2, c2, combine);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_range_f64_avx2(src, dst, n, op1, c1, op2, c2, combine);
         return;
     }
@@ -1632,7 +2473,11 @@ bm_cmp_range_f32(const float *src, uint64_t *dst, size_t n, int op1, float c1, i
         return;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        bm_cmp_range_f32_avx512(src, dst, n, op1, c1, op2, c2, combine);
+        return;
+    }
+    if (hk_has_avx2()) {
         bm_cmp_range_f32_avx2(src, dst, n, op1, c1, op2, c2, combine);
         return;
     }
@@ -1694,6 +2539,12 @@ bm_cmp_range_i64(const int64_t *src, uint64_t *dst, size_t n, int op1, int64_t c
     if (n == 0) {
         return;
     }
+#if defined(__x86_64__)
+    if (hk_has_avx512()) {
+        bm_cmp_range_i64_avx512(src, dst, n, op1, c1, op2, c2, combine);
+        return;
+    }
+#endif
     size_t full = n >> 6;
     for (size_t i = 0; i < full; i++) {
         const int64_t *p = src + (i << 6);
@@ -1724,6 +2575,12 @@ bm_cmp_range_i32(const int32_t *src, uint64_t *dst, size_t n, int op1, int32_t c
     if (n == 0) {
         return;
     }
+#if defined(__x86_64__)
+    if (hk_has_avx512()) {
+        bm_cmp_range_i32_avx512(src, dst, n, op1, c1, op2, c2, combine);
+        return;
+    }
+#endif
     size_t full = n >> 6;
     for (size_t i = 0; i < full; i++) {
         const int32_t *p = src + (i << 6);
@@ -1779,6 +2636,12 @@ pred_f32_bits(uint32_t u, int pred)
 void
 bm_unary_pred_f64(const double *src, uint64_t *dst, size_t n, int pred)
 {
+#if defined(__x86_64__)
+    if (n > 0 && hk_has_avx512()) {
+        bm_unary_pred_f64_avx512(src, dst, n, pred);
+        return;
+    }
+#endif
     const uint64_t *bits = (const uint64_t *)src;
     size_t full = n >> 6;
     for (size_t i = 0; i < full; i++) {
@@ -1803,6 +2666,12 @@ bm_unary_pred_f64(const double *src, uint64_t *dst, size_t n, int pred)
 void
 bm_unary_pred_f32(const float *src, uint64_t *dst, size_t n, int pred)
 {
+#if defined(__x86_64__)
+    if (n > 0 && hk_has_avx512()) {
+        bm_unary_pred_f32_avx512(src, dst, n, pred);
+        return;
+    }
+#endif
     const uint32_t *bits = (const uint32_t *)src;
     size_t full = n >> 6;
     for (size_t i = 0; i < full; i++) {
@@ -1901,7 +2770,10 @@ bm_count(const uint64_t *src, size_t n)
         return 0;
     }
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        return bm_count_avx512(src, n);
+    }
+    if (hk_has_avx2()) {
         return bm_count_avx2(src, n);
     }
 #endif
@@ -2088,13 +2960,107 @@ bm_nonzero_avx2(const uint64_t *src, int64_t *dst, size_t n, size_t capacity)
     }
     return out;
 }
+
+BM_AVX512_TGT
+static size_t
+bm_nonzero_avx512(const uint64_t *src, int64_t *dst, size_t n, size_t capacity)
+{
+    size_t nwords = bm_word_count(n);
+    size_t out = 0;
+    size_t i = 0;
+    if (capacity * 32ULL <= n) {
+        while (i < nwords && out + 64 <= capacity) {
+            uint64_t b0 = src[i];
+            uint64_t b1 = b0 & (b0 - 1ULL);
+            int64_t base = (int64_t)(i << 6);
+            dst[out + 0] = base + __builtin_ctzll(b0 | (1ULL << 63));
+            dst[out + 1] = base + __builtin_ctzll(b1 | (1ULL << 63));
+            out += (size_t)(b0 != 0) + (size_t)(b1 != 0);
+            uint64_t b2 = b1 & (b1 - 1ULL);
+            if (__builtin_expect(b2 != 0, 0)) {
+                while (b2 != 0) {
+                    dst[out++] = base + __builtin_ctzll(b2);
+                    b2 &= b2 - 1ULL;
+                }
+            }
+            i++;
+        }
+    } else if (capacity * 8ULL <= n) {
+        while (i < nwords && out + 64 <= capacity) {
+            uint64_t w = src[i];
+            int64_t base = (int64_t)(i << 6);
+            uint32_t l0 = (uint32_t)w;
+            uint32_t l1 = l0 & (l0 - 1U);
+            uint32_t l2 = l1 & (l1 - 1U);
+            uint32_t l3 = l2 & (l2 - 1U);
+            dst[out + 0] = base + __builtin_ctz(l0 | (1U << 31));
+            dst[out + 1] = base + __builtin_ctz(l1 | (1U << 31));
+            dst[out + 2] = base + __builtin_ctz(l2 | (1U << 31));
+            dst[out + 3] = base + __builtin_ctz(l3 | (1U << 31));
+            out += (size_t)(l0 != 0) + (size_t)(l1 != 0) + (size_t)(l2 != 0) + (size_t)(l3 != 0);
+            uint32_t l4 = l3 & (l3 - 1U);
+            if (__builtin_expect(l4 != 0, 0)) {
+                while (l4 != 0) {
+                    dst[out++] = base + __builtin_ctz(l4);
+                    l4 &= l4 - 1U;
+                }
+            }
+            int64_t hbase = base + 32;
+            uint32_t h0 = (uint32_t)(w >> 32);
+            uint32_t h1 = h0 & (h0 - 1U);
+            uint32_t h2 = h1 & (h1 - 1U);
+            uint32_t h3 = h2 & (h2 - 1U);
+            dst[out + 0] = hbase + __builtin_ctz(h0 | (1U << 31));
+            dst[out + 1] = hbase + __builtin_ctz(h1 | (1U << 31));
+            dst[out + 2] = hbase + __builtin_ctz(h2 | (1U << 31));
+            dst[out + 3] = hbase + __builtin_ctz(h3 | (1U << 31));
+            out += (size_t)(h0 != 0) + (size_t)(h1 != 0) + (size_t)(h2 != 0) + (size_t)(h3 != 0);
+            uint32_t h4 = h3 & (h3 - 1U);
+            if (__builtin_expect(h4 != 0, 0)) {
+                while (h4 != 0) {
+                    dst[out++] = hbase + __builtin_ctz(h4);
+                    h4 &= h4 - 1U;
+                }
+            }
+            i++;
+        }
+    } else {
+        /* Regime 3: dense (> 12.5%) — 8 indices per byte in a single zmm store. */
+        const __m512i veight = _mm512_set1_epi64(8);
+        while (i < nwords && out + 64 <= capacity) {
+            uint64_t bits = src[i];
+            __m512i vbase = _mm512_set1_epi64((long long)(i << 6));
+            for (int byte_idx = 0; byte_idx < 8; byte_idx++) {
+                uint8_t byte = (uint8_t)(bits >> (byte_idx * 8));
+                __m128i pos = _mm_loadl_epi64((const __m128i *)BM_BYTE_POS[byte]);
+                __m512i idx = _mm512_add_epi64(vbase, _mm512_cvtepu8_epi64(pos));
+                _mm512_storeu_si512((void *)(dst + out), idx);
+                out += BM_BYTE_CNT[byte];
+                vbase = _mm512_add_epi64(vbase, veight);
+            }
+            i++;
+        }
+    }
+    for (; i < nwords; i++) {
+        uint64_t bits = src[i];
+        int64_t base = (int64_t)(i << 6);
+        while (bits != 0) {
+            dst[out++] = base + __builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+        }
+    }
+    return out;
+}
 #endif
 
 size_t
 bm_nonzero(const uint64_t *src, int64_t *dst, size_t n, size_t capacity)
 {
 #if defined(__x86_64__)
-    if (bm_has_avx2_popcnt()) {
+    if (hk_has_avx512()) {
+        return bm_nonzero_avx512(src, dst, n, capacity);
+    }
+    if (hk_has_avx2()) {
         return bm_nonzero_avx2(src, dst, n, capacity);
     }
 #endif
@@ -2262,6 +3228,109 @@ DEFINE_COMPRESS(4, uint32_t)
 DEFINE_COMPRESS(8, uint64_t)
 DEFINE_COMPRESS(16, bm_u128)
 
+#if defined(__x86_64__)
+BM_AVX512_TGT
+static size_t
+bm_compress_4_avx512(const void *data, const uint64_t *mask, void *dst, size_t n)
+{
+    const uint32_t *src = (const uint32_t *)data;
+    uint32_t *out = (uint32_t *)dst;
+    size_t full = n >> 6;
+    size_t pos = 0;
+    for (size_t i = 0; i < full; i++) {
+        uint64_t bits = mask[i];
+        if (bits == 0) {
+            continue;
+        }
+        size_t base = i << 6;
+        if (bits == ~0ULL) {
+            if (out != src) {
+                memcpy(out + pos, src + base, 64 * sizeof(uint32_t));
+            } else if (pos != base) {
+                memmove(out + pos, src + base, 64 * sizeof(uint32_t));
+            }
+            pos += 64;
+            continue;
+        }
+        for (int j = 0; j < 4; j++) {
+            __mmask16 m = (__mmask16)(bits >> (j * 16));
+            if (m != 0) {
+                /* Load before store so in-place (out == src) stays safe: pos <= base + j * 16. */
+                __m512i v = _mm512_loadu_si512((const void *)(src + base + j * 16));
+                _mm512_mask_compressstoreu_epi32((void *)(out + pos), m, v);
+                pos += (size_t)__builtin_popcount((unsigned)m);
+            }
+        }
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t bits = mask[full];
+        if (bits != 0) {
+            size_t base = full << 6;
+            size_t limit = (size_t)(64 - __builtin_clzll(bits));
+            if (limit > rem) {
+                limit = rem;
+            }
+            for (size_t k = 0; k < limit; k++) {
+                out[pos] = src[base + k];
+                pos += (size_t)((bits >> k) & 1ULL);
+            }
+        }
+    }
+    return pos;
+}
+
+BM_AVX512_TGT
+static size_t
+bm_compress_8_avx512(const void *data, const uint64_t *mask, void *dst, size_t n)
+{
+    const uint64_t *src = (const uint64_t *)data;
+    uint64_t *out = (uint64_t *)dst;
+    size_t full = n >> 6;
+    size_t pos = 0;
+    for (size_t i = 0; i < full; i++) {
+        uint64_t bits = mask[i];
+        if (bits == 0) {
+            continue;
+        }
+        size_t base = i << 6;
+        if (bits == ~0ULL) {
+            if (out != src) {
+                memcpy(out + pos, src + base, 64 * sizeof(uint64_t));
+            } else if (pos != base) {
+                memmove(out + pos, src + base, 64 * sizeof(uint64_t));
+            }
+            pos += 64;
+            continue;
+        }
+        for (int j = 0; j < 8; j++) {
+            __mmask8 m = (__mmask8)(bits >> (j * 8));
+            if (m != 0) {
+                __m512i v = _mm512_loadu_si512((const void *)(src + base + j * 8));
+                _mm512_mask_compressstoreu_epi64((void *)(out + pos), m, v);
+                pos += (size_t)__builtin_popcount((unsigned)m);
+            }
+        }
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t bits = mask[full];
+        if (bits != 0) {
+            size_t base = full << 6;
+            size_t limit = (size_t)(64 - __builtin_clzll(bits));
+            if (limit > rem) {
+                limit = rem;
+            }
+            for (size_t k = 0; k < limit; k++) {
+                out[pos] = src[base + k];
+                pos += (size_t)((bits >> k) & 1ULL);
+            }
+        }
+    }
+    return pos;
+}
+#endif
+
 size_t
 bm_compress(const void *data, const uint64_t *mask, void *dst, size_t n, size_t itemsize)
 {
@@ -2270,8 +3339,16 @@ bm_compress(const void *data, const uint64_t *mask, void *dst, size_t n, size_t 
     }
     switch (itemsize) {
     case 1:  return bm_compress_1(data, mask, dst, n);
-    case 4:  return bm_compress_4(data, mask, dst, n);
-    case 8:  return bm_compress_8(data, mask, dst, n);
+    case 4:
+#if defined(__x86_64__)
+        if (hk_has_avx512()) return bm_compress_4_avx512(data, mask, dst, n);
+#endif
+        return bm_compress_4(data, mask, dst, n);
+    case 8:
+#if defined(__x86_64__)
+        if (hk_has_avx512()) return bm_compress_8_avx512(data, mask, dst, n);
+#endif
+        return bm_compress_8(data, mask, dst, n);
     case 16: return bm_compress_16(data, mask, dst, n);
     default: {
         const uint8_t *src = (const uint8_t *)data;
@@ -2348,6 +3425,107 @@ DEFINE_WHERE(4, uint32_t)
 DEFINE_WHERE(8, uint64_t)
 DEFINE_WHERE(16, bm_u128)
 
+#if defined(__x86_64__)
+BM_AVX512_TGT
+static void
+bm_where_1_avx512(const uint64_t *mask, const void *ap, int a_sc, const void *bp, int b_sc, void *dp, size_t n)
+{
+    const uint8_t *a = (const uint8_t *)ap;
+    const uint8_t *b = (const uint8_t *)bp;
+    uint8_t *dst = (uint8_t *)dp;
+    uint8_t a0 = *a;
+    uint8_t b0 = *b;
+    __m512i va0 = _mm512_set1_epi8((char)a0);
+    __m512i vb0 = _mm512_set1_epi8((char)b0);
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        uint64_t bits = mask[i];
+        size_t base = i << 6;
+        __m512i va = a_sc ? va0 : _mm512_loadu_si512((const void *)(a + base));
+        __m512i vb = b_sc ? vb0 : _mm512_loadu_si512((const void *)(b + base));
+        _mm512_storeu_si512((void *)(dst + base), _mm512_mask_blend_epi8((__mmask64)bits, vb, va));
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t bits = mask[full];
+        size_t base = full << 6;
+        for (size_t k = 0; k < rem; k++) {
+            uint8_t va = a_sc ? a0 : a[base + k];
+            uint8_t vb = b_sc ? b0 : b[base + k];
+            dst[base + k] = ((bits >> k) & 1ULL) ? va : vb;
+        }
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_where_4_avx512(const uint64_t *mask, const void *ap, int a_sc, const void *bp, int b_sc, void *dp, size_t n)
+{
+    const uint32_t *a = (const uint32_t *)ap;
+    const uint32_t *b = (const uint32_t *)bp;
+    uint32_t *dst = (uint32_t *)dp;
+    uint32_t a0 = *a;
+    uint32_t b0 = *b;
+    __m512i va0 = _mm512_set1_epi32((int)a0);
+    __m512i vb0 = _mm512_set1_epi32((int)b0);
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        uint64_t bits = mask[i];
+        size_t base = i << 6;
+        for (int j = 0; j < 4; j++) {
+            __mmask16 m = (__mmask16)(bits >> (j * 16));
+            __m512i va = a_sc ? va0 : _mm512_loadu_si512((const void *)(a + base + j * 16));
+            __m512i vb = b_sc ? vb0 : _mm512_loadu_si512((const void *)(b + base + j * 16));
+            _mm512_storeu_si512((void *)(dst + base + j * 16), _mm512_mask_blend_epi32(m, vb, va));
+        }
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t bits = mask[full];
+        size_t base = full << 6;
+        for (size_t k = 0; k < rem; k++) {
+            uint32_t va = a_sc ? a0 : a[base + k];
+            uint32_t vb = b_sc ? b0 : b[base + k];
+            dst[base + k] = ((bits >> k) & 1ULL) ? va : vb;
+        }
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_where_8_avx512(const uint64_t *mask, const void *ap, int a_sc, const void *bp, int b_sc, void *dp, size_t n)
+{
+    const uint64_t *a = (const uint64_t *)ap;
+    const uint64_t *b = (const uint64_t *)bp;
+    uint64_t *dst = (uint64_t *)dp;
+    uint64_t a0 = *a;
+    uint64_t b0 = *b;
+    __m512i va0 = _mm512_set1_epi64((long long)a0);
+    __m512i vb0 = _mm512_set1_epi64((long long)b0);
+    size_t full = n >> 6;
+    for (size_t i = 0; i < full; i++) {
+        uint64_t bits = mask[i];
+        size_t base = i << 6;
+        for (int j = 0; j < 8; j++) {
+            __mmask8 m = (__mmask8)(bits >> (j * 8));
+            __m512i va = a_sc ? va0 : _mm512_loadu_si512((const void *)(a + base + j * 8));
+            __m512i vb = b_sc ? vb0 : _mm512_loadu_si512((const void *)(b + base + j * 8));
+            _mm512_storeu_si512((void *)(dst + base + j * 8), _mm512_mask_blend_epi64(m, vb, va));
+        }
+    }
+    size_t rem = n & 63U;
+    if (rem) {
+        uint64_t bits = mask[full];
+        size_t base = full << 6;
+        for (size_t k = 0; k < rem; k++) {
+            uint64_t va = a_sc ? a0 : a[base + k];
+            uint64_t vb = b_sc ? b0 : b[base + k];
+            dst[base + k] = ((bits >> k) & 1ULL) ? va : vb;
+        }
+    }
+}
+#endif
+
 void
 bm_where(const uint64_t *mask, const void *a, int a_is_scalar, const void *b, int b_is_scalar,
          void *dst, size_t n, size_t itemsize)
@@ -2356,9 +3534,24 @@ bm_where(const uint64_t *mask, const void *a, int a_is_scalar, const void *b, in
         return;
     }
     switch (itemsize) {
-    case 1:  bm_where_1(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break;
-    case 4:  bm_where_4(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break;
-    case 8:  bm_where_8(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break;
+    case 1:
+#if defined(__x86_64__)
+        if (hk_has_avx512()) { bm_where_1_avx512(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break; }
+#endif
+        bm_where_1(mask, a, a_is_scalar, b, b_is_scalar, dst, n);
+        break;
+    case 4:
+#if defined(__x86_64__)
+        if (hk_has_avx512()) { bm_where_4_avx512(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break; }
+#endif
+        bm_where_4(mask, a, a_is_scalar, b, b_is_scalar, dst, n);
+        break;
+    case 8:
+#if defined(__x86_64__)
+        if (hk_has_avx512()) { bm_where_8_avx512(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break; }
+#endif
+        bm_where_8(mask, a, a_is_scalar, b, b_is_scalar, dst, n);
+        break;
     case 16: bm_where_16(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break;
     default: break;
     }
@@ -2417,6 +3610,154 @@ DEFINE_MASKFILL(4, uint32_t)
 DEFINE_MASKFILL(8, uint64_t)
 DEFINE_MASKFILL(16, bm_u128)
 
+#if defined(__x86_64__)
+BM_AVX512_TGT
+static void
+bm_maskfill_1_avx512(void *tp, const uint64_t *mask, const void *vp, int mode, size_t n)
+{
+    uint8_t *dst = (uint8_t *)tp;
+    const uint8_t *val = (const uint8_t *)vp;
+    uint8_t v0 = *val;
+    __m512i vv0 = _mm512_set1_epi8((char)v0);
+    size_t full = n >> 6;
+    size_t cpos = 0;
+    for (size_t i = 0; i < full; i++) {
+        uint64_t bits = mask[i];
+        if (bits == 0) continue;
+        size_t base = i << 6;
+        if (mode == BM_VAL_SCALAR) {
+            _mm512_mask_storeu_epi8((void *)(dst + base), (__mmask64)bits, vv0);
+        } else if (mode == BM_VAL_FULL) {
+            __mmask64 m = (__mmask64)bits;
+            __m512i v = _mm512_maskz_loadu_epi8(m, (const void *)(val + base));
+            _mm512_mask_storeu_epi8((void *)(dst + base), m, v);
+        } else if (bits == ~0ULL) {
+            memcpy(dst + base, val + cpos, 64);
+            cpos += 64;
+        } else {
+            while (bits != 0) {
+                int tz = __builtin_ctzll(bits);
+                dst[base + (size_t)tz] = val[cpos++];
+                bits &= bits - 1ULL;
+            }
+        }
+    }
+    if (n & 63U) {
+        uint64_t bits = mask[full];
+        size_t base = full << 6;
+        while (bits != 0) {
+            int tz = __builtin_ctzll(bits);
+            dst[base + (size_t)tz] = mode == BM_VAL_SCALAR ? v0
+                                   : mode == BM_VAL_FULL   ? val[base + (size_t)tz]
+                                                           : val[cpos++];
+            bits &= bits - 1ULL;
+        }
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_maskfill_4_avx512(void *tp, const uint64_t *mask, const void *vp, int mode, size_t n)
+{
+    uint32_t *dst = (uint32_t *)tp;
+    const uint32_t *val = (const uint32_t *)vp;
+    uint32_t v0 = *val;
+    __m512i vv0 = _mm512_set1_epi32((int)v0);
+    size_t full = n >> 6;
+    size_t cpos = 0;
+    for (size_t i = 0; i < full; i++) {
+        uint64_t bits = mask[i];
+        if (bits == 0) continue;
+        size_t base = i << 6;
+        if (mode == BM_VAL_SCALAR) {
+            for (int j = 0; j < 4; j++) {
+                __mmask16 m = (__mmask16)(bits >> (j * 16));
+                if (m != 0) _mm512_mask_storeu_epi32((void *)(dst + base + j * 16), m, vv0);
+            }
+        } else if (mode == BM_VAL_FULL) {
+            for (int j = 0; j < 4; j++) {
+                __mmask16 m = (__mmask16)(bits >> (j * 16));
+                if (m != 0) {
+                    __m512i v = _mm512_maskz_loadu_epi32(m, (const void *)(val + base + j * 16));
+                    _mm512_mask_storeu_epi32((void *)(dst + base + j * 16), m, v);
+                }
+            }
+        } else if (bits == ~0ULL) {
+            memcpy(dst + base, val + cpos, 64 * sizeof(uint32_t));
+            cpos += 64;
+        } else {
+            while (bits != 0) {
+                int tz = __builtin_ctzll(bits);
+                dst[base + (size_t)tz] = val[cpos++];
+                bits &= bits - 1ULL;
+            }
+        }
+    }
+    if (n & 63U) {
+        uint64_t bits = mask[full];
+        size_t base = full << 6;
+        while (bits != 0) {
+            int tz = __builtin_ctzll(bits);
+            dst[base + (size_t)tz] = mode == BM_VAL_SCALAR ? v0
+                                   : mode == BM_VAL_FULL   ? val[base + (size_t)tz]
+                                                           : val[cpos++];
+            bits &= bits - 1ULL;
+        }
+    }
+}
+
+BM_AVX512_TGT
+static void
+bm_maskfill_8_avx512(void *tp, const uint64_t *mask, const void *vp, int mode, size_t n)
+{
+    uint64_t *dst = (uint64_t *)tp;
+    const uint64_t *val = (const uint64_t *)vp;
+    uint64_t v0 = *val;
+    __m512i vv0 = _mm512_set1_epi64((long long)v0);
+    size_t full = n >> 6;
+    size_t cpos = 0;
+    for (size_t i = 0; i < full; i++) {
+        uint64_t bits = mask[i];
+        if (bits == 0) continue;
+        size_t base = i << 6;
+        if (mode == BM_VAL_SCALAR) {
+            for (int j = 0; j < 8; j++) {
+                __mmask8 m = (__mmask8)(bits >> (j * 8));
+                if (m != 0) _mm512_mask_storeu_epi64((void *)(dst + base + j * 8), m, vv0);
+            }
+        } else if (mode == BM_VAL_FULL) {
+            for (int j = 0; j < 8; j++) {
+                __mmask8 m = (__mmask8)(bits >> (j * 8));
+                if (m != 0) {
+                    __m512i v = _mm512_maskz_loadu_epi64(m, (const void *)(val + base + j * 8));
+                    _mm512_mask_storeu_epi64((void *)(dst + base + j * 8), m, v);
+                }
+            }
+        } else if (bits == ~0ULL) {
+            memcpy(dst + base, val + cpos, 64 * sizeof(uint64_t));
+            cpos += 64;
+        } else {
+            while (bits != 0) {
+                int tz = __builtin_ctzll(bits);
+                dst[base + (size_t)tz] = val[cpos++];
+                bits &= bits - 1ULL;
+            }
+        }
+    }
+    if (n & 63U) {
+        uint64_t bits = mask[full];
+        size_t base = full << 6;
+        while (bits != 0) {
+            int tz = __builtin_ctzll(bits);
+            dst[base + (size_t)tz] = mode == BM_VAL_SCALAR ? v0
+                                   : mode == BM_VAL_FULL   ? val[base + (size_t)tz]
+                                                           : val[cpos++];
+            bits &= bits - 1ULL;
+        }
+    }
+}
+#endif
+
 void
 bm_maskfill(void *target, const uint64_t *mask, const void *val, int val_mode, size_t n, size_t itemsize)
 {
@@ -2424,9 +3765,24 @@ bm_maskfill(void *target, const uint64_t *mask, const void *val, int val_mode, s
         return;
     }
     switch (itemsize) {
-    case 1:  bm_maskfill_1(target, mask, val, val_mode, n); break;
-    case 4:  bm_maskfill_4(target, mask, val, val_mode, n); break;
-    case 8:  bm_maskfill_8(target, mask, val, val_mode, n); break;
+    case 1:
+#if defined(__x86_64__)
+        if (hk_has_avx512()) { bm_maskfill_1_avx512(target, mask, val, val_mode, n); break; }
+#endif
+        bm_maskfill_1(target, mask, val, val_mode, n);
+        break;
+    case 4:
+#if defined(__x86_64__)
+        if (hk_has_avx512()) { bm_maskfill_4_avx512(target, mask, val, val_mode, n); break; }
+#endif
+        bm_maskfill_4(target, mask, val, val_mode, n);
+        break;
+    case 8:
+#if defined(__x86_64__)
+        if (hk_has_avx512()) { bm_maskfill_8_avx512(target, mask, val, val_mode, n); break; }
+#endif
+        bm_maskfill_8(target, mask, val, val_mode, n);
+        break;
     case 16: bm_maskfill_16(target, mask, val, val_mode, n); break;
     default: break;
     }

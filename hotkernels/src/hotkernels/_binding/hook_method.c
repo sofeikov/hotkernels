@@ -433,7 +433,7 @@ static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, s
         size_t piece = direct ? room : NONZERO_BLOCK;
         if (piece > left) piece = left;
         int64_t *at = out + placed;
-        const size_t found = nonzero_from_bool(mask + done, direct ? at : on_stack, piece, base + done);
+        const size_t found = hk_fn_nonzero_from_bool(mask + done, direct ? at : on_stack, piece, base + done);
         if (found == HK_KERNEL_DECLINED || found > room) HK_DECLINE(false);
         if (!direct) memcpy(at, on_stack, found * sizeof(int64_t));
         placed += found;
@@ -452,7 +452,7 @@ static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, s
 static HK_NOINLINE bool nonzero_prefix(const bool *mask, size_t n, int64_t *on_stack, int64_t **out_src,
                                        size_t *out_placed, size_t *out_done, size_t *out_rest_count) {
     const size_t first_block = n < NONZERO_BLOCK ? n : NONZERO_BLOCK;
-    const size_t first = nonzero_from_bool(mask, on_stack, first_block, 0);
+    const size_t first = hk_fn_nonzero_from_bool(mask, on_stack, first_block, 0);
     if (first == HK_KERNEL_DECLINED) HK_DECLINE(false);
     if (first_block == n) {
         *out_src = on_stack;
@@ -473,7 +473,7 @@ static HK_NOINLINE bool nonzero_prefix(const bool *mask, size_t n, int64_t *on_s
                 const size_t left = n - done;
                 if (room < left && room < NONZERO_BLOCK) break;
                 const size_t piece = left < room ? left : room;
-                const size_t found = nonzero_from_bool(mask + done, buf + placed, piece, done);
+                const size_t found = hk_fn_nonzero_from_bool(mask + done, buf + placed, piece, done);
                 if (found == HK_KERNEL_DECLINED) HK_DECLINE(false);
                 placed += found;
                 done += piece;
@@ -495,7 +495,7 @@ static HK_NOINLINE bool nonzero_prefix(const bool *mask, size_t n, int64_t *on_s
 // The indices of the True bytes among the `n` at `mask` into `out`, which
 // has room for `n`. Returns how many, or HK_KERNEL_DECLINED.
 static inline size_t nonzero_whole(const bool *mask, int64_t *out, size_t n) {
-    return nonzero_from_bool(mask, out, n, 0);
+    return hk_fn_nonzero_from_bool(mask, out, n, 0);
 }
 
 // nonzero of a mask of at most HK_STACK_SCRATCH_BYTES / 8 elements: the
@@ -628,7 +628,7 @@ static HK_NOINLINE PyObject *try_nonzero_2d(PyArrayObject *mask) {
             count = 0;
         } else {
             const size_t width = (size_t)PyArray_DIM(mask, 1);
-            const size_t wrote = nonzero_2d_bool(PyArray_DATA(mask), scratch, (size_t)n, width);
+            const size_t wrote = hk_fn_nonzero_2d_bool(PyArray_DATA(mask), scratch, (size_t)n, width);
             if (wrote != HK_KERNEL_DECLINED) count = (npy_intp)(wrote / NONZERO_2D_DIMENSIONS);
         }
         HK_END_NOGIL

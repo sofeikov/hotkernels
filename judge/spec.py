@@ -82,6 +82,25 @@ DEFAULT_SCALARS = "default"
 # The architectures the judge knows, by the name of their kernel directory.
 ARM64, X86_64 = "arm64", "x86_64"
 ARCHITECTURES = (ARM64, X86_64)
+# Optional ISA-tier kernel directory for x86-64 AVX-512 (`x86-64-v4`).
+X86_64_AVX512 = "x86_64_avx512"
+# Every kernel directory variant accepted by `--arch`.
+KERNEL_VARIANTS = (ARM64, X86_64, X86_64_AVX512)
+# Optional AVX-512 extensions a spec may require beyond `x86-64-v4`.
+AVX512_VBMI2 = "avx512vbmi2"
+AVX512_EXTENSIONS = (AVX512_VBMI2,)
+
+
+def base_arch(variant: str) -> str:
+    """Return the host architecture name for a kernel directory variant.
+
+    Args:
+        variant: A name from KERNEL_VARIANTS.
+
+    Returns:
+        `X86_64` for `X86_64_AVX512`, otherwise `variant` unchanged.
+    """
+    return X86_64 if variant == X86_64_AVX512 else variant
 
 # Return types a declining kernel may have, and the sentinel each returns to
 # decline a call: all ones in the 64-bit integer result register (`SIZE_MAX`
@@ -329,7 +348,7 @@ class Out:
         Returns:
             True when `alias` is set and `on` is None or includes `arch`.
         """
-        return self.alias is not None and (self.on is None or arch in self.on)
+        return self.alias is not None and (self.on is None or arch in self.on or base_arch(arch) in self.on)
 
 
 @dataclass(frozen=True)
@@ -585,6 +604,9 @@ class Kernel:
     # Optional override of default timing sizes (`bench.SIZES`), e.g. smooth
     # composite sizes for mixed-radix kernels.
     bench_sizes: tuple[int, ...] | None = None
+    # Optional x86-64 AVX-512 extensions required beyond `x86-64-v4` by this
+    # kernel's `x86_64_avx512/kernel.s` variant (e.g. `("avx512vbmi2",)`).
+    avx512_requires: tuple[str, ...] = ()
     # The drawn sets resolved so far, by name: drawing again gives the same
     # values, and a case asks for its set's values several times.
     _drawn: dict = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -630,6 +652,18 @@ class Kernel:
         self._check_nan_patterns()
         self._check_alias()
         self._check_declines()
+        self._check_avx512_requires()
+
+    def _check_avx512_requires(self) -> None:
+        """Reject invalid `avx512_requires` declarations.
+
+        Each entry must be a distinct extension name from AVX512_EXTENSIONS.
+        """
+        req = self.avx512_requires
+        if (not isinstance(req, tuple) or set(req) - set(AVX512_EXTENSIONS)
+                or len(set(req)) != len(req)):
+            raise ValueError(f"{self.name}: avx512_requires must be a tuple of distinct names "
+                             f"from {AVX512_EXTENSIONS}, not {req!r}")
 
     def _check_mode(self) -> None:
         """Validate `mode`: exact, ULP tolerance, or relative L2 tolerance."""

@@ -12,8 +12,35 @@
 #define HK_KERNEL_DECLINED SIZE_MAX
 #endif
 
-{% for prototype in prototypes %}
-{{ prototype }};
+{% for entry in entries %}
+{{ entry.prototype }};
+{% if entry.has_avx512 %}
+{{ entry.avx512_prototype }};
+typedef {{ entry.fn_ptr_typedef }};
+extern hk_fn_type_{{ entry.name }} hk_fn_{{ entry.name }};
+{% else %}
+#define hk_fn_{{ entry.name }} {{ entry.name }}
+{% endif %}
 {% endfor %}
+
+#ifdef HK_DEFINE_KERNEL_DISPATCH
+{% for entry in avx512_entries %}
+hk_fn_type_{{ entry.name }} hk_fn_{{ entry.name }} = {{ entry.name }};
+{% endfor %}
+
+static inline void hk_init_kernel_dispatch(const hk_x86_caps_info *caps) {
+{% if avx512_entries %}
+    const bool has_v4 = caps != NULL && caps->level >= HK_ISA_AVX512;
+    const bool has_vbmi2 = caps != NULL && caps->level >= HK_ISA_AVX512_VBMI2;
+    (void)has_v4;
+    (void)has_vbmi2;
+{% for entry in avx512_entries %}
+    hk_fn_{{ entry.name }} = ({{ entry.guard }}) ? {{ entry.name }}_avx512 : {{ entry.name }};
+{% endfor %}
+{% else %}
+    (void)caps;
+{% endif %}
+}
+#endif
 
 #endif

@@ -28,7 +28,8 @@ from . import bench as B
 from . import cores
 from . import placement as P
 from . import rounds as R
-from .build import ARCH, ARM64, ROOT, UNPROBED_C_FLAGS, X86_64, BuildError, _header, c_stack_issues
+from .build import (ARCH, ARM64, ROOT, UNPROBED_C_FLAGS, X86_64, BuildError, _header,
+                    c_stack_issues, x86_64_level_flag)
 from .cases import (DIRTY_ALL, DIRTY_AT, DIRTY_BYTES, DIRTY_CLASSES, DIRTY_MAX_BYTE, DIRTY_MIN_BYTE, DIRTY_SOME,
                     DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, LARGE_TURNS,
                     OFF_POWER_SIZES, OPT_IN, POSITIONAL, RANDOM, TIE_DISTINCT_VALUES, Case, arg_classes,
@@ -37,10 +38,12 @@ from .cases import (DIRTY_ALL, DIRTY_AT, DIRTY_BYTES, DIRTY_CLASSES, DIRTY_MAX_B
                     unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, Built, CheckResult, build_all, check
 from .draws import float_range, log_uniform_int
+from .lint import lint_source
 from .render import render
-from .spec import (DEFAULT_SCALARS, EDGES_CLASS, FLOAT_DTYPES, NAN_NEGATIVE, NAN_PATTERNS, NAN_SIGNALLING,
-                   TOLERANCE_REL_L2, TOLERANCE_ULP, USED_RETURN, Declines, In, InOut, Kernel, Out, Scalar, ScalarSet,
-                   Scratch, Size, Times, drawn_class, element_count, load_spec, np_dtype, parse_drawn_set)
+from .spec import (AVX512_VBMI2, DEFAULT_SCALARS, EDGES_CLASS, FLOAT_DTYPES, KERNEL_VARIANTS, NAN_NEGATIVE,
+                   NAN_PATTERNS, NAN_SIGNALLING, TOLERANCE_REL_L2, TOLERANCE_ULP, USED_RETURN, X86_64_AVX512,
+                   Declines, In, InOut, Kernel, Out, Scalar, ScalarSet, Scratch, Size, Times, base_arch,
+                   drawn_class, element_count, load_spec, np_dtype, parse_drawn_set)
 from .stack import parse_disassembly, parse_listing, stack_issues
 from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT, _matches, _matches_rel_l2
 
@@ -1862,6 +1865,147 @@ def _complex_fft_outcomes() -> list[Outcome]:
     return outcomes
 
 
+# CPU flags required in /proc/cpuinfo to execute x86_64_avx512 fixtures natively.
+_AVX512_CPU_FLAGS = frozenset({"avx512f", "avx512cd", "avx512bw", "avx512dq", "avx512vl"})
+_PROC_CPUINFO = Path("/proc/cpuinfo")
+_AVX512_FIXTURE = "argmax_f32"
+
+
+def _host_has_avx512() -> bool:
+    """Return True when the Linux x86-64 host reports all `x86-64-v4` AVX-512 flags."""
+    if ARCH != X86_64 or not _PROC_CPUINFO.exists():
+        return False
+    for line in _PROC_CPUINFO.read_text().splitlines():
+        if line.startswith("flags"):
+            flags = set(line.partition(":")[2].split())
+            return _AVX512_CPU_FLAGS <= flags
+    return False
+
+
+def _avx512_spec_outcomes() -> list[Outcome]:
+    """Check `x86_64_avx512` spec, lint, alias, and assembler-flag logic on every platform."""
+    outcomes: list[Outcome] = []
+    ok_variant = (
+        X86_64_AVX512 in KERNEL_VARIANTS
+        and base_arch(X86_64_AVX512) == X86_64
+        and Out("out", "f32", alias="x", on=(X86_64,)).aliases_on(X86_64_AVX512)
+        and not Out("out", "f32", alias="x", on=(ARM64,)).aliases_on(X86_64_AVX512)
+    )
+    outcomes.append(Outcome("avx512 variant and alias inheritance", ok_variant,
+                            "x86_64_avx512 maps to x86_64" if ok_variant else "variant or alias mismatch"))
+
+    level_v4, flag_v4 = x86_64_level_flag(X86_64_AVX512)
+    level_vbmi2, flag_vbmi2 = x86_64_level_flag(X86_64_AVX512, (AVX512_VBMI2,))
+    flags_ok = (
+        level_v4 == "x86-64-v4"
+        and "+avx512f+avx512cd+avx512bw+avx512dq+avx512vl" in flag_v4
+        and "+avx512_vbmi2" not in flag_v4
+        and "+avx512_vbmi2" in flag_vbmi2
+        and level_vbmi2 == "x86-64-v4+avx512vbmi2"
+    )
+    outcomes.append(Outcome("avx512 assembler level flags", flags_ok,
+                            "x86-64-v4 baseline and optional +avx512vbmi2" if flags_ok else f"got {flag_v4!r}"))
+
+    valid_spec = Kernel(
+        name="avx512_req_probe", returns="void",
+        args=[In("x", "u8"), Size("n")], oracle=lambda x: None,
+        avx512_requires=(AVX512_VBMI2,),
+    )
+    bad_reqs = [
+        ("unknown extension", "avx512fp16"),
+        ("list instead of tuple", [AVX512_VBMI2]),
+        ("duplicate extension", (AVX512_VBMI2, AVX512_VBMI2)),
+    ]
+    rejected = True
+    bad_label = ""
+    for what, req in bad_reqs:
+        try:
+            Kernel(name="avx512_bad", returns="void", args=[In("x", "u8"), Size("n")],
+                   oracle=lambda x: None, avx512_requires=req)
+            rejected = False
+            bad_label = what
+            break
+        except ValueError:
+            pass
+    req_ok = valid_spec.avx512_requires == (AVX512_VBMI2,) and rejected
+    outcomes.append(Outcome("avx512_requires validation", req_ok,
+                            "accepts ('avx512vbmi2',), rejects invalid entries" if req_ok
+                            else f"accepted {bad_label}"))
+
+    lint_ok = (
+        not lint_source("vpternlogd zmm2, zmm2, zmm2, 0xFF\nvzeroupper\nret\n", X86_64_AVX512)
+        and bool(lint_source("call foo\n", X86_64_AVX512))
+    )
+    outcomes.append(Outcome("avx512 lint rules", lint_ok,
+                            "reuses x86-64 leaf/syscall/data rules" if lint_ok else "unexpected lint result"))
+    return outcomes
+
+
+def _avx512_outcomes() -> list[Outcome]:
+    """Check `x86_64_avx512` fixtures statically on Linux x86-64, and at runtime when supported."""
+    if ARCH != X86_64:
+        return []
+    outcomes: list[Outcome] = []
+    fixture = FIXTURES / _AVX512_FIXTURE
+    variant_dir = fixture / X86_64_AVX512
+
+    static_ok = check(fixture, arch=X86_64_AVX512, static_only=True, tag="avx512-static-correct")
+    outcomes.append(Outcome(
+        f"{_AVX512_FIXTURE}/x86_64_avx512 (static)",
+        static_ok.ok,
+        "passed static lint/level/ELF/stack checks" if static_ok.ok
+        else f"unexpectedly failed: {_describe_failure(static_ok)}",
+    ))
+
+    beyond = check(fixture, asm=variant_dir / "broken" / "beyond_level.s",
+                   arch=X86_64_AVX512, static_only=True, tag="avx512-beyond-level")
+    beyond_ok = (not beyond.ok) and beyond.failure.category == LINT
+    outcomes.append(Outcome(
+        f"{_AVX512_FIXTURE}/x86_64_avx512/beyond_level",
+        beyond_ok,
+        f"caught as {_describe_failure(beyond)}" if beyond_ok
+        else ("was NOT caught" if beyond.ok else f"caught as {_describe_failure(beyond)}, expected {LINT}"),
+    ))
+
+    no_vz_static = check(fixture, asm=variant_dir / "broken" / "no_vzeroupper.s",
+                         arch=X86_64_AVX512, static_only=True, tag="avx512-no-vz-static")
+    outcomes.append(Outcome(
+        f"{_AVX512_FIXTURE}/x86_64_avx512/no_vzeroupper (static)",
+        no_vz_static.ok,
+        "passed static checks (caught only at runtime)" if no_vz_static.ok
+        else f"unexpectedly failed: {_describe_failure(no_vz_static)}",
+    ))
+
+    if not _host_has_avx512():
+        outcomes.append(Outcome(
+            f"{_AVX512_FIXTURE}/x86_64_avx512 (runtime)",
+            True,
+            "skipped (host CPU lacks x86-64-v4 AVX-512)",
+        ))
+        return outcomes
+
+    runtime_ok = check(fixture, arch=X86_64_AVX512, tag="avx512-correct")
+    outcomes.append(Outcome(
+        f"{_AVX512_FIXTURE}/x86_64_avx512 (correct)",
+        runtime_ok.ok,
+        f"passed {runtime_ok.cases:,} cases" if runtime_ok.ok
+        else f"unexpectedly failed: {_describe_failure(runtime_ok)} [{runtime_ok.failure.case}]",
+    ))
+
+    no_vz = check(fixture, asm=variant_dir / "broken" / "no_vzeroupper.s",
+                  arch=X86_64_AVX512, tag="avx512-no-vzeroupper",
+                  shared=runtime_ok.built, check_naive=runtime_ok.built is None)
+    no_vz_ok = (not no_vz.ok) and no_vz.failure.category == CALLING_CONVENTION
+    outcomes.append(Outcome(
+        f"{_AVX512_FIXTURE}/x86_64_avx512/no_vzeroupper",
+        no_vz_ok,
+        f"caught as {_describe_failure(no_vz)}" if no_vz_ok
+        else ("was NOT caught" if no_vz.ok
+              else f"caught as {_describe_failure(no_vz)}, expected {CALLING_CONVENTION}"),
+    ))
+    return outcomes
+
+
 def _outcomes(speed: bool) -> list[Outcome]:
     """Run every selftest step and return the outcomes, in the order they are reported.
 
@@ -1895,7 +2039,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
                    *_edges_outcomes(), *_draw_format_outcomes(),
                    *_large_classes_outcomes(), *_timed_classes_outcomes(), *_set_distributions_outcomes(),
                    *_stack_outcomes(), *_listing_outcomes(), *_load_and_rounds_outcomes(),
-                   *_complex_fft_outcomes()]
+                   *_complex_fft_outcomes(), *_avx512_spec_outcomes(), *_avx512_outcomes()]
         for future in as_completed(correct_futures):
             name = correct_futures[future]
             outcome, shared = future.result()

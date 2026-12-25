@@ -146,7 +146,7 @@ hk_abi_call:
     xgetbv
     mov     r10d, eax
     mov     rax, r9
-    test    r10d, 0x4                       # the AVX state component is in use
+    test    r10d, 0x44                      # the AVX (bit 2) or ZMM_Hi256 (bit 6) state component is in use
     jz      .Lupper_clean
     or      r8d, 0x200                      # bit 9: upper halves left in use
     vzeroupper

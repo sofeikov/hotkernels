@@ -764,16 +764,23 @@ def report() -> Report:
         taken: dict[str, int] = {}
         passed: dict[str, int] = {}
         applied: frozenset[str] = frozenset()
+        isa: str | None = None
+        isa_note: str | None = None
         if _state.installed:
             binding = _load_binding()
             taken, passed = binding.counters()
             applied = frozenset(hook.name for hook in HOOKS if binding.applied(hook.name))
+            if hasattr(binding, "isa_info"):
+                info = binding.isa_info()
+                if info.get("arch") == "x86_64":
+                    isa = info.get("label") or None
+                    isa_note = info.get("note") or None
         replay_active = replay_mod.is_enabled()
         replay_stats = replay_mod.stats() if replay_active else None
         return _report.build(__version__, _state.installed, _state.unsupported, _state.inexact, np.__version__,
                              applied, taken, passed, tuple(_state.problems), _pending_hooks(),
                              replay=replay_active, replay_unsupported=_state.replay_unsupported,
-                             replay_stats=replay_stats, threads=_state.threads)
+                             replay_stats=replay_stats, threads=_state.threads, isa=isa, isa_note=isa_note)
 
 
 def profile() -> Profile:

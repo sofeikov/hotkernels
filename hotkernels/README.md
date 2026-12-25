@@ -15,7 +15,7 @@ hotkernels.install()
 pip install hotkernels
 ```
 
-Wheels are for macOS on Apple Silicon and for Linux on x86-64 (glibc), CPython 3.11 to 3.14, with NumPy 2.3 or a later NumPy 2. Another Python on one of those builds from source, which needs the Xcode command line tools on a Mac, or a C compiler and GNU binutils on Linux. On Linux the processor must have the x86-64-v3 instruction sets (AVX2, FMA, BMI1, BMI2, LZCNT, MOVBE, POPCNT), which Intel processors have had since 2013 and AMD's since 2015; on an older one, and on any other machine, `install()` does nothing and `report()` says why, so code that calls it stays portable.
+Wheels are for macOS on Apple Silicon and for Linux on x86-64 (glibc), CPython 3.11 to 3.14, with NumPy 2.3 or a later NumPy 2. Another Python on one of those builds from source, which needs the Xcode command line tools on a Mac, or a C compiler and GNU binutils on Linux. On Linux the processor must have the x86-64-v3 instruction sets (AVX2, FMA, BMI1, BMI2, LZCNT, MOVBE, POPCNT), which Intel processors have had since 2013 and AMD's since 2015; on capable AMD Zen 4/5 and Intel Sapphire Rapids+ CPUs, the same wheel dispatches to `x86-64-v4` (AVX-512, plus `VBMI2` when present) at runtime. Older Intel CPUs that throttle under 512-bit code stay on AVX2 by default. Set `HOTKERNELS_ISA=auto|avx2|avx512` to override detection, and check the active tier in `hotkernels.report()`. On an older CPU, and on any other machine, `install()` does nothing and `report()` says why, so code that calls it stays portable.
 
 The speed figures on this page were measured on an Apple M1 Pro. On x86-64 NumPy has vector loops of its own for some of these calls, so the gains differ: larger for some, close to none for `clip` and `astype`.
 

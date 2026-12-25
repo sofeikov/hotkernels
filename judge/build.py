@@ -15,8 +15,8 @@ import subprocess
 from pathlib import Path
 
 from .render import render
-from .spec import (ARM64, DECLINE_C_EXPR, DTYPES, RETURNS, SCALARS, X86_64,
-                   In, InOut, Kernel, Out, Scalar, Scratch, Size)
+from .spec import (ARM64, AVX512_VBMI2, DECLINE_C_EXPR, DTYPES, RETURNS, SCALARS, X86_64, X86_64_AVX512,
+                   In, InOut, Kernel, Out, Scalar, Scratch, Size, base_arch)
 from .stack import parse_disassembly, parse_listing, stack_issues
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,12 +100,43 @@ _LINK_FLAGS = [] if _MACH_O else ["-Wl,-z,noexecstack"]
 _X86_64_ASSEMBLER = ["as", "--64"]
 # The instruction-set level an x86-64 kernel may use, by its usual name.
 X86_64_LEVEL = "x86-64-v3"
+X86_64_AVX512_LEVEL = "x86-64-v4"
 # The same level as GNU as spells it: the 64-bit baseline (which includes SSE2
 # and CMOV) plus each extension x86-64-v2 and x86-64-v3 add. MMX and the x87
 # stack are switched off: neither is of use to a kernel, and both leave state
 # behind that the caller would have to clean up.
+_X86_64_DISABLED_EXTS = "+nommx+no87"
 _X86_64_LEVEL_FLAG = ("-march=generic64+sse3+ssse3+sse4.1+sse4.2+popcnt+cx16+lahf_sahf"
-                      "+avx+avx2+bmi+bmi2+f16c+fma+lzcnt+movbe+nommx+no87")
+                      "+avx+avx2+bmi+bmi2+f16c+fma+lzcnt+movbe" + _X86_64_DISABLED_EXTS)
+# x86-64-v4 adds the five baseline AVX-512 extensions. Optional extensions from
+# `Kernel.avx512_requires` are mapped through `_GAS_AVX512_EXT_FLAGS` (GNU `as`
+# spells `avx512vbmi2` with an underscore: `avx512_vbmi2`) and appended before
+# `_X86_64_DISABLED_EXTS`.
+_X86_64_AVX512_BASE_FLAG = ("-march=generic64+sse3+ssse3+sse4.1+sse4.2+popcnt+cx16+lahf_sahf"
+                            "+avx+avx2+bmi+bmi2+f16c+fma+lzcnt+movbe"
+                            "+avx512f+avx512cd+avx512bw+avx512dq+avx512vl")
+_X86_64_AVX512_LEVEL_FLAG = _X86_64_AVX512_BASE_FLAG + _X86_64_DISABLED_EXTS
+_GAS_AVX512_EXT_FLAGS: dict[str, str] = {
+    AVX512_VBMI2: "avx512_vbmi2",
+}
+
+
+def x86_64_level_flag(arch: str, requires: tuple[str, ...] = ()) -> tuple[str, str]:
+    """Return the `(level_name, gas_march_flag)` for an x86-64 kernel variant.
+
+    Args:
+        arch: Kernel variant (`X86_64` or `X86_64_AVX512`).
+        requires: Optional AVX-512 extensions from `Kernel.avx512_requires`.
+
+    Returns:
+        `(level_name, march_flag)` where `march_flag` is passed to GNU `as`.
+    """
+    if arch == X86_64_AVX512:
+        gas_extra = "".join(f"+{_GAS_AVX512_EXT_FLAGS[ext]}" for ext in requires)
+        label_extra = "".join(f"+{ext}" for ext in requires)
+        level = f"{X86_64_AVX512_LEVEL}{label_extra}" if label_extra else X86_64_AVX512_LEVEL
+        return level, _X86_64_AVX512_BASE_FLAG + gas_extra + _X86_64_DISABLED_EXTS
+    return X86_64_LEVEL, _X86_64_LEVEL_FLAG
 # How GNU as reports an instruction the stated level does not have:
 # "<file>:<line>: Error: `<mnemonic>' is not supported on `<level>'".
 _OUTSIDE_LEVEL = re.compile(r":(\d+): Error: `([^']+)' is not supported on")
@@ -258,20 +289,22 @@ def _elf_issues(obj: Path) -> list[str]:
     return issues
 
 
-def _stack_issues(k: Kernel, obj: Path) -> list[str]:
+def _stack_issues(k: Kernel, obj: Path, arch: str = ARCH) -> list[str]:
     """Check that a kernel lowers its stack pointer a page at a time, touching each page.
 
     Args:
         k: The kernel's spec.
         obj: The assembled object file.
+        arch: Kernel variant being checked.
 
     Returns:
         One sentence per instruction that breaks the stack rule (see stack.py).
     """
-    return stack_issues(parse_disassembly(_run([*_DISASSEMBLE, obj]), f"{SYMBOL_PREFIX}{k.name}", ARCH), ARCH)
+    target = base_arch(arch)
+    return stack_issues(parse_disassembly(_run([*_DISASSEMBLE, obj]), f"{SYMBOL_PREFIX}{k.name}", target), target)
 
 
-def _object_issues(k: Kernel, obj: Path) -> list[str]:
+def _object_issues(k: Kernel, obj: Path, arch: str = ARCH) -> list[str]:
     """Check an assembled object file against the rules a kernel must obey.
 
     A kernel must export exactly one symbol (itself), need nothing from outside,
@@ -280,6 +313,7 @@ def _object_issues(k: Kernel, obj: Path) -> list[str]:
     Args:
         k: The kernel's spec.
         obj: The assembled object file.
+        arch: Kernel variant being checked.
 
     Returns:
         One sentence per broken rule; empty when the object is acceptable.
@@ -289,10 +323,10 @@ def _object_issues(k: Kernel, obj: Path) -> list[str]:
         issues += _elf_issues(obj)
     elif _WRITABLE_SEGMENT_MARKER in _run(["otool", "-l", obj]):
         issues.append("declares writable data")
-    return issues + _stack_issues(k, obj)
+    return issues + _stack_issues(k, obj, arch)
 
 
-def _level_issues(src: Path) -> list[str]:
+def _level_issues(src: Path, arch: str = ARCH, requires: tuple[str, ...] = ()) -> list[str]:
     """Check that an x86-64 kernel uses no instruction outside its level.
 
     The processor the judge runs on may have newer instructions than the level
@@ -303,30 +337,35 @@ def _level_issues(src: Path) -> list[str]:
     Args:
         src: The kernel's assembly source, which is known to assemble without
             a stated level.
+        arch: Kernel variant (`X86_64` or `X86_64_AVX512`).
+        requires: Optional AVX-512 extensions declared by the kernel's spec.
 
     Returns:
         One sentence per instruction the level does not have; empty when the
         kernel stays inside it.
     """
-    proc = _try([*_X86_64_ASSEMBLER, _X86_64_LEVEL_FLAG, src, "-o", "/dev/null"])
+    level, flag = x86_64_level_flag(arch, requires)
+    proc = _try([*_X86_64_ASSEMBLER, flag, src, "-o", "/dev/null"])
     if proc.returncode == 0:
         return []
     issues = []
     for line in proc.stderr.splitlines():
         outside, other = _OUTSIDE_LEVEL.search(line), _ASSEMBLER_ERROR.search(line)
         if outside:
-            issues.append(f"line {outside[1]}: {outside[2]} is not in {X86_64_LEVEL}")
+            issues.append(f"line {outside[1]}: {outside[2]} is not in {level}")
         elif other:
-            issues.append(f"line {other[1]}: not accepted at {X86_64_LEVEL}: {other[2]}")
-    return issues or [f"not accepted at {X86_64_LEVEL}: {proc.stderr.strip()}"]
+            issues.append(f"line {other[1]}: not accepted at {level}: {other[2]}")
+    return issues or [f"not accepted at {level}: {proc.stderr.strip()}"]
 
 
-def _assemble(src: Path, obj: Path) -> list[str]:
+def _assemble(src: Path, obj: Path, arch: str = ARCH, requires: tuple[str, ...] = ()) -> list[str]:
     """Assemble a kernel into an object file.
 
     Args:
         src: The kernel's assembly source.
         obj: Where to write the object file.
+        arch: Kernel variant being assembled.
+        requires: Optional AVX-512 extensions declared by the kernel's spec.
 
     Returns:
         Rule violations the assembler can see; empty when there are none. Only
@@ -335,15 +374,15 @@ def _assemble(src: Path, obj: Path) -> list[str]:
     Raises:
         BuildError: The source does not assemble at all.
     """
-    if ARCH != X86_64:
+    if base_arch(arch) != X86_64:
         _run([CC, "-c", src, "-o", obj])
         return []
     _run([*_X86_64_ASSEMBLER, src, "-o", obj])
-    return _level_issues(src)
+    return _level_issues(src, arch, requires)
 
 
 def build_asm(k: Kernel, src: Path, tag: str = "kernel",
-              enforce: bool = True) -> tuple[Path | None, list[str]]:
+              enforce: bool = True, arch: str = ARCH, link: bool = True) -> tuple[Path | None, list[str]]:
     """Assemble a kernel into a shared library.
 
     Args:
@@ -354,15 +393,19 @@ def build_asm(k: Kernel, src: Path, tag: str = "kernel",
         enforce: When True, a kernel that breaks a rule is not linked. When
             False it is linked all the same, as `compare` does for the version
             it times against, which may predate a rule.
+        arch: Kernel variant (`arm64`, `x86_64`, or `x86_64_avx512`).
+        link: When False, stop after assembling and inspecting the object file
+            (used by `--static-only`).
 
     Returns:
-        (library, issues): the shared library, or None when the object breaks a
-        rule and `enforce` is set; and one sentence per broken rule.
+        (library, issues): the shared library, or None when `link` is False or
+        the object breaks a rule and `enforce` is set; and one sentence per
+        broken rule.
     """
     d = _build_dir(k)
     obj, library = d / f"{tag}.o", d / f"{tag}{SHARED_SUFFIX}"
-    issues = _assemble(src, obj) + _object_issues(k, obj)
-    if issues and enforce:
+    issues = _assemble(src, obj, arch, k.avx512_requires) + _object_issues(k, obj, arch)
+    if not link or (issues and enforce):
         return None, issues
     _run([CC, "-shared", obj, "-o", library, *_LINK_FLAGS])
     return library, issues
