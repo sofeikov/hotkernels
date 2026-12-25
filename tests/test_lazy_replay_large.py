@@ -82,6 +82,50 @@ def test_fusion_time_large_attention_and_make_decision_hit_replay() -> None:
         assert row.replay_hits > 0, f"{name} large recorded 0 replay hits in fusion_time"
 
 
+def test_seidel_2d_and_char_rnn_large_hit_replay(lazy_core: str) -> None:
+    """Large `seidel_2d` and `char_rnn` hit replay with zero runtime fallbacks and exact bits."""
+    _skip_if_unsupported()
+    if lazy_core != "c":
+        pytest.skip("char_rnn relies on C-core at_once_below for eager replay")
+    if not fuse.enable(install=False):
+        pytest.skip("fused kernels not built")
+    fuse.disable()
+
+    expected_min_hits = {"seidel_2d": 1, "char_rnn": 30}
+    try:
+        for name, min_hits in expected_min_hits.items():
+            prog = corpus.by_name([name])[0]
+            inputs = prog.make(corpus.LARGE)
+            expected = prog.run(np, inputs)
+            lazy_np = get_lazy()
+            fuse.enable(install=False)
+            with hotkernels.enabled():
+                replay.clear()
+                replay.enable()
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        for _ in range(2):
+                            fusion_time._finish(prog.run(lazy_np, inputs))
+                        before = replay.stats()
+                        got = fusion_time._finish(prog.run(lazy_np, inputs))
+                        after = replay.stats()
+                finally:
+                    replay.disable()
+                    replay.clear()
+            fuse.disable(keep_pool=True)
+            expected_values = list(fusion_time._values(expected))
+            assert _same_bits(got, expected_values), f"{name} large replay result diverged from NumPy"
+            hits = after["hits"] - before["hits"]
+            fallbacks = after["runtime_fallbacks"] - before["runtime_fallbacks"]
+            assert hits >= min_hits, f"{name} large recorded {hits} replay hits (< {min_hits})"
+            assert fallbacks == 0, f"{name} large recorded {fallbacks} runtime fallbacks"
+    finally:
+        replay.disable()
+        replay.clear()
+        fuse.disable(keep_pool=True)
+
+
 def test_mutable_concrete_lazy_leaf_seidel_identity_and_bits() -> None:
     """In-place loop replay on a concrete unshared `LazyArray` preserves object identity and bits."""
     _skip_if_unsupported()

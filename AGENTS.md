@@ -73,6 +73,12 @@ These apply to all Python in this repository.
 - **Comment the non-obvious.** Where code depends on something outside itself, such as a calling convention, a file format or a memory layout, explain it at the point of use.
 - **Small functions over closures that mutate outer state.** Return values; do not use `nonlocal` counters.
 
+## Lazy layer guardrails
+
+- **Corpus A/B gate before flipping defaults.** Run `fusion_time --size large` with `flag=True` vs `flag=False` before you enable a new lazy optimization (`bitmasks`, `symbolic`, `compressed_ops`, and similar flags) by default in `fuse.enable()`.
+- **Test warm caches explicitly.** Run cache-sensitive lazy tests twice in the same process (or after a `LAZY` pass) so `_core.c`'s warm `fitting` and `rules._plans` fast paths run.
+- **No silent test dilution under the C core.** Use `size >= fuse.MIN_ELEMENTS` (`32_768`) in tests for deferred, symbolic, or bitmask behavior. Assert `.pending` and `RepKind` unconditionally on both `[python]` and `[c]` rather than guarding assertions with `if hasattr(x, "_node"):`.
+
 ## Release notes
 
 A release gathers short notes left by the pull requests since the last one. You write the note for your pull request.
