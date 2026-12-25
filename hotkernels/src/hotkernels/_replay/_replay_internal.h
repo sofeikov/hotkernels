@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "_bitmask.h"
+#include "hk_pool.h"
 
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 #define NPY_TARGET_VERSION NPY_2_0_API_VERSION
@@ -916,7 +917,137 @@ enum {
     OP_BM_WHERE = 45,
     OP_BM_MASKFILL = 46,
     OP_BM_SCATTER_2D = 47,
+    OP_TEMPORAL_STENCIL = 48,
 };
+
+/* Temporal stencil step, boundary, and operand role codes. */
+enum {
+    TSTEP_FUSED = 0,
+    TSTEP_COPY_2D = 1,
+};
+
+enum {
+    TBOUND_FILL = 0,
+    TBOUND_COPY = 1,
+};
+
+enum {
+    TOPERAND_STATE_CUR = 0,
+    TOPERAND_SCRATCH_2D = 1,
+    TOPERAND_CONST_2D = 2,
+};
+
+enum {
+    TOUT_STATE = 0,
+    TOUT_SCRATCH_2D = 1,
+};
+
+#define TS_MAX_STATES 8
+#define TS_MAX_CONSTS 8
+#define TS_MAX_SCRATCH_2D 8
+#define TS_MAX_STEPS 32
+#define TS_MAX_BOUNDARIES 16
+#define TS_MAX_HALO 4
+#define TS_MAX_ROTATE 3
+#define TS_MAX_OPERANDS 128
+
+typedef int (*fused_exec_tile_fn)(
+    const void *cp_ptr,
+    const unsigned char **ptrs,
+    const npy_intp *row_strides,
+    const double *numbers,
+    unsigned char *out_ptr,
+    npy_intp out_row_stride,
+    npy_intp n_rows,
+    npy_intp n_cols,
+    unsigned char *tile_scratch,
+    unsigned int *out_hw_flags
+);
+
+typedef int (*fused_get_threads_fn)(void);
+
+typedef struct {
+    int kind;   /* TOPERAND_STATE_CUR / TOPERAND_SCRATCH_2D / TOPERAND_CONST_2D */
+    int idx;
+    int dr;
+    int dc;
+} TemporalOperandSpec;
+
+typedef struct {
+    int buf_id;
+    int ping_buf_id;
+    int seed_borders;
+} TemporalStateSpec;
+
+typedef struct {
+    int buf_id;
+    int r_off;
+    int c_off;
+} TemporalConstSpec;
+
+typedef struct {
+    int kind;               /* TSTEP_FUSED / TSTEP_COPY_2D */
+    PyObject *prog_cap;     /* strong ref to `_fused.compile_program` capsule */
+    void *cp_ptr;
+    int cp_buffers;
+    int out_target_kind;    /* TOUT_STATE / TOUT_SCRATCH_2D */
+    int out_target_idx;
+    int n_operands;
+    TemporalOperandSpec *operands;
+    int n_scalars;
+    int *scalar_kinds;      /* 0 = const, 1 = scalar_slot, 2 = buf_0d */
+    int *scalar_slots;
+    double *scalar_consts;
+    double *resolved_numbers; /* transient pre-resolved scalar doubles per execution */
+    TemporalOperandSpec copy_src; /* used when kind == TSTEP_COPY_2D */
+} TemporalStepSpec;
+
+typedef struct {
+    int kind;               /* TBOUND_FILL / TBOUND_COPY */
+    int state_idx;
+    int axis;               /* 0 = horizontal row band, 1 = vertical col band */
+    int lo;
+    int hi;
+    int in_scalar0;         /* >= 0 for t->scalars[idx], -1 for c0v */
+    ScalarVal c0v;
+    int src_offset;         /* source row/col index for TBOUND_COPY */
+    unsigned char resolved_fill[16]; /* transient pre-resolved typed fill bytes */
+} TemporalBoundarySpec;
+
+typedef struct {
+    PyObject *exec_tile_cap;
+    PyObject *get_threads_cap;
+    fused_exec_tile_fn exec_tile_fn;
+    fused_get_threads_fn get_threads_fn;
+    int count_dyn_idx;
+    npy_intp n;
+    int height;
+    int width;
+    int typenum;
+    int elem_bytes;
+    int int_r0;
+    int int_r1;
+    int int_c0;
+    int int_c1;
+    int dy_minus;
+    int dy_plus;
+    int dx_minus;
+    int dx_plus;
+    int rotate_len;
+    int rotate_ping_buf;
+    int n_states;
+    TemporalStateSpec states[TS_MAX_STATES];
+    int n_scratch_2d;
+    int n_consts;
+    TemporalConstSpec consts[TS_MAX_CONSTS];
+    int n_steps;
+    TemporalStepSpec steps[TS_MAX_STEPS];
+    int max_cp_buffers;
+    int n_boundaries;
+    TemporalBoundarySpec boundaries[TS_MAX_BOUNDARIES];
+    void *tile_workspace;
+    size_t tile_workspace_bytes;
+} TemporalStencilSpec;
 
 /* Reduction subop codes for OP_BM_REDUCE. */
 enum {
@@ -1129,6 +1260,7 @@ typedef struct {
     int fused_prog_idx;    /* index into Tape.fused_progs for OP_FUSED_PROGRAM, else -1 */
     int count_dyn_idx;     /* dyn_ints slot holding dynamic trip count for OP_LOOP_BEGIN/END, else -1 */
     int rotate_idx;        /* index into Tape.rotates for OP_ROTATE, else -1 */
+    int temporal_idx;      /* index into Tape.temporal_stencils for OP_TEMPORAL_STENCIL, else -1 */
     int bm_op2;            /* second comparison op for OP_BM_CMP_RANGE */
     int bm_combine;        /* combine op (BM_OP_AND/OR/XOR) for OP_BM_CMP_RANGE */
 } TapeOp;
@@ -1200,6 +1332,9 @@ typedef struct Tape {
     int n_rotates;
     RotateSpec *rotates;
 
+    int n_temporal_stencils;
+    TemporalStencilSpec *temporal_stencils;
+
     int n_rets;
     int ret_root;
     RetNode *rets;
@@ -1266,6 +1401,7 @@ extern PyObject *replay_str_exposed;
 extern PyObject *replay_str_observer;
 extern size_t replay_total_scratch_bytes;
 extern CodeEntry *replay_live_entries;
+extern const hk_pool_api *replay_pool_api;
 
 CodeEntry *replay_code_entry_alloc(void);
 

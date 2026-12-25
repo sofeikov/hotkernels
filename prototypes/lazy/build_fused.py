@@ -49,6 +49,8 @@ KERNELS = LAYER / "kernels"
 MATH_KERNELS = LAYER.parent.parent / "kernels"
 # The source of the module that calls them, and the name it is imported by.
 SOURCE, MODULE = C_DIR / "_fused.c", "_fused"
+# Pure C11 tile execution kernel for temporal blocking (compiled with `-ffp-contract=off`).
+TEMPORAL_SOURCE, INTERNAL_HEADER = C_DIR / "_temporal.c", C_DIR / "_fused_internal.h"
 # Thin C tile wrappers for binary math kernels with one scalar operand.
 MATH_STEPS_HEADER = C_DIR / "_math_steps.h"
 # Pure C11/SIMD bitpacked boolean mask kernels linked into `_fused`.
@@ -259,7 +261,7 @@ def build(force: bool = False) -> Path:
     built = target()
     # The architecture's directory of each kernel as well: removing its `kernel.s` changes what is built from it
     # (the C reference then), and leaves no newer file behind, but the directory's own time.
-    sources = [SOURCE, POOL_INCLUDE / "hk_pool.h", MATH_STEPS_HEADER,
+    sources = [SOURCE, TEMPORAL_SOURCE, INTERNAL_HEADER, POOL_INCLUDE / "hk_pool.h", MATH_STEPS_HEADER,
                BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
                DICT_RLE_SOURCE, DICT_RLE_HEADER, BITPACKED_SOURCE, BITPACKED_HEADER,
                BP256_SOURCE, *BP256_HEADERS,
@@ -319,6 +321,12 @@ def build(force: bool = False) -> Path:
         alp_obj = BUILD / "_alp_spike.o"
         subprocess.run([CC, "-c", *sym_flags, str(ALP_SOURCE), "-o", str(alp_obj)], check=True, capture_output=True, text=True)
         objects.append(str(alp_obj))
+        temporal_obj = BUILD / "_temporal.o"
+        temporal_includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}",
+                             f"-I{C_DIR}", f"-I{POOL_INCLUDE}"]
+        subprocess.run([CC, "-c", *sym_flags, *temporal_includes, str(TEMPORAL_SOURCE), "-o", str(temporal_obj)],
+                       check=True, capture_output=True, text=True)
+        objects.append(str(temporal_obj))
         flags = [*FLAGS, *(POSIX_FLAGS if platform.system() != "Windows" else ()),
                  *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
         includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}",

@@ -1,5 +1,7 @@
 /* Tape guard verification, return materialization, and VM execution. */
 #include "_replay_internal.h"
+#include "_fused_internal.h"
+#include <stdatomic.h>
 
 /* ------------------------------------------------------------------------- */
 /* Guard checking                                                            */
@@ -955,6 +957,897 @@ refresh_views(Tape *t)
     }
     return 1;
 }
+/* ------------------------------------------------------------------------- */
+/* Temporal stencil tile scheduler and VM executor                           */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    const unsigned char *base_ptr;
+    npy_intp row_stride;
+    int r_off;
+    int c_off;
+} TemporalConstInfo;
+
+typedef struct {
+    const TemporalStencilSpec *ts;
+    const unsigned char *in_ptrs[TS_MAX_STATES];
+    unsigned char *out_ptrs[TS_MAX_STATES];
+    unsigned char *out_cur_ptr;
+    TemporalConstInfo consts[TS_MAX_CONSTS];
+    int B_wave;
+    int th_core;
+    int tw_core;
+    int n_tile_rows;
+    int n_tile_cols;
+    int num_tiles;
+    size_t per_thread_bytes;
+    size_t cp_scratch_bytes;
+    int total_live_tile_arrays;
+    int use_pool;
+    _Atomic int next_tile;
+    _Atomic int error_flag;
+} TemporalTileCtx;
+
+static inline int
+ts_count_tiles(int total_sz, int core_sz)
+{
+    if (total_sz <= core_sz + 3) {
+        return 1;
+    }
+    int q = total_sz / core_sz;
+    int rem = total_sz % core_sz;
+    return (rem >= 4) ? (q + 1) : q;
+}
+
+static inline void
+ts_tile_bounds(int idx, int n_tiles, int core_sz, int total_sz, int *out_c0, int *out_c1)
+{
+    int c0 = idx * core_sz;
+    int c1 = (idx + 1 == n_tiles) ? total_sz : (c0 + core_sz);
+    *out_c0 = c0;
+    *out_c1 = c1;
+}
+
+static inline int
+ts_max_core_dim(int total_sz, int core_sz)
+{
+    if (total_sz <= core_sz + 3) {
+        return total_sz;
+    }
+    int rem = total_sz % core_sz;
+    if (rem > 0 && rem < 4) {
+        return core_sz + rem;
+    }
+    return core_sz;
+}
+
+static inline int
+ts_state_tile_arrays(const TemporalStencilSpec *ts, int B)
+{
+    if (B <= 1) {
+        return 0;
+    }
+    if (ts->rotate_len == 0) {
+        int depth = (B == 2) ? 1 : 2;
+        return depth * ts->n_states;
+    }
+    if (ts->rotate_len == 2) {
+        return (B == 2) ? 1 : 2;
+    }
+    if (B == 2) return 1;
+    if (B == 3) return 2;
+    return 3;
+}
+
+static int
+ts_fits_budget(const TemporalStencilSpec *ts, int th_core, int tw_core,
+               int B, size_t budget)
+{
+    const int H = ts->height;
+    const int W = ts->width;
+    const int elem = ts->elem_bytes;
+    const int dy = ts->dy_minus + ts->dy_plus;
+    const int dx = ts->dx_minus + ts->dx_plus;
+    const int total_arrs = ts_state_tile_arrays(ts, B) + ts->n_scratch_2d;
+    int max_th = ts_max_core_dim(H, th_core);
+    int max_tw = ts_max_core_dim(W, tw_core);
+    int halo_b = (B > 1) ? (B - 1) : 0;
+    int th_a = max_th + halo_b * dy;
+    int tw_a = max_tw + halo_b * dx;
+    if (th_a > H) th_a = H;
+    if (tw_a > W) tw_a = W;
+    size_t row_b = (((size_t)tw_a * (size_t)elem) + 63U) & ~(size_t)63U;
+    size_t total = (size_t)total_arrs * (size_t)th_a * row_b + (size_t)ts->max_cp_buffers * row_b;
+    return total <= budget;
+}
+
+static void
+choose_temporal_tile_params(const TemporalStencilSpec *ts, npy_intp trip, int eff_threads,
+                            int *out_B, int *out_th, int *out_tw)
+{
+    const int H = ts->height;
+    const int W = ts->width;
+    const int dy = ts->dy_minus + ts->dy_plus;
+    const int dx = ts->dx_minus + ts->dx_plus;
+
+#if defined(__aarch64__)
+    const size_t strip_budget = 512U * 1024U;
+#else
+    const size_t strip_budget = 384U * 1024U;
+#endif
+
+    static const int b_cands[7] = {8, 6, 5, 4, 3, 2, 1};
+    static const int strip_th_cands[8] = {64, 48, 32, 24, 16, 12, 8, 4};
+    static const int tile_tw_cands[14] = {512, 512, 256, 256, 256, 128, 128, 128, 64, 64, 64, 32, 16, 4};
+    static const int tile_th_cands[14] = {48,  24,  48,  32,  16,  48,  32,  16,  32, 16, 8,  16, 8,  4};
+
+    /* For t=1, prefer wide/tall 1D strips so halo recomputation and per-row dispatch stay tiny. */
+    int min_strips = (eff_threads > 1) ? (eff_threads * 2) : 1;
+    for (int spass = 0; spass < 2; spass++) {
+        int req_strips = (spass == 0) ? min_strips : ((eff_threads > 1) ? eff_threads : 1);
+        for (int bi = 0; bi < 7; bi++) {
+            int B = b_cands[bi];
+            if ((npy_intp)B > trip) continue;
+            if (B == 1 && trip >= 2) continue;
+            int min_halo_th = 2 * ((B > 1) ? (B - 1) : 0) * dy;
+            for (int hi = 0; hi < 8; hi++) {
+                int th_c = strip_th_cands[hi];
+                if (th_c > H) th_c = H;
+                if (th_c < 4) continue;
+                if (H > 32 && th_c < min_halo_th) continue;
+                int n_strips = ts_count_tiles(H, th_c);
+                if (n_strips < req_strips && H > th_c + 3) continue;
+                if (ts_fits_budget(ts, th_c, W, B, strip_budget)) {
+                    *out_B = B;
+                    *out_th = th_c;
+                    *out_tw = W;
+                    return;
+                }
+            }
+        }
+    }
+
+    int min_tiles = (eff_threads > 1) ? eff_threads : 1;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int bi = 0; bi < 7; bi++) {
+            int B = b_cands[bi];
+            if ((npy_intp)B > trip) continue;
+            if (B == 1 && trip >= 2) continue;
+            int min_halo_th = 2 * ((B > 1) ? (B - 1) : 0) * dy;
+            int min_halo_tw = 2 * ((B > 1) ? (B - 1) : 0) * dx;
+            for (int ti = 0; ti < 14; ti++) {
+                int tw_c = tile_tw_cands[ti];
+                int th_c = tile_th_cands[ti];
+                if (tw_c > W) tw_c = W;
+                if (th_c > H) th_c = H;
+                if (tw_c < 4 || th_c < 4) continue;
+                if (pass == 0) {
+                    if (H > 32 && th_c < min_halo_th) continue;
+                    if (W > 32 && tw_c < min_halo_tw) continue;
+                    if (H >= 8 && W >= 8) {
+                        int nt = ts_count_tiles(H, th_c) * ts_count_tiles(W, tw_c);
+                        if (nt < min_tiles) continue;
+                    }
+                }
+                if (ts_fits_budget(ts, th_c, tw_c, B, strip_budget)) {
+                    *out_B = B;
+                    *out_th = th_c;
+                    *out_tw = tw_c;
+                    return;
+                }
+            }
+        }
+    }
+
+    *out_B = (trip >= 2) ? 2 : 1;
+    *out_th = (H < 32) ? H : 32;
+    *out_tw = (W < 256) ? W : 256;
+}
+
+static inline void
+ts_copy_border_box(const TemporalStencilSpec *ts,
+                   const unsigned char *src_base, int src_r0, int src_c0, size_t src_stride,
+                   unsigned char *dst_base, int dst_r0, int dst_c0, size_t dst_stride,
+                   int box_r0, int box_r1, int box_c0, int box_c1)
+{
+    if (box_r0 >= ts->int_r0 && box_r1 <= ts->int_r1 &&
+        box_c0 >= ts->int_c0 && box_c1 <= ts->int_c1) {
+        return;
+    }
+    const size_t elem = (size_t)ts->elem_bytes;
+    const size_t full_row_bytes = (size_t)(box_c1 - box_c0) * elem;
+
+    /* Top border rows [box_r0 .. min(box_r1, int_r0)) */
+    int top_r1 = (box_r1 < ts->int_r0) ? box_r1 : ts->int_r0;
+    for (int rr = box_r0; rr < top_r1; rr++) {
+        memcpy(dst_base + (size_t)(rr - dst_r0) * dst_stride + (size_t)(box_c0 - dst_c0) * elem,
+               src_base + (size_t)(rr - src_r0) * src_stride + (size_t)(box_c0 - src_c0) * elem,
+               full_row_bytes);
+    }
+
+    /* Bottom border rows [max(box_r0, int_r1) .. box_r1) */
+    int bot_r0 = (box_r0 > ts->int_r1) ? box_r0 : ts->int_r1;
+    for (int rr = bot_r0; rr < box_r1; rr++) {
+        memcpy(dst_base + (size_t)(rr - dst_r0) * dst_stride + (size_t)(box_c0 - dst_c0) * elem,
+               src_base + (size_t)(rr - src_r0) * src_stride + (size_t)(box_c0 - src_c0) * elem,
+               full_row_bytes);
+    }
+
+    /* Side border columns on interior rows [mid_r0 .. mid_r1) */
+    int mid_r0 = (box_r0 > ts->int_r0) ? box_r0 : ts->int_r0;
+    int mid_r1 = (box_r1 < ts->int_r1) ? box_r1 : ts->int_r1;
+    if (mid_r0 < mid_r1) {
+        if (box_c0 < ts->int_c0) {
+            int left_c1 = (box_c1 < ts->int_c0) ? box_c1 : ts->int_c0;
+            size_t lbytes = (size_t)(left_c1 - box_c0) * elem;
+            for (int rr = mid_r0; rr < mid_r1; rr++) {
+                memcpy(dst_base + (size_t)(rr - dst_r0) * dst_stride + (size_t)(box_c0 - dst_c0) * elem,
+                       src_base + (size_t)(rr - src_r0) * src_stride + (size_t)(box_c0 - src_c0) * elem,
+                       lbytes);
+            }
+        }
+        if (box_c1 > ts->int_c1) {
+            int right_c0 = (box_c0 > ts->int_c1) ? box_c0 : ts->int_c1;
+            size_t rbytes = (size_t)(box_c1 - right_c0) * elem;
+            for (int rr = mid_r0; rr < mid_r1; rr++) {
+                memcpy(dst_base + (size_t)(rr - dst_r0) * dst_stride + (size_t)(right_c0 - dst_c0) * elem,
+                       src_base + (size_t)(rr - src_r0) * src_stride + (size_t)(right_c0 - src_c0) * elem,
+                       rbytes);
+            }
+        }
+    }
+}
+
+static inline const unsigned char *
+ts_resolve_operand(const TemporalStencilSpec *ts,
+                   const TemporalTileCtx *ctx,
+                   const TemporalOperandSpec *opd,
+                   int sub,
+                   unsigned char *const ring[TS_MAX_STATES][2],
+                   unsigned char *const ring_rot[TS_MAX_ROTATE],
+                   unsigned char *const scratch_2d[TS_MAX_SCRATCH_2D],
+                   int tile_r0, int tile_c0, size_t tile_row_bytes,
+                   size_t g_row_bytes,
+                   int ir0, int ic0, npy_intp *out_stride)
+{
+    const size_t elem = (size_t)ts->elem_bytes;
+    if (opd->kind == TOPERAND_STATE_CUR) {
+        const unsigned char *base;
+        int base_r0, base_c0;
+        size_t stride;
+        if (ts->rotate_len == 0) {
+            if (sub == 0) {
+                base = ctx->in_ptrs[opd->idx];
+                base_r0 = 0;
+                base_c0 = 0;
+                stride = g_row_bytes;
+            } else {
+                base = ring[opd->idx][(sub - 1) & 1];
+                base_r0 = tile_r0;
+                base_c0 = tile_c0;
+                stride = tile_row_bytes;
+            }
+        } else {
+            int step_src = sub - (ts->rotate_len - 1 - opd->idx);
+            if (step_src < 0) {
+                base = ctx->in_ptrs[opd->idx + sub];
+                base_r0 = 0;
+                base_c0 = 0;
+                stride = g_row_bytes;
+            } else {
+                base = ring_rot[step_src % ts->rotate_len];
+                base_r0 = tile_r0;
+                base_c0 = tile_c0;
+                stride = tile_row_bytes;
+            }
+        }
+        *out_stride = (npy_intp)stride;
+        return base + (size_t)(ir0 + opd->dr - base_r0) * stride
+                    + (size_t)(ic0 + opd->dc - base_c0) * elem;
+    }
+    if (opd->kind == TOPERAND_SCRATCH_2D) {
+        const unsigned char *base = scratch_2d[opd->idx];
+        *out_stride = (npy_intp)tile_row_bytes;
+        return base + (size_t)(ir0 + opd->dr - tile_r0) * tile_row_bytes
+                    + (size_t)(ic0 + opd->dc - tile_c0) * elem;
+    }
+    const TemporalConstInfo *ci = &ctx->consts[opd->idx];
+    *out_stride = ci->row_stride;
+    return ci->base_ptr + (npy_intp)(ir0 + opd->dr - ci->r_off) * ci->row_stride
+                        + (npy_intp)(ic0 + opd->dc - ci->c_off) * (npy_intp)elem;
+}
+
+static int
+ts_exec_one_tile(int tid, int tile_idx, TemporalTileCtx *ctx)
+{
+    const TemporalStencilSpec *ts = ctx->ts;
+    const int H = ts->height;
+    const int W = ts->width;
+    const size_t elem = (size_t)ts->elem_bytes;
+    const int B_wave = ctx->B_wave;
+
+    int tr = tile_idx / ctx->n_tile_cols;
+    int tc = tile_idx % ctx->n_tile_cols;
+    int core_r0, core_r1, core_c0, core_c1;
+    ts_tile_bounds(tr, ctx->n_tile_rows, ctx->th_core, H, &core_r0, &core_r1);
+    ts_tile_bounds(tc, ctx->n_tile_cols, ctx->tw_core, W, &core_c0, &core_c1);
+
+    const int halo_b = (B_wave > 1) ? (B_wave - 1) : 0;
+    int tile_r0 = core_r0 - halo_b * ts->dy_minus;
+    int tile_r1 = core_r1 + halo_b * ts->dy_plus;
+    int tile_c0 = core_c0 - halo_b * ts->dx_minus;
+    int tile_c1 = core_c1 + halo_b * ts->dx_plus;
+    if (tile_r0 < 0) tile_r0 = 0;
+    if (tile_r1 > H) tile_r1 = H;
+    if (tile_c0 < 0) tile_c0 = 0;
+    if (tile_c1 > W) tile_c1 = W;
+
+    const int th_alloc = tile_r1 - tile_r0;
+    const int tw_alloc = tile_c1 - tile_c0;
+    const size_t tile_row_bytes = (((size_t)tw_alloc * elem) + 63U) & ~(size_t)63U;
+    const size_t tile_bytes = (size_t)th_alloc * tile_row_bytes;
+    const size_t g_row_bytes = (size_t)W * elem;
+
+    unsigned char *ws = (ts->tile_workspace != NULL)
+        ? (unsigned char *)ts->tile_workspace + (size_t)tid * ctx->per_thread_bytes
+        : NULL;
+    unsigned char *ring[TS_MAX_STATES][2] = {{NULL}};
+    unsigned char *ring_rot[TS_MAX_ROTATE] = {NULL};
+    unsigned char *scratch_2d[TS_MAX_SCRATCH_2D] = {NULL};
+
+    if (B_wave >= 2) {
+        if (ts->rotate_len == 0) {
+            int depth = (B_wave == 2) ? 1 : 2;
+            for (int s = 0; s < ts->n_states; s++) {
+                for (int d = 0; d < depth; d++) {
+                    ring[s][d] = ws; ws += tile_bytes;
+                }
+            }
+        } else {
+            int depth = ts_state_tile_arrays(ts, B_wave);
+            for (int d = 0; d < depth; d++) {
+                ring_rot[d] = ws; ws += tile_bytes;
+            }
+        }
+    }
+    for (int sc = 0; sc < ts->n_scratch_2d; sc++) {
+        scratch_2d[sc] = ws; ws += tile_bytes;
+    }
+    unsigned char *cp_scratch = ws;
+
+    int any_seed = 0;
+    for (int s = 0; s < ts->n_states; s++) {
+        if (ts->states[s].seed_borders) {
+            any_seed = 1;
+            break;
+        }
+    }
+
+    if (B_wave >= 2 && any_seed) {
+        if (ts->rotate_len == 0) {
+            int depth = (B_wave == 2) ? 1 : 2;
+            for (int s = 0; s < ts->n_states; s++) {
+                if (!ts->states[s].seed_borders) continue;
+                for (int d = 0; d < depth; d++) {
+                    ts_copy_border_box(
+                        ts, ctx->in_ptrs[s], 0, 0, g_row_bytes,
+                        ring[s][d], tile_r0, tile_c0, tile_row_bytes,
+                        tile_r0, tile_r1, tile_c0, tile_c1);
+                }
+            }
+        } else {
+            int depth = ts_state_tile_arrays(ts, B_wave);
+            const unsigned char *g_src = ctx->in_ptrs[ts->rotate_len - 2];
+            for (int d = 0; d < depth; d++) {
+                ts_copy_border_box(
+                    ts, g_src, 0, 0, g_row_bytes,
+                    ring_rot[d], tile_r0, tile_c0, tile_row_bytes,
+                    tile_r0, tile_r1, tile_c0, tile_c1);
+            }
+        }
+    }
+
+    const unsigned char *op_ptrs[TS_MAX_OPERANDS];
+    npy_intp op_strides[TS_MAX_OPERANDS];
+
+    for (int sub = 0; sub < B_wave; sub++) {
+        const int rem_s = B_wave - 1 - sub;
+        const int is_last = (sub == B_wave - 1);
+        int act_r0 = core_r0 - rem_s * ts->dy_minus;
+        int act_r1 = core_r1 + rem_s * ts->dy_plus;
+        int act_c0 = core_c0 - rem_s * ts->dx_minus;
+        int act_c1 = core_c1 + rem_s * ts->dx_plus;
+        if (act_r0 < 0) act_r0 = 0;
+        if (act_r1 > H) act_r1 = H;
+        if (act_c0 < 0) act_c0 = 0;
+        if (act_c1 > W) act_c1 = W;
+
+        if (is_last && any_seed) {
+            if (ts->rotate_len == 0) {
+                for (int s = 0; s < ts->n_states; s++) {
+                    if (!ts->states[s].seed_borders) continue;
+                    if (B_wave == 1) {
+                        ts_copy_border_box(
+                            ts, ctx->in_ptrs[s], 0, 0, g_row_bytes,
+                            ctx->out_ptrs[s], 0, 0, g_row_bytes,
+                            core_r0, core_r1, core_c0, core_c1);
+                    } else {
+                        const unsigned char *t_src = ring[s][(B_wave - 2) & 1];
+                        ts_copy_border_box(
+                            ts, t_src, tile_r0, tile_c0, tile_row_bytes,
+                            ctx->out_ptrs[s], 0, 0, g_row_bytes,
+                            core_r0, core_r1, core_c0, core_c1);
+                    }
+                }
+            } else {
+                unsigned char *g_dst = (ts->rotate_len == 3 && B_wave >= 2)
+                    ? ctx->out_cur_ptr : ctx->out_ptrs[0];
+                if (B_wave == 1) {
+                    ts_copy_border_box(
+                        ts, ctx->in_ptrs[ts->rotate_len - 2], 0, 0, g_row_bytes,
+                        g_dst, 0, 0, g_row_bytes,
+                        core_r0, core_r1, core_c0, core_c1);
+                } else {
+                    const unsigned char *t_src = ring_rot[(B_wave - 2) % ts->rotate_len];
+                    ts_copy_border_box(
+                        ts, t_src, tile_r0, tile_c0, tile_row_bytes,
+                        g_dst, 0, 0, g_row_bytes,
+                        core_r0, core_r1, core_c0, core_c1);
+                }
+            }
+        }
+
+        int ir0 = (act_r0 > ts->int_r0) ? act_r0 : ts->int_r0;
+        int ir1 = (act_r1 < ts->int_r1) ? act_r1 : ts->int_r1;
+        int ic0 = (act_c0 > ts->int_c0) ? act_c0 : ts->int_c0;
+        int ic1 = (act_c1 < ts->int_c1) ? act_c1 : ts->int_c1;
+
+        if (ir0 < ir1 && ic0 < ic1) {
+            npy_intp n_rows = (npy_intp)(ir1 - ir0);
+            npy_intp n_cols = (npy_intp)(ic1 - ic0);
+
+            for (int si = 0; si < ts->n_steps; si++) {
+                const TemporalStepSpec *st = &ts->steps[si];
+                unsigned char *out_base;
+                int out_r0, out_c0;
+                size_t out_row_stride;
+                if (st->out_target_kind == TOUT_SCRATCH_2D) {
+                    out_base = scratch_2d[st->out_target_idx];
+                    out_r0 = tile_r0;
+                    out_c0 = tile_c0;
+                    out_row_stride = tile_row_bytes;
+                } else if (is_last) {
+                    out_base = (ts->rotate_len == 0)
+                        ? ctx->out_ptrs[st->out_target_idx]
+                        : ((ts->rotate_len == 3 && B_wave >= 2)
+                           ? ctx->out_cur_ptr : ctx->out_ptrs[0]);
+                    out_r0 = 0;
+                    out_c0 = 0;
+                    out_row_stride = g_row_bytes;
+                } else {
+                    out_base = (ts->rotate_len == 0)
+                        ? ring[st->out_target_idx][sub & 1]
+                        : ring_rot[sub % ts->rotate_len];
+                    out_r0 = tile_r0;
+                    out_c0 = tile_c0;
+                    out_row_stride = tile_row_bytes;
+                }
+                unsigned char *out_ptr = out_base
+                    + (size_t)(ir0 - out_r0) * out_row_stride
+                    + (size_t)(ic0 - out_c0) * elem;
+
+                if (st->kind == TSTEP_FUSED) {
+                    for (int oi = 0; oi < st->n_operands; oi++) {
+                        op_ptrs[oi] = ts_resolve_operand(
+                            ts, ctx, &st->operands[oi], sub,
+                            ring, ring_rot, scratch_2d,
+                            tile_r0, tile_c0, tile_row_bytes, g_row_bytes,
+                            ir0, ic0, &op_strides[oi]);
+                    }
+                    if (!ts->exec_tile_fn(st->cp_ptr, op_ptrs, op_strides,
+                                          st->resolved_numbers, out_ptr,
+                                          (npy_intp)out_row_stride, n_rows, n_cols,
+                                          cp_scratch, NULL)) {
+                        return 1; /* declined (e.g., has_inexact gated off) */
+                    }
+                } else {
+                    npy_intp src_stride = 0;
+                    const unsigned char *src_ptr = ts_resolve_operand(
+                        ts, ctx, &st->copy_src, sub,
+                        ring, ring_rot, scratch_2d,
+                        tile_r0, tile_c0, tile_row_bytes, g_row_bytes,
+                        ir0, ic0, &src_stride);
+                    size_t cbytes = (size_t)n_cols * elem;
+                    for (npy_intp r = 0; r < n_rows; r++) {
+                        memmove(out_ptr + (size_t)r * out_row_stride,
+                                src_ptr + r * src_stride,
+                                cbytes);
+                    }
+                }
+            }
+        }
+
+        for (int bi = 0; bi < ts->n_boundaries; bi++) {
+            const TemporalBoundarySpec *bd = &ts->boundaries[bi];
+            unsigned char *dst_base;
+            int dst_r0, dst_c0;
+            size_t dst_row_stride;
+            if (is_last) {
+                dst_base = (ts->rotate_len == 0)
+                    ? ctx->out_ptrs[bd->state_idx]
+                    : ((ts->rotate_len == 3 && B_wave >= 2)
+                       ? ctx->out_cur_ptr : ctx->out_ptrs[0]);
+                dst_r0 = 0;
+                dst_c0 = 0;
+                dst_row_stride = g_row_bytes;
+            } else {
+                dst_base = (ts->rotate_len == 0)
+                    ? ring[bd->state_idx][sub & 1]
+                    : ring_rot[sub % ts->rotate_len];
+                dst_r0 = tile_r0;
+                dst_c0 = tile_c0;
+                dst_row_stride = tile_row_bytes;
+            }
+
+            if (bd->axis == 0) {
+                int br0 = (bd->lo > act_r0) ? bd->lo : act_r0;
+                int br1 = (bd->hi < act_r1) ? bd->hi : act_r1;
+                if (br0 < br1 && act_c0 < act_c1) {
+                    int ncols = act_c1 - act_c0;
+                    size_t coff = (size_t)(act_c0 - dst_c0) * elem;
+                    if (bd->kind == TBOUND_FILL) {
+                        if (elem == 8) {
+                            uint64_t val64;
+                            memcpy(&val64, bd->resolved_fill, 8);
+                            for (int rr = br0; rr < br1; rr++) {
+                                unsigned char *rowp = dst_base + (size_t)(rr - dst_r0) * dst_row_stride + coff;
+                                if (val64 == 0) {
+                                    memset(rowp, 0, (size_t)ncols * 8U);
+                                } else {
+                                    for (int c = 0; c < ncols; c++) {
+                                        memcpy(rowp + (size_t)c * 8U, &val64, 8);
+                                    }
+                                }
+                            }
+                        } else {
+                            uint32_t val32;
+                            memcpy(&val32, bd->resolved_fill, 4);
+                            for (int rr = br0; rr < br1; rr++) {
+                                unsigned char *rowp = dst_base + (size_t)(rr - dst_r0) * dst_row_stride + coff;
+                                if (val32 == 0) {
+                                    memset(rowp, 0, (size_t)ncols * 4U);
+                                } else {
+                                    for (int c = 0; c < ncols; c++) {
+                                        memcpy(rowp + (size_t)c * 4U, &val32, 4);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if (bd->src_offset < act_r0 || bd->src_offset >= act_r1) {
+                            return 2;
+                        }
+                        const unsigned char *src_row = dst_base
+                            + (size_t)(bd->src_offset - dst_r0) * dst_row_stride + coff;
+                        size_t cbytes = (size_t)ncols * elem;
+                        for (int rr = br0; rr < br1; rr++) {
+                            unsigned char *dst_row = dst_base
+                                + (size_t)(rr - dst_r0) * dst_row_stride + coff;
+                            memmove(dst_row, src_row, cbytes);
+                        }
+                    }
+                }
+            } else {
+                int bc0 = (bd->lo > act_c0) ? bd->lo : act_c0;
+                int bc1 = (bd->hi < act_c1) ? bd->hi : act_c1;
+                if (bc0 < bc1 && act_r0 < act_r1) {
+                    if (bd->kind == TBOUND_FILL) {
+                        if (elem == 8) {
+                            uint64_t val64;
+                            memcpy(&val64, bd->resolved_fill, 8);
+                            for (int rr = act_r0; rr < act_r1; rr++) {
+                                unsigned char *rowp = dst_base + (size_t)(rr - dst_r0) * dst_row_stride;
+                                for (int cc = bc0; cc < bc1; cc++) {
+                                    memcpy(rowp + (size_t)(cc - dst_c0) * 8U, &val64, 8);
+                                }
+                            }
+                        } else {
+                            uint32_t val32;
+                            memcpy(&val32, bd->resolved_fill, 4);
+                            for (int rr = act_r0; rr < act_r1; rr++) {
+                                unsigned char *rowp = dst_base + (size_t)(rr - dst_r0) * dst_row_stride;
+                                for (int cc = bc0; cc < bc1; cc++) {
+                                    memcpy(rowp + (size_t)(cc - dst_c0) * 4U, &val32, 4);
+                                }
+                            }
+                        }
+                    } else {
+                        if (bd->src_offset < act_c0 || bd->src_offset >= act_c1) {
+                            return 2;
+                        }
+                        size_t src_coff = (size_t)(bd->src_offset - dst_c0) * elem;
+                        for (int rr = act_r0; rr < act_r1; rr++) {
+                            unsigned char *rowp = dst_base + (size_t)(rr - dst_r0) * dst_row_stride;
+                            unsigned char tmp[8];
+                            memcpy(tmp, rowp + src_coff, elem);
+                            for (int cc = bc0; cc < bc1; cc++) {
+                                memcpy(rowp + (size_t)(cc - dst_c0) * elem, tmp, elem);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ts->rotate_len == 3 && B_wave >= 2) {
+        const size_t core_copy_bytes = (size_t)(core_c1 - core_c0) * elem;
+        const size_t core_tile_off = (size_t)(core_c0 - tile_c0) * elem;
+        const size_t core_g_off = (size_t)core_c0 * elem;
+        const unsigned char *src_prev = ring_rot[(B_wave - 2) % 3];
+        unsigned char *g_prev = ctx->out_ptrs[0];
+        for (int rr = core_r0; rr < core_r1; rr++) {
+            memcpy(g_prev + (size_t)rr * g_row_bytes + core_g_off,
+                   src_prev + (size_t)(rr - tile_r0) * tile_row_bytes + core_tile_off,
+                   core_copy_bytes);
+        }
+    }
+    return 0;
+}
+
+static void
+ts_pool_worker_fn(int tid, int n_threads, void *vctx)
+{
+    (void)n_threads;
+    TemporalTileCtx *ctx = (TemporalTileCtx *)vctx;
+    for (;;) {
+        if (atomic_load_explicit(&ctx->error_flag, memory_order_relaxed) != 0) {
+            return;
+        }
+        int idx = atomic_fetch_add_explicit(&ctx->next_tile, 1, memory_order_relaxed);
+        if (idx >= ctx->num_tiles) {
+            return;
+        }
+        int rc = ts_exec_one_tile(tid, idx, ctx);
+        if (rc != 0) {
+            atomic_store_explicit(&ctx->error_flag, rc, memory_order_release);
+            if (replay_pool_api != NULL) {
+                replay_pool_api->set_error();
+            }
+            return;
+        }
+    }
+}
+
+/* Returns: 1 = ok, 0 = runtime_fallback, -1 = OOM, -2 = fp_fallback. */
+static int
+exec_temporal_stencil(Tape *t, const TapeOp *op, unsigned int *acc_fp_flags, unsigned int err_mask)
+{
+    TemporalStencilSpec *ts = &t->temporal_stencils[op->temporal_idx];
+    const npy_intp trip = (ts->count_dyn_idx >= 0) ? t->dyn_ints[ts->count_dyn_idx] : ts->n;
+    if (trip <= 0) {
+        return 1;
+    }
+
+    int n_threads = ts->get_threads_fn();
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > HK_POOL_MAX_THREADS) n_threads = HK_POOL_MAX_THREADS;
+    if (replay_pool_api == NULL) n_threads = 1;
+
+    int can_pool = (n_threads > 1 && replay_pool_api != NULL &&
+                    (trip >= 4096 || (npy_intp)ts->height * (npy_intp)ts->width * trip >= 65536));
+    int eff_threads = can_pool ? n_threads : 1;
+
+    int B, th_core, tw_core;
+    choose_temporal_tile_params(ts, trip, eff_threads, &B, &th_core, &tw_core);
+
+    const int n_tile_rows = ts_count_tiles(ts->height, th_core);
+    const int n_tile_cols = ts_count_tiles(ts->width, tw_core);
+    const int num_tiles = n_tile_rows * n_tile_cols;
+
+    int use_pool = (can_pool && num_tiles >= 2);
+    int actual_threads = use_pool ? n_threads : 1;
+
+    const int max_th_c = ts_max_core_dim(ts->height, th_core);
+    const int max_tw_c = ts_max_core_dim(ts->width, tw_core);
+    const int halo_b = (B > 1) ? (B - 1) : 0;
+    int max_th_alloc = max_th_c + halo_b * (ts->dy_minus + ts->dy_plus);
+    int max_tw_alloc = max_tw_c + halo_b * (ts->dx_minus + ts->dx_plus);
+    if (max_th_alloc > ts->height) max_th_alloc = ts->height;
+    if (max_tw_alloc > ts->width) max_tw_alloc = ts->width;
+
+    const size_t elem = (size_t)ts->elem_bytes;
+    const size_t max_row_bytes = (((size_t)max_tw_alloc * elem) + 63U) & ~(size_t)63U;
+    const size_t one_tile_bytes = (size_t)max_th_alloc * max_row_bytes;
+    const size_t span_row_bytes = (((size_t)FUSED_TILE_SPAN_BLOCK * elem) + 63U) & ~(size_t)63U;
+    const size_t cp_slot_bytes = (max_row_bytes > span_row_bytes) ? max_row_bytes : span_row_bytes;
+    const size_t cp_scratch_bytes = (size_t)ts->max_cp_buffers * cp_slot_bytes;
+    const int total_live_tile_arrays = ts_state_tile_arrays(ts, B) + ts->n_scratch_2d;
+    const size_t per_thread_bytes =
+        ((size_t)total_live_tile_arrays * one_tile_bytes + cp_scratch_bytes + 63U) & ~(size_t)63U;
+    const size_t need_bytes = (size_t)actual_threads * per_thread_bytes;
+
+    if (need_bytes > 0 && ts->tile_workspace_bytes < need_bytes) {
+        void *nw = NULL;
+        if (posix_memalign(&nw, SCRATCH_ALIGN, need_bytes) != 0 || nw == NULL) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        free(ts->tile_workspace);
+        ts->tile_workspace = nw;
+        ts->tile_workspace_bytes = need_bytes;
+    }
+
+    /* Pre-resolve invariant scalars and boundary fill values once before GIL release. */
+    for (int si = 0; si < ts->n_steps; si++) {
+        TemporalStepSpec *st = &ts->steps[si];
+        if (st->kind != TSTEP_FUSED) continue;
+        for (int sci = 0; sci < st->n_scalars; sci++) {
+            int sk = st->scalar_kinds[sci];
+            if (sk == 0) {
+                st->resolved_numbers[sci] = st->scalar_consts[sci];
+            } else if (sk == 1) {
+                st->resolved_numbers[sci] = scalar_as_double(&t->scalars[st->scalar_slots[sci]]);
+            } else {
+                int slot = st->scalar_slots[sci];
+                ScalarVal sv;
+                copy_scalar_bytes(&sv, t->live_ptrs[slot], t->bufs[slot].typenum);
+                st->resolved_numbers[sci] = scalar_as_double(&sv);
+            }
+        }
+    }
+    for (int bi = 0; bi < ts->n_boundaries; bi++) {
+        TemporalBoundarySpec *bd = &ts->boundaries[bi];
+        if (bd->kind == TBOUND_FILL) {
+            const ScalarVal *sv = (bd->in_scalar0 >= 0) ? &t->scalars[bd->in_scalar0] : &bd->c0v;
+            if (!scalar_to_bytes(sv, ts->typenum, bd->resolved_fill)) {
+                return 0;
+            }
+        }
+    }
+
+    TemporalTileCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ts = ts;
+    ctx.th_core = th_core;
+    ctx.tw_core = tw_core;
+    ctx.n_tile_rows = n_tile_rows;
+    ctx.n_tile_cols = n_tile_cols;
+    ctx.num_tiles = num_tiles;
+    ctx.per_thread_bytes = per_thread_bytes;
+    ctx.cp_scratch_bytes = cp_scratch_bytes;
+    ctx.total_live_tile_arrays = total_live_tile_arrays;
+    ctx.use_pool = use_pool;
+    for (int ci = 0; ci < ts->n_consts; ci++) {
+        int bid = ts->consts[ci].buf_id;
+        ctx.consts[ci].base_ptr = (const unsigned char *)t->live_ptrs[bid];
+        ctx.consts[ci].row_stride = t->bufs[bid].strides[0];
+        ctx.consts[ci].r_off = ts->consts[ci].r_off;
+        ctx.consts[ci].c_off = ts->consts[ci].c_off;
+    }
+
+    /* Flush any pre-existing FP flags before running waves. */
+    *acc_fp_flags |= fp_flags_read();
+    fp_flags_clear();
+
+    void **ptrs = t->live_ptrs;
+    unsigned char *orig_ptrs[TS_MAX_STATES] = {NULL};
+    unsigned char *cur_ptrs[TS_MAX_STATES] = {NULL};
+    unsigned char *nxt_ptrs[TS_MAX_STATES] = {NULL};
+    if (ts->rotate_len == 0) {
+        for (int s = 0; s < ts->n_states; s++) {
+            orig_ptrs[s] = (unsigned char *)ptrs[ts->states[s].buf_id];
+            cur_ptrs[s] = orig_ptrs[s];
+            nxt_ptrs[s] = (unsigned char *)ptrs[ts->states[s].ping_buf_id];
+        }
+    }
+
+    npy_intp rem = trip;
+    int wave_idx = 0;
+    while (rem > 0) {
+        int B_wave = (rem < (npy_intp)B) ? (int)rem : B;
+        ctx.B_wave = B_wave;
+        atomic_store_explicit(&ctx.next_tile, 0, memory_order_relaxed);
+        atomic_store_explicit(&ctx.error_flag, 0, memory_order_relaxed);
+
+        if (ts->rotate_len == 0) {
+            for (int s = 0; s < ts->n_states; s++) {
+                ctx.in_ptrs[s] = cur_ptrs[s];
+                ctx.out_ptrs[s] = nxt_ptrs[s];
+            }
+        } else if (ts->rotate_len == 2) {
+            ctx.in_ptrs[0] = (const unsigned char *)ptrs[ts->states[0].buf_id];
+            ctx.out_ptrs[0] = (unsigned char *)ptrs[ts->states[1].buf_id];
+        } else {
+            ctx.in_ptrs[0] = (const unsigned char *)ptrs[ts->states[0].buf_id];
+            ctx.in_ptrs[1] = (const unsigned char *)ptrs[ts->states[1].buf_id];
+            ctx.out_ptrs[0] = (unsigned char *)ptrs[ts->states[2].buf_id];
+            ctx.out_cur_ptr = (B_wave >= 2) ? (unsigned char *)ptrs[ts->rotate_ping_buf] : NULL;
+        }
+
+        unsigned int wave_norm_flags = 0;
+        if (use_pool) {
+            unsigned int hw = 0;
+            int drc = 0;
+            Py_BEGIN_ALLOW_THREADS
+            drc = replay_pool_api->dispatch_nogil(actual_threads, ts_pool_worker_fn, &ctx, &hw);
+            Py_END_ALLOW_THREADS
+            int ef = atomic_load_explicit(&ctx.error_flag, memory_order_acquire);
+            if (drc < 0 || ef != 0) {
+                fp_flags_clear();
+                return 0;
+            }
+            wave_norm_flags = fp_mask_from_fe((unsigned int)hk_hw_flags_to_fe(hw));
+        } else {
+            for (int idx = 0; idx < num_tiles; idx++) {
+                int rc = ts_exec_one_tile(0, idx, &ctx);
+                if (rc != 0) {
+                    fp_flags_clear();
+                    return 0;
+                }
+            }
+            wave_norm_flags = fp_flags_read();
+            fp_flags_clear();
+        }
+
+        *acc_fp_flags |= wave_norm_flags;
+        if ((*acc_fp_flags & err_mask) != 0) {
+            return -2;
+        }
+
+        if (ts->rotate_len == 0) {
+            for (int s = 0; s < ts->n_states; s++) {
+                unsigned char *tmp = cur_ptrs[s];
+                cur_ptrs[s] = nxt_ptrs[s];
+                nxt_ptrs[s] = tmp;
+            }
+        } else if (ts->rotate_len == 2) {
+            int b0 = ts->states[0].buf_id;
+            int b1 = ts->states[1].buf_id;
+            void *p0 = ptrs[b0], *p1 = ptrs[b1];
+            PyArrayObject *a0 = t->out_arrs[b0], *a1 = t->out_arrs[b1];
+            ptrs[b0] = p1; t->out_arrs[b0] = a1; t->bufs[b0].base_ptr = p1;
+            ptrs[b1] = p0; t->out_arrs[b1] = a0; t->bufs[b1].base_ptr = p0;
+        } else {
+            int b0 = ts->states[0].buf_id;
+            int b1 = ts->states[1].buf_id;
+            int b2 = ts->states[2].buf_id;
+            if (B_wave == 1) {
+                void *p0 = ptrs[b0], *p1 = ptrs[b1], *p2 = ptrs[b2];
+                PyArrayObject *a0 = t->out_arrs[b0], *a1 = t->out_arrs[b1], *a2 = t->out_arrs[b2];
+                ptrs[b0] = p1; t->out_arrs[b0] = a1; t->bufs[b0].base_ptr = p1;
+                ptrs[b1] = p2; t->out_arrs[b1] = a2; t->bufs[b1].base_ptr = p2;
+                ptrs[b2] = p0; t->out_arrs[b2] = a0; t->bufs[b2].base_ptr = p0;
+            } else {
+                int bp = ts->rotate_ping_buf;
+                void *p0 = ptrs[b0], *p1 = ptrs[b1], *p2 = ptrs[b2], *pp = ptrs[bp];
+                PyArrayObject *a0 = t->out_arrs[b0], *a1 = t->out_arrs[b1];
+                PyArrayObject *a2 = t->out_arrs[b2], *ap = t->out_arrs[bp];
+                ptrs[b0] = p2; t->out_arrs[b0] = a2; t->bufs[b0].base_ptr = p2;
+                ptrs[b1] = pp; t->out_arrs[b1] = ap; t->bufs[b1].base_ptr = pp;
+                ptrs[b2] = p0; t->out_arrs[b2] = a0; t->bufs[b2].base_ptr = p0;
+                ptrs[bp] = p1; t->out_arrs[bp] = a1; t->bufs[bp].base_ptr = p1;
+            }
+        }
+
+        rem -= (npy_intp)B_wave;
+        wave_idx++;
+    }
+
+    if (ts->rotate_len == 0 && (wave_idx % 2) == 1) {
+        size_t grid_bytes = (size_t)ts->height * (size_t)ts->width * elem;
+        for (int s = 0; s < ts->n_states; s++) {
+            memcpy(orig_ptrs[s], cur_ptrs[s], grid_bytes);
+        }
+    } else if (ts->rotate_len > 0) {
+        if (!refresh_views(t)) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 /* Return codes for tape_execute:
  *   1 = success (result written to *out_result, shadows committed)
  *   0 = transactional fallback (FP exception or runtime bounds check, shadows discarded)
@@ -2100,6 +2993,23 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             }
             if (!replay_exec_bm_scatter_2d((const uint64_t *)ptrs[op->in_bufs[0]],
                                            rb, cb, vb, db, sbuf, is_scalar, nm)) {
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_TEMPORAL_STENCIL: {
+            int trc = exec_temporal_stencil(t, op, &acc_fp_flags, err_mask);
+            if (trc == -1) {
+                tape_discard_outputs(t);
+                t->in_use = 0;
+                return -1;
+            }
+            if (trc == -2) {
+                fp_flags_clear();
+                replay_g_stats.fp_fallbacks++;
+                goto discard_and_fallback;
+            }
+            if (trc == 0) {
                 goto runtime_fallback;
             }
             break;

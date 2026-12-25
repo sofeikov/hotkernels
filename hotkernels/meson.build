@@ -31,7 +31,7 @@ py.install_sources(
    lazy_source / 'loop_transforms.py', lazy_source / 'namespace.py', lazy_source / 'record.py',
    lazy_source / 'replay_array.py', lazy_source / 'replay_ir.py', lazy_source / 'replay_opt.py',
    lazy_source / 'replay_tracer.py', lazy_source / 'report.py', lazy_source / 'rules.py',
-   lazy_source / 'sizes.py', lazy_source / 'view.py'],
+   lazy_source / 'sizes.py', lazy_source / 'temporal_blocking.py', lazy_source / 'view.py'],
   subdir: package / 'lazy',
 )
 py.install_sources(
@@ -197,7 +197,7 @@ if kernel_arch != ''
     pic: true,
   )
   py.extension_module('_fused',
-    [fused_dir / '_fused.c', fused_dir / '_symbolic.c',
+    [fused_dir / '_fused.c', fused_dir / '_temporal.c', fused_dir / '_symbolic.c',
      fused_dir / '_dict_rle.c', fused_dir / '_bitpacked.c', fused_dir / '_bp256.c',
      fused_dir / '_decimal.c', fused_dir / '_alp_spike.c'] + fused_asm_sources,
     include_directories: include_directories(numpy_include, is_system: true),
@@ -220,8 +220,9 @@ if kernel_arch != ''
       [replay_dir / '_replay.c', replay_dir / '_replay_parse.c', replay_dir / '_replay_cache.c',
        replay_dir / '_replay_kernels.c', replay_dir / '_replay_exec.c'],
       include_directories: include_directories(numpy_include, py_internal_include, is_system: true),
-      c_args: ['-O3', '-ffp-contract=off', '-Wno-unused-function', fused_include],
+      c_args: ['-O3', '-ffp-contract=off', '-Wno-unused-function', fused_include, pool_include],
       override_options: ['c_std=c11', 'warning_level=1'],
+      dependencies: [threads_dep],
       link_with: [bitmask_lib],
       subdir: package,
       install: true,

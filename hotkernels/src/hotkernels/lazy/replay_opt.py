@@ -432,11 +432,27 @@ def _fuse_elementwise_dags(
     view_parents: set[int],
     read_counts: dict[int, int],
     write_counts: dict[int, int],
+    allow_short_runs: bool = False,
 ) -> list[dict[str, Any]]:
     """Fuse float64 elementwise DAGs inside straight-line segments via `fuse.plan_for_outer`.
 
     Single-kernel small contiguous groups emit `OP_FUSED_ELEM` directly; multi-kernel
     or strided/large groups compile via `_fused.compile_program` and emit `OP_FUSED_PROGRAM`.
+
+    Args:
+        ops: Straight-line or segmented tape ops list.
+        bufs: Tape buffer metadata list (extended in place if copy-out scratch is needed).
+        output_buf_ids: Returned buffer IDs.
+        side_effect_roots: Mutated `BUF_INPUT` roots.
+        view_parents: Buffer IDs referenced as parent of a `BUF_VIEW`.
+        read_counts: Total read counts per buffer ID across the enclosing tape.
+        write_counts: Total write counts per buffer ID across the enclosing tape.
+        allow_short_runs: When True (used only inside validated temporal-stencil
+            lowering), compile short-row (`< 32`) programs into `OP_FUSED_PROGRAM`
+            without emitting `OP_FUSED_ELEM` or enforcing `MIN_FUSED_PROGRAM_ELEMS`.
+
+    Returns:
+        Updated list of tape ops with eligible DAGs fused.
     """
     fused = _fused_table()
     exec_cap = _fused_exec_compiled_cap()
@@ -695,10 +711,16 @@ def _fuse_elementwise_dags(
                 or not bufs[out_b].contiguous
                 or any(not bufs[b].contiguous for b in leaf_bufs.values())
             )
-            if len(todo) < 2 and not trailing_copy and not is_large_or_strided and not (
-                dag_root_op["opcode"] == _replay.OP_UFUNC_BINARY
-                and dag_root_op.get("ufunc") is np.maximum
-                and dag_root_op.get("subop") in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
+            if (
+                not allow_short_runs
+                and len(todo) < 2
+                and not trailing_copy
+                and not is_large_or_strided
+                and not (
+                    dag_root_op["opcode"] == _replay.OP_UFUNC_BINARY
+                    and dag_root_op.get("ufunc") is np.maximum
+                    and dag_root_op.get("subop") in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
+                )
             ):
                 continue
 
@@ -780,7 +802,8 @@ def _fuse_elementwise_dags(
             out_is_f32 = out_tn == _replay.NPY_FLOAT
             nelems = int(np.prod(bufs[out_b].shape)) if bufs[out_b].shape else 1
             # Small single-kernel contiguous fast path: invoke exact kernel directly via OP_FUSED_ELEM.
-            if (not need_copy_out
+            if (not allow_short_runs
+                    and not need_copy_out
                     and len(group.steps) == 1
                     and nelems <= fuse.BLOCK_ELEMENTS
                     and len(array_bufs) <= 4
@@ -823,7 +846,16 @@ def _fuse_elementwise_dags(
             target_check_b = out_b
             step0 = group.steps[0]
             first_step_arity = max(0, len(step0) - 2)
-            if not _fused_program_layout_ok(
+            if allow_short_runs:
+                total_descs = len(array_bufs) + 1 + len(scalar_kinds)
+                out_shape = bufs[target_check_b].shape
+                if (
+                    total_descs > FUSED_MAX_DESCS
+                    or not (1 <= len(out_shape) <= FUSED_MOST_DIMENSIONS)
+                    or any(d <= 0 for d in out_shape)
+                ):
+                    continue
+            elif not _fused_program_layout_ok(
                 bufs,
                 target_check_b,
                 array_bufs,
@@ -972,6 +1004,29 @@ def _remap_op_bufs(op: dict[str, Any], remap: dict[int, int], remap_writes: bool
                 bid = step.get("buf")
                 if isinstance(bid, int) and bid >= 0 and bid in remap:
                     step["buf"] = _resolve_remap(remap, bid)
+    if op["opcode"] == _replay.OP_TEMPORAL_STENCIL:
+        ts = op.get("temporal_stencil", {})
+        for cs in ts.get("consts", ()):
+            bid = cs.get("buf_id", -1)
+            if isinstance(bid, int) and bid >= 0 and bid in remap:
+                cs["buf_id"] = _resolve_remap(remap, bid)
+        for step in ts.get("steps", ()):
+            kinds = step.get("scalar_kinds", ())
+            slots = step.get("scalar_slots", ())
+            if kinds and slots:
+                step["scalar_slots"] = tuple(
+                    _resolve_remap(remap, s) if (k == 2 and s >= 0) else s
+                    for k, s in zip(kinds, slots)
+                )
+        if remap_writes:
+            for st in ts.get("states", ()):
+                for key in ("buf_id", "ping_buf_id"):
+                    bid = st.get(key, -1)
+                    if isinstance(bid, int) and bid >= 0 and bid in remap:
+                        st[key] = _resolve_remap(remap, bid)
+            rpb = ts.get("rotate_ping_buf", -1)
+            if isinstance(rpb, int) and rpb >= 0 and rpb in remap:
+                ts["rotate_ping_buf"] = _resolve_remap(remap, rpb)
 
 
 _BM_CMP_MAP: dict[Any, int] = (
@@ -1881,6 +1936,14 @@ def _optimize_tape(
             kept.append(op)
         ops = kept
 
+    # Pass 3b: Conservative temporal blocking for 2D affine stencil loops.
+    from .temporal_blocking import is_temporal_blocking_enabled, lower_temporal_stencils
+
+    if is_temporal_blocking_enabled():
+        ops, updated_bufs, _ = lower_temporal_stencils(ops, bufs, output_buf_ids)
+        if len(updated_bufs) > len(bufs):
+            bufs.extend(updated_bufs[len(bufs):])
+
     # Pass 4: Loop-aware linear-scan scratch buffer reuse (keeps working set hot in L1 cache).
     first_use: dict[int, int] = {}
     last_use: dict[int, int] = {}
@@ -1933,6 +1996,16 @@ def _optimize_tape(
         if op["opcode"] == _replay.OP_ROTATE:
             rotated_bufs.update(op.get("from_bufs", ()))
             rotated_bufs.update(op.get("to_bufs", ()))
+        elif op["opcode"] == _replay.OP_TEMPORAL_STENCIL:
+            ts = op.get("temporal_stencil", {})
+            for st in ts.get("states", ()):
+                for key in ("buf_id", "ping_buf_id"):
+                    bid = st.get(key, -1)
+                    if isinstance(bid, int) and bid >= 0:
+                        rotated_bufs.add(bid)
+            rpb = ts.get("rotate_ping_buf", -1)
+            if isinstance(rpb, int) and rpb >= 0:
+                rotated_bufs.add(rpb)
     scratch_pool: dict[tuple[int, tuple[int, ...]], list[tuple[int, int]]] = {}
     buf_remap: dict[int, int] = {}
     scratch_ids = sorted(

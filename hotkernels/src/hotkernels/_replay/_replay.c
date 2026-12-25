@@ -42,6 +42,7 @@ PyObject *replay_str_exposed = NULL;
 PyObject *replay_str_observer = NULL;
 size_t replay_total_scratch_bytes = 0;
 CodeEntry *replay_live_entries = NULL;
+const hk_pool_api *replay_pool_api = NULL;
 
 #if REPLAY_SUPPORTED
 static _PyFrameEvalFunction prev_eval_frame = NULL;
@@ -604,6 +605,22 @@ PyInit__replay(void)
         return NULL;
     }
 
+#if !defined(_WIN32)
+    PyObject *pool_mod = PyImport_ImportModule("hotkernels._pool");
+    if (pool_mod != NULL) {
+        PyObject *cap = PyObject_GetAttrString(pool_mod, "_C_API");
+        if (cap != NULL && PyCapsule_IsValid(cap, HK_POOL_CAPSULE_NAME)) {
+            const hk_pool_api *pool_api = (const hk_pool_api *)PyCapsule_GetPointer(cap, HK_POOL_CAPSULE_NAME);
+            if (pool_api != NULL && pool_api->version == HK_POOL_API_VERSION) {
+                replay_pool_api = pool_api;
+            }
+        }
+        Py_XDECREF(cap);
+        Py_DECREF(pool_mod);
+    }
+    if (PyErr_Occurred()) PyErr_Clear();
+#endif
+
     /* Export enum constants for replay.py */
     if (PyModule_AddIntConstant(m, "BUF_INPUT", BUF_INPUT) < 0 ||
         PyModule_AddIntConstant(m, "BUF_SCRATCH", BUF_SCRATCH) < 0 ||
@@ -679,6 +696,16 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "OP_BM_WHERE", OP_BM_WHERE) < 0 ||
         PyModule_AddIntConstant(m, "OP_BM_MASKFILL", OP_BM_MASKFILL) < 0 ||
         PyModule_AddIntConstant(m, "OP_BM_SCATTER_2D", OP_BM_SCATTER_2D) < 0 ||
+        PyModule_AddIntConstant(m, "OP_TEMPORAL_STENCIL", OP_TEMPORAL_STENCIL) < 0 ||
+        PyModule_AddIntConstant(m, "TSTEP_FUSED", TSTEP_FUSED) < 0 ||
+        PyModule_AddIntConstant(m, "TSTEP_COPY_2D", TSTEP_COPY_2D) < 0 ||
+        PyModule_AddIntConstant(m, "TBOUND_FILL", TBOUND_FILL) < 0 ||
+        PyModule_AddIntConstant(m, "TBOUND_COPY", TBOUND_COPY) < 0 ||
+        PyModule_AddIntConstant(m, "TOPERAND_STATE_CUR", TOPERAND_STATE_CUR) < 0 ||
+        PyModule_AddIntConstant(m, "TOPERAND_SCRATCH_2D", TOPERAND_SCRATCH_2D) < 0 ||
+        PyModule_AddIntConstant(m, "TOPERAND_CONST_2D", TOPERAND_CONST_2D) < 0 ||
+        PyModule_AddIntConstant(m, "TOUT_STATE", TOUT_STATE) < 0 ||
+        PyModule_AddIntConstant(m, "TOUT_SCRATCH_2D", TOUT_SCRATCH_2D) < 0 ||
         PyModule_AddIntConstant(m, "BM_CMP_GT", BM_CMP_GT) < 0 ||
         PyModule_AddIntConstant(m, "BM_CMP_GE", BM_CMP_GE) < 0 ||
         PyModule_AddIntConstant(m, "BM_CMP_LT", BM_CMP_LT) < 0 ||

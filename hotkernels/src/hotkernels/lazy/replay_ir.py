@@ -188,6 +188,7 @@ class _LoopCaptureFailed(Exception):
 # Cached mapping of AOT fused kernel name -> (capsule, vectors, scalars, reduces, is_f32, is_inexact).
 _FUSED_CAPSULES: dict[str, tuple[Any, int, int, int, int, int]] | None = None
 _FUSED_EXEC_COMPILED_CAP: Any = None
+_FUSED_TILE_CAPS: tuple[Any, Any] | None = None
 # Cache of code objects that passed/failed static bytecode purity check.
 _PURITY_CACHE: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
 
@@ -217,6 +218,24 @@ def _fused_exec_compiled_cap() -> Any:
     if _FUSED_EXEC_COMPILED_CAP is None and _fused is not None and hasattr(_fused, "exec_compiled_ptr"):
         _FUSED_EXEC_COMPILED_CAP = _fused.exec_compiled_ptr()
     return _FUSED_EXEC_COMPILED_CAP
+
+
+def _fused_tile_caps() -> tuple[Any, Any] | None:
+    """Load and cache the `(exec_tile_ptr, get_threads_ptr)` capsules from `_fused`.
+
+    Returns:
+        Tuple `(exec_tile_cap, get_threads_cap)` when `_fused` exports both tile
+        execution capsules, otherwise None.
+    """
+    global _FUSED_TILE_CAPS
+    if (
+        _FUSED_TILE_CAPS is None
+        and _fused is not None
+        and hasattr(_fused, "exec_tile_ptr")
+        and hasattr(_fused, "get_threads_ptr")
+    ):
+        _FUSED_TILE_CAPS = (_fused.exec_tile_ptr(), _fused.get_threads_ptr())
+    return _FUSED_TILE_CAPS
 
 
 def _code_is_pure(code: types.CodeType) -> bool:
@@ -799,6 +818,10 @@ OP_SPECS: dict[int, OpSpec] = (
             "OP_BM_SCATTER_2D", reads_in_bufs=True, writes_out_buf=True, rmw_out_buf=True,
             partial_write=True, dep_known=False,
         ),
+        _replay.OP_TEMPORAL_STENCIL: OpSpec(
+            "OP_TEMPORAL_STENCIL", reads_in_bufs=True, writes_out_buf=True,
+            partial_write=True, dep_known=False,
+        ),
     }
     if _replay is not None
     else {}
@@ -855,6 +878,32 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         reads.extend(b for b in op.get("from_bufs", ()) if isinstance(b, int) and b >= 0)
         reads.extend(b for b in op.get("to_bufs", ()) if isinstance(b, int) and b >= 0)
         return reads, None
+    if oc == _replay.OP_TEMPORAL_STENCIL:
+        ts = op.get("temporal_stencil", {})
+        seen: set[int] = set()
+        for st in ts.get("states", ()):
+            for key in ("buf_id", "ping_buf_id"):
+                bid = st.get(key, -1)
+                if isinstance(bid, int) and bid >= 0 and bid not in seen:
+                    seen.add(bid)
+                    reads.append(bid)
+        rpb = ts.get("rotate_ping_buf", -1)
+        if isinstance(rpb, int) and rpb >= 0 and rpb not in seen:
+            seen.add(rpb)
+            reads.append(rpb)
+        for cs in ts.get("consts", ()):
+            bid = cs.get("buf_id", -1)
+            if isinstance(bid, int) and bid >= 0 and bid not in seen:
+                seen.add(bid)
+                reads.append(bid)
+        for step in ts.get("steps", ()):
+            kinds = step.get("scalar_kinds", ())
+            slots = step.get("scalar_slots", ())
+            for kind, slot in zip(kinds, slots):
+                if kind == 2 and isinstance(slot, int) and slot >= 0 and slot not in seen:
+                    seen.add(slot)
+                    reads.append(slot)
+        return reads, None
     spec = OP_SPECS.get(oc)
     if spec is None:
         return reads, op.get("out")
@@ -894,6 +943,21 @@ def _op_writes(op: dict[str, Any]) -> list[int]:
         return writes
     if op["opcode"] == _replay.OP_ROTATE:
         return [b for b in op.get("to_bufs", ()) if isinstance(b, int) and b >= 0]
+    if op["opcode"] == _replay.OP_TEMPORAL_STENCIL:
+        ts = op.get("temporal_stencil", {})
+        writes: list[int] = []
+        seen: set[int] = set()
+        for st in ts.get("states", ()):
+            for key in ("buf_id", "ping_buf_id"):
+                bid = st.get(key, -1)
+                if isinstance(bid, int) and bid >= 0 and bid not in seen:
+                    seen.add(bid)
+                    writes.append(bid)
+        rpb = ts.get("rotate_ping_buf", -1)
+        if isinstance(rpb, int) and rpb >= 0 and rpb not in seen:
+            seen.add(rpb)
+            writes.append(rpb)
+        return writes
     _reads, written = _op_reads_writes(op)
     return [written] if written is not None else []
 

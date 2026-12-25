@@ -50,6 +50,7 @@
 #include "_decimal.h"
 #include "_alp_spike.h"
 #include "hk_pool.h"
+#include "_fused_internal.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -63,27 +64,12 @@
 #endif
 #endif
 
-/* The most dimensions an expression may have here. More are declined. */
-#define MOST_DIMENSIONS 8
-/* A kernel takes its pointers and its length in integer registers and its
- * numbers in floating-point ones. Both ARM64 and x86-64 pass eight of each
- * kind in registers or, for integers past the sixth on x86-64, on the stack
- * in order, so one call with eight of each reaches any kernel: the kernel
- * reads the ones it has and the rest are ignored. */
-#define MOST_INTEGERS 8
-#define MOST_NUMBERS 8
 /* Bytes in a float64. */
 #define ELEMENT 8
 /* Elements a kernel computes in one step of its loop: it loads these from every array before it stores them. */
 #define BLOCK 8
-/* A program: the most steps, the most arrays and the most numbers it reads, and the most buffers it keeps. */
-#define MOST_STEPS 512
-#define MOST_OPERANDS 128
-#define MOST_BUFFERS 64
 /* The longest stretch of an array that a program repeats into a buffer of its own; see `fused_program`. */
 #define LONGEST_PERIOD 8192
-/* Where a program's last step writes: the program's result, not a buffer. */
-#define RESULT (-1)
 /* The shortest inner run that is worth copying arrays into row order for, and below which rows at one pitch are
  * walked straight through instead of one by one. */
 #define SHORTEST_RUN 32
@@ -414,15 +400,21 @@ fused_set_threads(PyObject *module, PyObject *arg)
 #endif
 }
 
+int
+fused_get_threads_c(void)
+{
+#if !defined(_WIN32)
+    return atomic_load_explicit(&g_pool.configured_threads, memory_order_relaxed);
+#else
+    return 1;
+#endif
+}
+
 static PyObject *
 fused_get_threads(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
     (void)module;
-#if !defined(_WIN32)
-    return PyLong_FromLong(atomic_load_explicit(&g_pool.configured_threads, memory_order_relaxed));
-#else
-    return PyLong_FromLong(1);
-#endif
+    return PyLong_FromLong(fused_get_threads_c());
 }
 
 static PyObject *
@@ -460,10 +452,6 @@ fused_get_parallel_threshold(PyObject *module, PyObject *Py_UNUSED(ignored))
 #endif
 }
 
-typedef void (*elementwise_kernel)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                   double, double, double, double, double, double, double, double);
-typedef void (*elementwise_kernel_f32)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                       float, float, float, float, float, float, float, float);
 typedef double (*reduction_kernel)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                                    double, double, double, double, double, double, double, double);
 
@@ -511,37 +499,17 @@ fused_set_inexact(PyObject *module, PyObject *arg)
     return PyBool_FromLong(flag);
 }
 
+int
+fused_inexact_allowed_c(void)
+{
+    return fused_inexact_allowed();
+}
+
 static PyObject *
 fused_get_inexact(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
     (void)module;
     return PyBool_FromLong(fused_inexact_allowed());
-}
-
-/* One row of the table: a kernel and how many arrays and numbers it reads. */
-typedef struct {
-    const char *name;
-    void (*function)(void);
-    int vectors;
-    int scalars;
-    int reduces;    /* 1 for a kernel that returns one number, 0 for one that fills `out`. */
-    int is_f32;     /* 1 for float32 kernels (16-elem block, float scalars), 0 for float64 (8-elem block, double scalars). */
-    int is_inexact; /* 1 for clean-room inexact math steps gated by `g_inexact_enabled`. */
-} fused_kernel;
-
-static inline void
-call_kernel_step(const fused_kernel *kernel, const uintptr_t *integers, const double *values)
-{
-    if (kernel->is_f32) {
-        ((elementwise_kernel_f32)kernel->function)(
-            integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
-            (float)values[0], (float)values[1], (float)values[2], (float)values[3],
-            (float)values[4], (float)values[5], (float)values[6], (float)values[7]);
-    } else {
-        ((elementwise_kernel)kernel->function)(
-            integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
-            values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
-    }
 }
 
 static inline double
@@ -557,17 +525,6 @@ slot_ptr(char *base, size_t slot, npy_intp block, npy_intp elem)
 }
 
 #include "_fused_kernels.h" /* KERNELS and KERNEL_COUNT, generated. */
-
-/* One operand as the walk sees it: where it is now, and how far it moves per step along each dimension. */
-typedef struct {
-    char *data;
-    npy_intp strides[MOST_DIMENSIONS];
-    int is_array; /* 0 for a number, whose value is in `number`. */
-    double number;
-    /* 1 for an array a kernel cannot read where it lies: along the innermost dimension it steps over elements
-     * (a column of a grid). A program gathers it into a block first; `elementwise` declines it. */
-    int stepped;
-} operand;
 
 /* Finds the order in which the dimensions of `out` are walked: the order its elements lie in memory.
  *
@@ -1438,17 +1395,6 @@ scratch_get(size_t count)
     }
     return scratch_memory;
 }
-
-/* One step of a program: a kernel, where it reads and where it writes. */
-typedef struct {
-    const fused_kernel *kernel;
-    /* Where each array the kernel reads is: an operand's place, or MOST_OPERANDS and up for a block's buffer. */
-    int reads[MOST_INTEGERS];
-    /* The buffer the result goes to, counted like `reads`; or RESULT for the program's own result. */
-    int writes;
-    /* Which of the program's numbers each number of the kernel is. */
-    int numbers[MOST_NUMBERS];
-} program_step;
 
 /* Copies `count` float64 elements that lie `step` bytes apart into a contiguous buffer.
  * Uses NEON `vld2q`/`vld3q`/`vld4q` on ARM64 strictly while `each + 2 < count` so zero bytes past
@@ -3388,48 +3334,6 @@ program_runs(const program_step *steps, Py_ssize_t step_count, operand *reads, i
  *   block: The elements of a block: a multiple of eight.
  *   watched: Optional FE_* bitmask of exceptions to guard per block when `out` aliases an input. Default 0.
  */
-/* Persistent scratch buffer for a `compiled_program`, aligned to 64 bytes. */
-typedef struct {
-    int valid;
-    npy_intp block;
-    int dimensions;
-    npy_intp out_shape[MOST_DIMENSIONS];
-    npy_intp out_strides[MOST_DIMENSIONS];
-    int op_is_array[2 * MOST_OPERANDS + 1];
-    int op_ndim[2 * MOST_OPERANDS + 1];
-    npy_intp op_shape[2 * MOST_OPERANDS + 1][MOST_DIMENSIONS];
-    npy_intp op_strides[2 * MOST_OPERANDS + 1][MOST_DIMENSIONS];
-    int order[MOST_DIMENSIONS];
-    npy_intp walk_shape[MOST_DIMENSIONS];
-    int sorted;
-    int orig_dimensions;
-    int orig_order[MOST_DIMENSIONS];
-    int squeezed;
-    int kept_count;
-    int kept_axes[MOST_DIMENSIONS];
-    operand template_reads[2 * MOST_OPERANDS + 1];
-    int outer;
-    npy_intp run;
-    npy_intp period[MOST_OPERANDS];
-    npy_intp longest;
-    int valued;
-    int stepped;
-} program_layout_cache;
-
-typedef struct {
-    Py_ssize_t step_count;
-    int arrays;
-    int numbers_given;
-    int buffers;
-    int is_f32;
-    int has_inexact;
-    program_step steps[MOST_STEPS];
-    void *scratch_raw;
-    double *scratch;
-    size_t scratch_cap;
-    program_layout_cache cache;
-} compiled_program;
-
 static const char *COMPILED_PROGRAM_CAPSULE = "hotkernels_fused_program";
 
 static void
@@ -8057,6 +7961,22 @@ fused_exec_compiled_ptr(PyObject *module, PyObject *Py_UNUSED(ignored))
                          "hotkernels_fused_exec_compiled", NULL);
 }
 
+static PyObject *
+fused_exec_tile_ptr(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+    return PyCapsule_New((void *)(uintptr_t)fused_exec_tile_program,
+                         "hotkernels_fused_exec_tile", NULL);
+}
+
+static PyObject *
+fused_get_threads_ptr(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+    return PyCapsule_New((void *)(uintptr_t)fused_get_threads_c,
+                         "hotkernels_fused_get_threads", NULL);
+}
+
 /* ---- Python wrappers for bitpacked boolean mask kernels (issue 594) ---- */
 
 #define BM_GIL_THRESHOLD ((size_t)32768U)
@@ -9820,6 +9740,10 @@ static PyMethodDef methods[] = {
     {"kernel_ptr", fused_kernel_ptr, METH_O, "kernel_ptr(index) -> PyCapsule holding the kernel's C function pointer"},
     {"exec_compiled_ptr", fused_exec_compiled_ptr, METH_NOARGS,
      "exec_compiled_ptr() -> PyCapsule holding fused_exec_compiled_c"},
+    {"exec_tile_ptr", fused_exec_tile_ptr, METH_NOARGS,
+     "exec_tile_ptr() -> PyCapsule holding fused_exec_tile_program"},
+    {"get_threads_ptr", fused_get_threads_ptr, METH_NOARGS,
+     "get_threads_ptr() -> PyCapsule holding fused_get_threads_c"},
     {"pool_enable", (PyCFunction)(void (*)(void))fused_pool_enable, METH_FASTCALL,
      "pool_enable([cap_bytes]) -> whether the mmap buffer pool is active"},
     {"pool_disable", (PyCFunction)(void (*)(void))fused_pool_disable, METH_FASTCALL,
