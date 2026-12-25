@@ -377,6 +377,9 @@ def test_probe_samples_the_whole_array() -> None:
     assert encode_bitpacked_int(misleading_start)._node.rep == compressed.RepKind.DENSE
     for size in (-1, 0, 1, 1 << 80):
         assert encode_bitpacked_int(small, probe_size=size)._node.rep == compressed.RepKind.BITPACKED_INT
+    # A partial tail block padded to 256 slots must not push a clean 24-bit array over the limit.
+    at_limit = rng.integers(0, 1 << 24, size=100_000, dtype=np.int64)
+    assert encode_bitpacked_int(at_limit)._node.rep == compressed.RepKind.BITPACKED_INT
 
 
 def test_buffers_are_checked() -> None:
@@ -398,6 +401,10 @@ def test_buffers_are_checked() -> None:
     bad_offsets[-1] = np.uint64(1 << 63)
     with pytest.raises(ValueError, match="bit-packed column"):
         fuse._fused.bitpacked_sum_i64(*good[:7], bad_offsets, *good[8:])
+    bad_patch_ends = good[8].copy()
+    bad_patch_ends[-1] = np.uint64(1 << 63)
+    with pytest.raises(ValueError, match="bit-packed column"):
+        fuse._fused.bitpacked_sum_i64(*good[:8], bad_patch_ends, *good[9:])
     for bad_op in (-1, 6):
         with pytest.raises(ValueError, match="bit-packed column"):
             fuse._fused.bitpacked_cmp_bitmask_i64(*good, bad_op, 0)

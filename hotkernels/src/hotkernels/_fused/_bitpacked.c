@@ -242,8 +242,11 @@ bp_probe_bits_i64(const int64_t *x, size_t n, int mode, size_t samples)
 {
     size_t nblocks = blocks_of(n), bytes = 0, values = 0;
     if (samples > nblocks) samples = nblocks;
+    /* Skip a trailing partial block when full blocks can fill the sample, so its 256-slot padding
+     * does not skew the estimated bits per value. */
+    size_t pool = nblocks > samples && block_len(n, nblocks - 1) < BP_BLOCK_SIZE ? nblocks - 1 : nblocks;
     for (size_t k = 0; k < samples; k++) {
-        size_t b = samples > 1 ? k * (nblocks - 1) / (samples - 1) : 0, count = block_len(n, b);
+        size_t b = samples > 1 ? k * (pool - 1) / (samples - 1) : 0, count = block_len(n, b);
         block_stats s = PICK(block_scan)(x + b * BP_BLOCK_SIZE, count);
         int chosen;
         bytes += choose(x + b * BP_BLOCK_SIZE, count, &s, mode, &chosen).bytes;
@@ -300,12 +303,17 @@ bp_pack_i64(const int64_t *x, const bp_col *c, uint8_t *payload, uint16_t *patch
         else PICK(residuals_for)(blk, count, (uint64_t)c->bases[b], r);
         uint64_t most = bp256_mask(c->widths[b]);
         int64_t base = c->modes[b] == BP_MODE_DELTA ? c->steps[b] : c->bases[b];
-        for (size_t i = 0; i < count && p < end; i++) {
+        for (size_t i = 0; i < count; i++) {
             /* Held by the window, in the terms of `count_outside`. */
             if (r[i] <= most && (int64_t)(r[i] + (uint64_t)base) >= base) continue;
-            patch_at[p] = (uint16_t)i;
-            patch_values[p++] = r[i];
-            r[i] = 0;
+            if (p < end) {
+                patch_at[p] = (uint16_t)i;
+                patch_values[p++] = r[i];
+                r[i] = 0;
+            } else {
+                /* More outliers than planned (x was written to): keep residuals within w bits. */
+                r[i] &= most;
+            }
         }
         /* Fewer than were planned: x was written to since. Positions must stay inside the block. */
         for (; p < end; p++) {
