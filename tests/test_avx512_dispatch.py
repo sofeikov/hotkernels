@@ -229,7 +229,7 @@ def test_write_fused_kernel_set_synthetic_avx512(tmp_path: Path, monkeypatch: py
     # Add synthetic AVX-512 variants for one unary math kernel and wrapped binary kernels.
     for target in ("cos_inexact_f64", "pow_inexact_f64", "atan2_inexact_f64"):
         avx_dir = fake_kernels / target / "x86_64_avx512"
-        avx_dir.mkdir(parents=True)
+        avx_dir.mkdir(parents=True, exist_ok=True)
         avx_dir.joinpath("kernel.s").write_text(
             f".globl {target}\n.type {target}, @function\n{target}:\n    ret\n.size {target}, . - {target}\n"
         )
