@@ -42,13 +42,35 @@ INSTALLED, LAZY, FUSED = "installed", "lazy", "fused"
 # that started at most this long before it: the nightly workflow runs the two
 # one after the other.
 PAIR_WINDOW = timedelta(hours=3)
-# The lazy layer's directory: a merge that changed a file under it is marked on
-# the fusion corpus's chart.
+# The lazy layer's directories: a merge that changed a file under any of them
+# is marked on the fusion corpus's chart and listed as a suspect change by
+# `delivery history-check`.
 LAZY_LAYER = "prototypes/lazy"
+LAZY_PATHS = (LAZY_LAYER, "hotkernels/src/hotkernels/lazy", "hotkernels/src/hotkernels/_fused")
 # The subject git gives the merge of a pull request on GitHub, and the kind a
 # merge into the lazy layer is marked with.
 _MERGE_SUBJECT = re.compile(r"^Merge pull request #(\d+)")
 LAZY_KIND = "lazy"
+# Default number of prior comparable commits used to build a regression baseline.
+DEFAULT_BASELINE_COMMITS = 5
+# Planning time multiplier above which a jump counts as a regression when it also
+# reaches PLANNING_FLOOR_NS.
+PLANNING_JUMP_RATIO = 2.0
+# Minimum current planning time (0.5 ms) before a planning jump trips an alert.
+PLANNING_FLOOR_NS = 500_000
+# On a quiet machine, a speedup drop strictly larger than this fraction and
+# NOISE_SPREAD_MULTIPLIER times the same-commit spread trips a collapse alert.
+SEVERE_DROP_FRACTION = 0.25
+NOISE_SPREAD_MULTIPLIER = 2.0
+# Maximum rows shown in the informational top-movers summary table.
+TOP_MOVERS_LIMIT = 10
+# Finding kinds returned by check_fusion_runs.
+FINDING_CORRECTNESS = "correctness"
+FINDING_REPLAY = "replay"
+FINDING_PLANNING = "planning"
+FINDING_COLLAPSE = "collapse"
+# Nanoseconds in a millisecond, for human-readable planning times.
+_NS_PER_MS = 1_000_000
 # Where the history is read from: the data branch as fetched from GitHub. A
 # reader runs `git fetch origin perf-history` first.
 DATA_BRANCH = "perf-history"
@@ -613,12 +635,12 @@ def _layer_changes_between(earlier: str, later: str, cwd: Path) -> list[Change]:
         cwd: The repository, with the full history of main.
 
     Returns:
-        One change per merge of a pull request into main that changed a file under LAZY_LAYER, oldest first,
+        One change per merge of a pull request into main that changed a file under LAZY_PATHS, oldest first,
         with the pull request's title as its note. A commit made on main itself, with no pull request, is left out.
     """
     # A pull request merged on GitHub has the subject "Merge pull request #N from ..." and its title as the body.
     text = _git("log", "--first-parent", "--reverse", f"--format=%H{_FIELD_SEP}%cI{_FIELD_SEP}%s{_FIELD_SEP}%b%x00",
-                f"{earlier}..{later}", "--", LAZY_LAYER, cwd=cwd)
+                f"{earlier}..{later}", "--", *LAZY_PATHS, cwd=cwd)
     changes = []
     for entry in text.split("\0"):
         if not entry.strip():
@@ -629,6 +651,348 @@ def _layer_changes_between(earlier: str, later: str, cwd: Path) -> list[Change]:
             title = body.strip().splitlines()[0] if body.strip() else subject
             changes.append(Change(commit, datetime.fromisoformat(iso), int(match.group(1)), LAZY_KIND, title))
     return changes
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One hard regression alert raised by check_fusion_runs."""
+
+    # Alert category: FINDING_CORRECTNESS, FINDING_REPLAY, FINDING_PLANNING or FINDING_COLLAPSE.
+    kind: str
+    # The corpus program or workload name that triggered the alert.
+    program: str
+    # Baseline value formatted for display, or "-" when not applicable.
+    baseline: str
+    # Current value formatted for display.
+    current: str
+    # Short explanation of why this signal fired.
+    detail: str
+
+
+@dataclass(frozen=True)
+class GroupSummary:
+    """Geometric mean speedup summary for one group of programs (workloads or corpus)."""
+
+    # Group name: "workloads" or "corpus".
+    name: str
+    # Number of programs present in both baseline and current runs.
+    count: int
+    # Geometric mean fused speedup over the baseline commits.
+    baseline: float
+    # Geometric mean fused speedup in the current run.
+    current: float
+    # Relative change: (current - baseline) / baseline.
+    delta: float
+
+
+@dataclass(frozen=True)
+class TimingMover:
+    """Informational fused-speedup change for one program between baseline and current."""
+
+    # The program or workload name.
+    program: str
+    # Group label: "workload" or "corpus".
+    group: str
+    # Baseline median fused speedup.
+    baseline: float
+    # Current fused speedup.
+    current: float
+    # Relative change: (current - baseline) / baseline.
+    delta: float
+    # Maximum relative spread (max - min) / median from multi-run commits, or None.
+    noise_spread: float | None
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Full result of checking the latest fusion run against recent comparable history."""
+
+    # Machine slug checked.
+    machine: str
+    # Full commit hash of the latest run, or empty string if the machine has no runs.
+    current_commit: str
+    # Full commit hash of the most recent prior comparable commit, or None when skipped.
+    baseline_commit: str | None
+    # Full commit hashes of the prior comparable commits included in the baseline median.
+    baseline_commits: tuple[str, ...]
+    # Start timestamp (UTC) of the latest run, or None if the machine has no runs.
+    current_recorded_at: datetime | None
+    # Whether the machine was busy at the start or end of the latest run.
+    busy: bool
+    # Load average at the start of the latest run, if recorded.
+    load_average: float | None
+    # Load average at the end of the latest run, if recorded.
+    load_average_end: float | None
+    # Separate geometric mean summary for workload programs, or None.
+    workloads: GroupSummary | None
+    # Separate geometric mean summary for non-workload corpus programs, or None.
+    corpus: GroupSummary | None
+    # Hard regression alerts that should fail the check and open/update an issue.
+    findings: tuple[Finding, ...]
+    # Largest timing changes (informational; does not trigger alerts by itself).
+    movers: tuple[TimingMover, ...]
+    # Merged pull requests touching release notes or LAZY_PATHS between baseline and current.
+    suspects: tuple[Change, ...]
+    # Reason the check was skipped cleanly (exit 0), or None if it ran.
+    skipped_reason: str | None
+
+
+def _base_versions(run: Run) -> tuple:
+    """Return the runtime versions that must match across all programs in a baseline."""
+    return (run.meta["python"], run.meta["numpy"], run.meta.get("hotkernels"))
+
+
+def _prior_comparable_commits(machine_runs: list[Run], current: Run, limit: int) -> list[list[Run]]:
+    """Collect up to `limit` prior commits contiguous with `current`'s base versions.
+
+    Args:
+        machine_runs: Runs for one machine, ordered oldest to newest.
+        current: The latest run being checked.
+        limit: Maximum number of distinct prior commits to include.
+
+    Returns:
+        Groups of runs, one list per distinct commit, ordered newest commit first.
+        Stops at the first change in Python, NumPy or hotkernels version.
+    """
+    current_base = _base_versions(current)
+    by_commit: dict[str, list[Run]] = {}
+    order: list[str] = []
+    for run in reversed(machine_runs[:-1]):
+        if run.commit == current.commit:
+            continue
+        if _base_versions(run) != current_base:
+            break
+        if run.commit not in by_commit:
+            if len(order) >= limit:
+                break
+            order.append(run.commit)
+            by_commit[run.commit] = []
+        by_commit[run.commit].append(run)
+    return [by_commit[commit] for commit in order]
+
+
+def _noise_spread(series: Series, requires: tuple[str, ...], version_key: tuple) -> float | None:
+    """Compute the largest same-commit relative speedup spread for matching versions.
+
+    Args:
+        series: Program fused-speedup series grouped by consecutive commit and versions.
+        requires: Library distribution names required by the program.
+        version_key: `Run.versions(requires)` required for a group to be comparable.
+
+    Returns:
+        Maximum `(max - min) / median` over multi-run groups with matching versions,
+        or None if no such multi-run group exists.
+    """
+    spreads = []
+    for group in series.groups:
+        if len(group.points) < 2:
+            continue
+        if group.points[0][0].versions(requires) != version_key:
+            continue
+        values = [speedup for _, speedup in group.points]
+        med = median(values)
+        if med > 0:
+            spreads.append((max(values) - min(values)) / med)
+    return max(spreads) if spreads else None
+
+
+def _group_summary(name: str, pairs: list[tuple[float, float]]) -> GroupSummary | None:
+    """Build a geometric-mean summary for one group of (baseline, current) speedups.
+
+    Args:
+        name: Group label, e.g. "workloads" or "corpus".
+        pairs: Pairs of positive (baseline_speedup, current_speedup) over the same programs.
+
+    Returns:
+        A GroupSummary, or None if `pairs` is empty.
+    """
+    if not pairs:
+        return None
+    baseline = _geomean([base for base, _ in pairs])
+    current = _geomean([curr for _, curr in pairs])
+    return GroupSummary(name, len(pairs), baseline, current, (current - baseline) / baseline)
+
+
+def _format_ms(ns: float) -> str:
+    """Format nanoseconds as milliseconds with two decimal places."""
+    return f"{ns / _NS_PER_MS:.2f} ms"
+
+
+def _suspects_between(earlier: str, later: str, cwd: Path) -> tuple[Change, ...]:
+    """Return merged PRs touching release notes or LAZY_PATHS between two commits.
+
+    Args:
+        earlier: Baseline commit hash.
+        later: Current commit hash.
+        cwd: Repository containing git history.
+
+    Returns:
+        Deduplicated changes sorted by commit date, or empty tuple if either commit is missing.
+    """
+    if not (_has_commit(earlier, cwd) and _has_commit(later, cwd)):
+        log.warning("history: commit %s or %s is not in this repository; omitting suspect PRs",
+                    earlier[:SHORT_COMMIT], later[:SHORT_COMMIT])
+        return ()
+    found: dict[tuple[str, int], Change] = {}
+    for change in _changes_between(earlier, later, cwd):
+        found.setdefault((change.commit, change.pull_request), change)
+    for change in _layer_changes_between(earlier, later, cwd):
+        found.setdefault((change.commit, change.pull_request), change)
+    return tuple(sorted(found.values(), key=lambda c: c.date))
+
+
+def check_fusion_runs(
+    runs: list[Run],
+    machine: str,
+    *,
+    workload_names: frozenset[str],
+    cwd: Path = ROOT,
+    baseline_commits: int = DEFAULT_BASELINE_COMMITS,
+) -> CheckResult:
+    """Check the latest fusion run on one machine against recent comparable commits.
+
+    Wall-clock jitter (such as 5-15% swings) never triggers an alert. Only
+    deterministic structural signals (correctness failure, replay_hits drop,
+    planning-time spike above 2x and 0.5 ms) always alert; on a quiet machine,
+    a severe collapse (> 25% drop and > 2x same-commit noise spread) also alerts.
+
+    Args:
+        runs: Fusion runs as returned by `load_runs(..., kind=FUSION_DIR)`.
+        machine: Machine slug to inspect.
+        workload_names: Names of workload programs so workloads and corpus are summarized separately.
+        cwd: Repository used to resolve suspect merged pull requests.
+        baseline_commits: Maximum number of prior comparable commits used in the baseline median.
+
+    Returns:
+        A CheckResult containing group summaries, hard findings, top movers and suspect PRs.
+    """
+    machine_runs = sorted(
+        (run for run in runs if run.machine == machine),
+        key=lambda r: (r.placed_at, r.recorded_at),
+    )
+    if not machine_runs:
+        return CheckResult(machine, "", None, (), None, False, None, None, None, None, (), (), (),
+                           f"no fusion runs recorded for {machine}")
+
+    current = machine_runs[-1]
+    distinct_commits = {run.commit for run in machine_runs}
+    if len(distinct_commits) < 2:
+        return CheckResult(machine, current.commit, None, (), current.recorded_at, current.busy,
+                           current.meta.get("load_average"), current.meta.get("load_average_end"),
+                           None, None, (), (), (),
+                           f"fewer than two distinct commits recorded for {machine}")
+
+    prior_groups = _prior_comparable_commits(machine_runs, current, baseline_commits)
+    if not prior_groups:
+        return CheckResult(machine, current.commit, None, (), current.recorded_at, current.busy,
+                           current.meta.get("load_average"), current.meta.get("load_average_end"),
+                           None, None, (), (), (),
+                           f"version change immediately before {current.commit[:SHORT_COMMIT]}; no comparable baseline")
+
+    prior_runs = machine_runs[:-1]
+    baseline_commit = prior_groups[0][0].commit
+    baseline_commit_list = tuple(group[0].commit for group in prior_groups)
+    current_replay_enabled = bool(current.meta.get("replay"))
+
+    findings: list[Finding] = []
+    movers: list[TimingMover] = []
+    workload_pairs: list[tuple[float, float]] = []
+    corpus_pairs: list[tuple[float, float]] = []
+
+    for row in current.rows:
+        name = row["program"]
+        is_workload = name in workload_names
+        if not row.get("identical"):
+            findings.append(Finding(FINDING_CORRECTNESS, name, "identical", "not identical",
+                                    "lazy or fused output differed from eager NumPy"))
+            continue
+        if not row.get("fused_ns"):
+            continue
+
+        requires = tuple(row.get("requires", ()))
+        version_key = current.versions(requires)
+        comparable_commits: list[list[tuple[Run, dict]]] = []
+        for commit_runs in prior_groups:
+            matching = []
+            for run in commit_runs:
+                if run.versions(requires) != version_key:
+                    continue
+                prior_row = run.program(name)
+                if prior_row is not None:
+                    matching.append((run, prior_row))
+            if matching:
+                comparable_commits.append(matching)
+        if not comparable_commits:
+            continue
+
+        # Aggregate per commit first so a commit with several runs does not dominate the median.
+        commit_speedups = [median(fusion_speedup(r, FUSED) for _, r in matches) for matches in comparable_commits]
+        base_speedup = median(commit_speedups)
+        curr_speedup = fusion_speedup(row, FUSED)
+        delta = (curr_speedup - base_speedup) / base_speedup
+
+        if is_workload:
+            workload_pairs.append((base_speedup, curr_speedup))
+        else:
+            corpus_pairs.append((base_speedup, curr_speedup))
+
+        spread = _noise_spread(program_series(prior_runs, machine, name, FUSED), requires, version_key)
+        movers.append(TimingMover(name, "workload" if is_workload else "corpus",
+                                  base_speedup, curr_speedup, delta, spread))
+
+        if current_replay_enabled and row.get("replay_hits") is not None:
+            commit_replays = []
+            for matches in comparable_commits:
+                hits = [r["replay_hits"] for run, r in matches
+                        if bool(run.meta.get("replay")) == current_replay_enabled and r.get("replay_hits") is not None]
+                if hits:
+                    commit_replays.append(median(hits))
+            if commit_replays:
+                base_replay = median(commit_replays)
+                curr_replay = row["replay_hits"]
+                if base_replay > 0 and curr_replay < base_replay:
+                    findings.append(Finding(FINDING_REPLAY, name, f"{base_replay:g}", f"{curr_replay:g}",
+                                            "replay_hits dropped below baseline"))
+
+        curr_planning = row.get("fused_planning_ns")
+        if curr_planning is not None:
+            commit_planning = []
+            for matches in comparable_commits:
+                plans = [r["fused_planning_ns"] for _, r in matches if r.get("fused_planning_ns") is not None]
+                if plans:
+                    commit_planning.append(median(plans))
+            if commit_planning:
+                base_planning = median(commit_planning)
+                if curr_planning >= PLANNING_FLOOR_NS and curr_planning > PLANNING_JUMP_RATIO * base_planning:
+                    ratio_text = (f"{curr_planning / base_planning:.1f}x baseline"
+                                  if base_planning > 0 else "jumped from 0 ms")
+                    findings.append(Finding(FINDING_PLANNING, name, _format_ms(base_planning),
+                                            _format_ms(curr_planning), f"planning time {ratio_text}"))
+
+        if not current.busy:
+            threshold = max(SEVERE_DROP_FRACTION, NOISE_SPREAD_MULTIPLIER * (spread or 0.0))
+            if -delta > threshold:
+                findings.append(Finding(FINDING_COLLAPSE, name, f"{base_speedup:.2f}x", f"{curr_speedup:.2f}x",
+                                        f"quiet-run speedup dropped {-delta:.1%} (limit {threshold:.1%})"))
+
+    movers.sort(key=lambda m: abs(m.delta), reverse=True)
+    suspects = _suspects_between(baseline_commit, current.commit, cwd)
+    return CheckResult(
+        machine=machine,
+        current_commit=current.commit,
+        baseline_commit=baseline_commit,
+        baseline_commits=baseline_commit_list,
+        current_recorded_at=current.recorded_at,
+        busy=current.busy,
+        load_average=current.meta.get("load_average"),
+        load_average_end=current.meta.get("load_average_end"),
+        workloads=_group_summary("workloads", workload_pairs),
+        corpus=_group_summary("corpus", corpus_pairs),
+        findings=tuple(findings),
+        movers=tuple(movers[:TOP_MOVERS_LIMIT]),
+        suspects=suspects,
+        skipped_reason=None,
+    )
 
 
 def changes(runs: list[Run], cwd: Path = ROOT, layer: bool = False) -> list[Change]:
