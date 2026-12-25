@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Decides which jobs of ci.yml a change needs, from the paths it changes.
 #
-# Reads the changed paths on stdin, one per line, and prints five lines in the
+# Reads the changed paths on stdin, one per line, and prints six lines in the
 # form of $GITHUB_OUTPUT:
 #
 #   tests=true|false          false when every path is documentation, which no
@@ -16,6 +16,9 @@
 #                             for: the package, the lock, or this workflow
 #   judge_kernels=true|false  true when a path can affect the per-architecture
 #                             `judge check` kernels (interp_f64, nanstd_*_f64)
+#   avx512_tests=true|false   true when a path can affect x86-64 AVX-512
+#                             kernels, runtime dispatch, bitpacked/bitmask C,
+#                             judge, or shared environment
 #
 # No paths at all (a list that could not be read) counts as a change to
 # everything.
@@ -44,6 +47,10 @@ NUMPY_RANGE="^(hotkernels/|kernels/[^/]+/(arm64/|naive\.c$|spec\.py$)|delivery/(
 # kernels whose references differ by architecture, the pinned dependencies
 # (NumPy and bottleneck), and this workflow.
 JUDGE_KERNELS="^(judge/|kernels/(interp_f64|nanstd_cols_f64|nanstd_rows_f64|nanstd_all_f64)/|${SHARED_ENV})"
+# What the AVX-512 static and QEMU user-mode job checks: any AVX-512 kernel,
+# runtime dispatch plumbing, bitpacked/bitmask SIMD C files, AVX-512 tests,
+# judge, or shared environment.
+AVX512_TESTS="^(kernels/[^/]+/x86_64_avx512/|hotkernels/src/hotkernels/(_x86_caps\.h|_binding/|environment\.py|_fused/(_bitpacked|_bp256|_bp256_simd|_bitmask)\.(c|h))$|hotkernels/tools/|tests/test_avx512_[^/]+\.py$|judge/|${SHARED_ENV})"
 
 emit_match() {
   local key="$1" pattern="$2" content="$3"
@@ -61,6 +68,7 @@ if [ -z "$paths" ]; then
   echo "lazy_tests=true"
   echo "numpy_range=true"
   echo "judge_kernels=true"
+  echo "avx512_tests=true"
   exit 0
 fi
 # Filtered into a variable, not piped: with pipefail, `grep -q` leaving early
@@ -71,3 +79,4 @@ emit_match package_tests "$PACKAGE_TESTS" "$code"
 emit_match lazy_tests "$LAZY_TESTS" "$code"
 emit_match numpy_range "$NUMPY_RANGE" "$code"
 emit_match judge_kernels "$JUDGE_KERNELS" "$code"
+emit_match avx512_tests "$AVX512_TESTS" "$code"

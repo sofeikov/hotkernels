@@ -17,7 +17,7 @@ from pathlib import Path
 from .build import ARCH, BUILD, BuildError, build_asm, build_harness, build_naive, c_stack_issues
 from .lint import lint_source
 from .render import render
-from .spec import Kernel, load_spec
+from .spec import Kernel, base_arch, load_spec
 from .worker import MEMORY_SAFETY
 
 # Failure categories decided here. The worker defines the rest.
@@ -77,6 +77,8 @@ class Built:
     naive: Path
     # Shared library with the timing loop and the calling-convention wrapper.
     harness: Path
+    # Kernel variant directory name (`arm64`, `x86_64`, or `x86_64_avx512`).
+    arch: str = ARCH
 
 
 @dataclass
@@ -97,10 +99,15 @@ class CheckResult:
     built: Built | None = None
     # True when the kernel has no assembly, so only its naive C was checked.
     c_only: bool = False
+    # Kernel variant directory name (`arm64`, `x86_64`, or `x86_64_avx512`).
+    arch: str = ARCH
+    # True when only static checks ran (no binary executed).
+    static_only: bool = False
 
 
 def build_all(kernel_dir: Path, asm: Path | None = None, tag: str = KERNEL,
-              lint: bool = True, shared: Built | None = None) -> tuple[Built | None, Failure | None, Kernel]:
+              lint: bool = True, shared: Built | None = None,
+              arch: str = ARCH) -> tuple[Built | None, Failure | None, Kernel]:
     """Lint the assembly and build the kernel, the naive reference and the harness.
 
     `asm` overrides the default source path, and `tag` names the build outputs;
@@ -109,10 +116,11 @@ def build_all(kernel_dir: Path, asm: Path | None = None, tag: str = KERNEL,
     of being recompiled. Returns (artefacts, failure, spec), where exactly one
     of artefacts and failure is None.
 
-    A kernel directory without assembly for this architecture is a C kernel:
+    A kernel directory without assembly for a base architecture is a C kernel:
     its naive reference is the implementation. It builds without an assembly
-    library, and the stack rule reads the compiler's listing of its C. An
-    explicitly named `asm` that does not exist is still an error.
+    library, and the stack rule reads the compiler's listing of its C. For an
+    optional variant such as `x86_64_avx512`, or an explicitly named `asm` that
+    does not exist, a missing file is an error.
 
     Args:
         kernel_dir: Directory holding spec.py and naive.c.
@@ -121,30 +129,34 @@ def build_all(kernel_dir: Path, asm: Path | None = None, tag: str = KERNEL,
         lint: Whether to run static lint checks on the assembly source.
         shared: Previously built artefacts of the same kernel whose naive
             reference and harness can be reused.
+        arch: Kernel variant directory (`arm64`, `x86_64`, or `x86_64_avx512`).
 
     Returns:
         (artefacts, failure, spec), with one of artefacts and failure None.
     """
     k = shared.k if shared is not None else load_spec(kernel_dir)
-    if asm is None and not (kernel_dir / ARCH / "kernel.s").exists():
+    if asm is None and not (kernel_dir / arch / "kernel.s").exists():
+        if arch != base_arch(arch):
+            missing = kernel_dir / arch / "kernel.s"
+            return None, Failure(BUILD_FAILED, f"no {arch} kernel at {missing}"), k
         try:
             naive = build_naive(k, kernel_dir / "naive.c")
             issues = c_stack_issues(k, kernel_dir / "naive.c")
             if issues:
                 return None, Failure(LINT, issues[0], issues[1:]), k
-            return Built(k, kernel_dir, None, None, naive, build_harness(k)), None, k
+            return Built(k, kernel_dir, None, None, naive, build_harness(k), arch=arch), None, k
         except BuildError as e:
             lines = str(e).splitlines() or ["build failed"]
             return None, Failure(BUILD_FAILED, lines[0], lines[1:_MAX_BUILD_DETAIL_LINES]), k
-    asm = asm or kernel_dir / ARCH / "kernel.s"
+    asm = asm or kernel_dir / arch / "kernel.s"
     if not asm.exists():
-        return None, Failure(BUILD_FAILED, f"no {ARCH} kernel at {asm}"), k
+        return None, Failure(BUILD_FAILED, f"no {arch} kernel at {asm}"), k
     if lint:
-        issues = lint_source(asm.read_text(), ARCH)
+        issues = lint_source(asm.read_text(), arch)
         if issues:
             return None, Failure(LINT, issues[0], issues[1:]), k
     try:
-        kernel, issues = build_asm(k, asm, tag)
+        kernel, issues = build_asm(k, asm, tag, arch=arch)
         if issues:
             return None, Failure(LINT, issues[0], issues[1:]), k
         naive = shared.naive if shared is not None else build_naive(k, kernel_dir / "naive.c")
@@ -152,7 +164,42 @@ def build_all(kernel_dir: Path, asm: Path | None = None, tag: str = KERNEL,
     except BuildError as e:
         lines = str(e).splitlines() or ["build failed"]
         return None, Failure(BUILD_FAILED, lines[0], lines[1:_MAX_BUILD_DETAIL_LINES]), k
-    return Built(k, kernel_dir, asm, kernel, naive, harness), None, k
+    return Built(k, kernel_dir, asm, kernel, naive, harness, arch=arch), None, k
+
+
+def _check_static(kernel_dir: Path, asm: Path | None, tag: str, arch: str,
+                  shared: Built | None = None) -> CheckResult:
+    """Run static lint, ISA-level, symbol, ELF, and stack-probe checks without executing code.
+
+    Args:
+        kernel_dir: Directory holding spec.py and naive.c.
+        asm: Assembly source to check instead of `<kernel_dir>/<arch>/kernel.s`.
+        tag: Output stem for the assembled object file.
+        arch: Kernel variant directory (`arm64`, `x86_64`, or `x86_64_avx512`).
+        shared: Previously loaded artefacts whose spec can be reused.
+
+    Returns:
+        CheckResult with `static_only=True`.
+    """
+    k = shared.k if shared is not None else load_spec(kernel_dir)
+    asm = asm or kernel_dir / arch / "kernel.s"
+    if not asm.exists():
+        return CheckResult(k.name, False, Failure(BUILD_FAILED, f"no {arch} kernel at {asm}"),
+                           arch=arch, static_only=True)
+    issues = lint_source(asm.read_text(), arch)
+    if issues:
+        return CheckResult(k.name, False, Failure(LINT, issues[0], issues[1:]),
+                           arch=arch, static_only=True)
+    try:
+        _, issues = build_asm(k, asm, tag, arch=arch, link=False)
+    except BuildError as e:
+        lines = str(e).splitlines() or ["build failed"]
+        return CheckResult(k.name, False, Failure(BUILD_FAILED, lines[0], lines[1:_MAX_BUILD_DETAIL_LINES]),
+                           arch=arch, static_only=True)
+    if issues:
+        return CheckResult(k.name, False, Failure(LINT, issues[0], issues[1:]),
+                           arch=arch, static_only=True)
+    return CheckResult(k.name, True, None, arch=arch, static_only=True)
 
 
 @dataclass
@@ -242,7 +289,8 @@ def _collect(worker: _Worker) -> tuple[Failure | None, int]:
 
 def check(kernel_dir: Path, asm: Path | None = None, case: str | None = None,
           fresh_seed: int | None = None, tag: str = KERNEL,
-          shared: Built | None = None, check_naive: bool = True) -> CheckResult:
+          shared: Built | None = None, check_naive: bool = True,
+          arch: str = ARCH, static_only: bool = False) -> CheckResult:
     """Lint, build and run every correctness case.
 
     The kernel and the naive reference run in parallel subprocesses. A wrong
@@ -260,13 +308,18 @@ def check(kernel_dir: Path, asm: Path | None = None, case: str | None = None,
         check_naive: Whether to also run the correctness cases against naive.c.
             The selftest disables this for broken and passing variants once the
             fixture's naive reference has already been checked.
+        arch: Kernel variant directory (`arm64`, `x86_64`, or `x86_64_avx512`).
+        static_only: When True, run lint, ISA-level, symbol, ELF, and
+            stack-probe checks without executing the kernel.
 
     Returns:
         The outcome of the check.
     """
-    built, failure, k = build_all(kernel_dir, asm, tag, shared=shared)
+    if static_only:
+        return _check_static(kernel_dir, asm, tag, arch, shared=shared)
+    built, failure, k = build_all(kernel_dir, asm, tag, shared=shared, arch=arch)
     if failure:
-        return CheckResult(k.name, False, failure)
+        return CheckResult(k.name, False, failure, arch=arch)
     if fresh_seed is None:
         fresh_seed = int.from_bytes(os.urandom(_SEED_BYTES), "little")
 
@@ -283,11 +336,11 @@ def check(kernel_dir: Path, asm: Path | None = None, case: str | None = None,
             if naive_failure.category != JUDGE_ERROR:
                 naive_failure = Failure(REFERENCE, f"naive.c is wrong: {naive_failure.message}",
                                         naive_failure.details, naive_failure.case, NAIVE)
-            return CheckResult(k.name, False, naive_failure, fresh_seed=fresh_seed, built=built)
+            return CheckResult(k.name, False, naive_failure, fresh_seed=fresh_seed, built=built, arch=arch)
         if not built.kernel:
-            return CheckResult(k.name, True, None, naive_cases, fresh_seed, built, c_only=True)
+            return CheckResult(k.name, True, None, naive_cases, fresh_seed, built, c_only=True, arch=arch)
     kernel_failure, cases = outcomes[KERNEL]
-    return CheckResult(k.name, kernel_failure is None, kernel_failure, cases, fresh_seed, built)
+    return CheckResult(k.name, kernel_failure is None, kernel_failure, cases, fresh_seed, built, arch=arch)
 
 
 def format_result(result: CheckResult, command_name: str | None = None) -> str:
@@ -295,4 +348,5 @@ def format_result(result: CheckResult, command_name: str | None = None) -> str:
 
     `command_name` is the kernel name to use in the suggested rerun command.
     """
-    return render("check.txt.j2", result=result, arch=ARCH, command_name=command_name).rstrip()
+    return render("check.txt.j2", result=result, arch=result.arch, host_arch=ARCH,
+                  command_name=command_name).rstrip()

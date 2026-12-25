@@ -25,7 +25,7 @@ from .build import ARCH, BUILD, CC, ROOT, BuildError, build_asm
 from .check import KERNEL, NAIVE, Built, CheckResult, build_all, check, format_result
 from .placement import CLOSE_BYTES
 from .render import render
-from .spec import Kernel
+from .spec import KERNEL_VARIANTS, Kernel, base_arch
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +87,10 @@ UnlockedOpt = typer.Option(
          "judge; never for agent runs.",
 )
 QuickOpt = typer.Option(False, "--quick", help="Two sizes and a third of the samples, as a smoke test.")
+ArchOpt = typer.Option(
+    ARCH, "--arch",
+    help=f"Kernel variant directory ({', '.join(KERNEL_VARIANTS)}). Default: {ARCH}.",
+)
 RoundsOpt = typer.Option(
     B.RUN_ROUNDS, "--rounds", min=1, max=B.MAX_ROUNDS,
     help="Fresh processes to split the timing across (1 for a single process).",
@@ -184,14 +188,34 @@ def machine() -> str:
     return platform.processor() or platform.machine()
 
 
+def _validate_arch(arch: str, static_only: bool = False) -> None:
+    """Reject unknown `--arch` variants or variants that cannot execute on this host.
+
+    Args:
+        arch: Value passed to `--arch`.
+        static_only: When True, allow any known variant whose assembler tools
+            are available, without requiring host execution.
+
+    Raises:
+        typer.Exit: With `EXIT_REFUSED` when `arch` is unknown or non-native.
+    """
+    if arch not in KERNEL_VARIANTS:
+        log.error("unknown --arch %r: expected one of %s", arch, ", ".join(KERNEL_VARIANTS))
+        raise typer.Exit(EXIT_REFUSED)
+    if not static_only and base_arch(arch) != ARCH:
+        log.error("cannot run %s kernels on a %s host (use --static-only for static checks)", arch, ARCH)
+        raise typer.Exit(EXIT_REFUSED)
+
+
 def environment(locked: bool, load_before: float | None = None,
-                load_after: float | None = None) -> dict:
+                load_after: float | None = None, arch: str = ARCH) -> dict:
     """Describe where and how a report was produced, for the JSON record.
 
     Args:
         locked: Whether the reference files matched the main branch.
         load_before: One-minute load average when timing started, or None.
         load_after: One-minute load average when timing finished, or None.
+        arch: Kernel variant directory that was timed.
 
     Returns:
         Platform, tool versions, git revision, lock status, load averages and
@@ -199,7 +223,7 @@ def environment(locked: bool, load_before: float | None = None,
     """
     clang = subprocess.run([CC, "--version"], capture_output=True, text=True).stdout
     return {
-        "arch": ARCH,
+        "arch": arch,
         "machine": machine(),
         "os": f"{platform.system()} {platform.release()}",
         "clang": clang.splitlines()[0] if clang else "unknown",
@@ -334,7 +358,7 @@ def run_bench(built: Built, quick: bool, locked: bool, rounds: int = B.RUN_ROUND
         subject=subject, baselines=baselines,
         warnings=B.noise_warnings(canary_before, canary_after, harness.core,
                                   load=_peak_load(load_before, load_after)),
-        environment=environment(locked, load_before, load_after),
+        environment=environment(locked, load_before, load_after, arch=built.arch),
     )
     if close:
         report["close_output"] = close
@@ -427,9 +451,10 @@ def save_run(report: dict, record: bool) -> None:
         log.info("recorded:    %s", target.relative_to(ROOT))
 
 
-def _checked(kernel: str, kernel_dir: Path, case: Optional[str] = None) -> CheckResult:
+def _checked(kernel: str, kernel_dir: Path, case: Optional[str] = None,
+             arch: str = ARCH, static_only: bool = False) -> CheckResult:
     """Run the correctness check, log its outcome, and exit if it failed."""
-    result = check(kernel_dir, case=case)
+    result = check(kernel_dir, case=case, arch=arch, static_only=static_only)
     log.info(format_result(result, kernel))
     if not result.ok:
         raise typer.Exit(EXIT_FAILED)
@@ -440,27 +465,38 @@ def _checked(kernel: str, kernel_dir: Path, case: Optional[str] = None) -> Check
 def check_command(
     kernel: str = KernelArg,
     case: Optional[str] = typer.Option(None, help="Run a single case, as printed by a failure."),
+    arch: str = ArchOpt,
+    static_only: bool = typer.Option(
+        False, "--static-only",
+        help="Run lint, GNU as ISA-level, symbol/ELF, and stack-probe checks without executing the kernel.",
+    ),
     unlocked: bool = UnlockedOpt,
 ) -> None:
     """Lint and correctness only. Fast enough to run after every edit."""
+    _validate_arch(arch, static_only=static_only)
+    if static_only and case is not None:
+        log.error("cannot combine --static-only with --case")
+        raise typer.Exit(EXIT_REFUSED)
     kernel_dir, is_fixture = resolve(kernel)
     guard(kernel, kernel_dir, is_fixture, unlocked)
-    _checked(kernel, kernel_dir, case)
+    _checked(kernel, kernel_dir, case, arch=arch, static_only=static_only)
 
 
 @app.command()
 def bench(
     kernel: str = KernelArg,
+    arch: str = ArchOpt,
     quick: bool = QuickOpt,
     rounds: int = RoundsOpt,
     unlocked: bool = UnlockedOpt,
 ) -> None:
     """Timing report only, without the correctness check."""
+    _validate_arch(arch)
     kernel_dir, is_fixture = resolve(kernel)
     locked = guard(kernel, kernel_dir, is_fixture, unlocked)
-    built, failure, k = build_all(kernel_dir)
+    built, failure, k = build_all(kernel_dir, arch=arch)
     if failure:
-        log.info(format_result(CheckResult(k.name, False, failure), kernel))
+        log.info(format_result(CheckResult(k.name, False, failure, arch=arch), kernel))
         raise typer.Exit(EXIT_FAILED)
     report = run_bench(built, quick, locked, rounds=rounds)
     log_bench(report)
@@ -470,20 +506,54 @@ def bench(
 @app.command()
 def run(
     kernel: str = KernelArg,
+    arch: str = ArchOpt,
     quick: bool = QuickOpt,
     rounds: int = RoundsOpt,
     record: bool = typer.Option(False, "--record", help="Also save the report under results/."),
     unlocked: bool = UnlockedOpt,
 ) -> None:
     """Correctness, then the timing report against naive C and NumPy."""
+    _validate_arch(arch)
     kernel_dir, is_fixture = resolve(kernel)
     locked = guard(kernel, kernel_dir, is_fixture, unlocked)
-    result = _checked(kernel, kernel_dir)
+    result = _checked(kernel, kernel_dir, arch=arch)
     log.info("")
     report = run_bench(result.built, quick, locked, rounds=rounds)
     report["correctness"] = {"cases": result.cases, "fresh_seed": result.fresh_seed}
     log_bench(report)
     save_run(report, record)
+
+
+def _build_variant_baseline(built: Built, variant: str) -> Path:
+    """Build another kernel variant from the working copy (for example, `x86_64` against `x86_64_avx512`).
+
+    Args:
+        built: Compiled artefacts of the variant being compared.
+        variant: Baseline variant name from KERNEL_VARIANTS.
+
+    Returns:
+        Path to the compiled shared library for `variant`.
+    """
+    k = built.k
+    if variant == built.arch:
+        log.error("\ncannot compare: --against %s matches --arch %s", variant, built.arch)
+        raise typer.Exit(EXIT_REFUSED)
+    if base_arch(variant) != ARCH:
+        log.error("\ncannot compare: baseline variant %s cannot run on a %s host", variant, ARCH)
+        raise typer.Exit(EXIT_REFUSED)
+    source = built.kernel_dir / variant / "kernel.s"
+    if not source.exists():
+        log.error("\ncannot compare: %s does not exist", source.relative_to(ROOT).as_posix())
+        raise typer.Exit(EXIT_REFUSED)
+    try:
+        dylib, issues = build_asm(k, source, OLD, enforce=False, arch=variant)
+    except BuildError as e:
+        log.error("\ncannot compare: the %s baseline does not build: %s", variant, e)
+        raise typer.Exit(EXIT_REFUSED)
+    if issues:
+        log.warning("\nthe %s baseline fails lint (%s); timed against it all the same",
+                    variant, issues[0])
+    return dylib
 
 
 def _build_old_version(built: Built, revision: str) -> Path:
@@ -503,7 +573,7 @@ def _build_old_version(built: Built, revision: str) -> Path:
     source = BUILD / k.name / "old.s"
     source.write_text(shown.stdout)
     try:
-        dylib, issues = build_asm(k, source, OLD, enforce=False)
+        dylib, issues = build_asm(k, source, OLD, enforce=False, arch=built.arch)
     except BuildError as e:
         log.error("\ncannot compare: the version at %s does not build: %s", revision, e)
         raise typer.Exit(EXIT_REFUSED)
@@ -532,7 +602,11 @@ def _compare_verdict(overall: dict) -> str:
 @app.command()
 def compare(
     kernel: str = KernelArg,
-    against: str = typer.Option(..., help="Git revision to compare with, for example HEAD."),
+    against: str = typer.Option(
+        ...,
+        help="Git revision (for example HEAD) or baseline variant name (for example x86_64) to compare with.",
+    ),
+    arch: str = ArchOpt,
     quick: bool = QuickOpt,
     unlocked: bool = UnlockedOpt,
 ) -> None:
@@ -544,14 +618,18 @@ def compare(
     build happens to be loaded changes its speed a little and a difference
     has to be larger than that to count: see COMPARE_ROUNDS in judge/bench.py.
     """
+    _validate_arch(arch)
     kernel_dir, is_fixture = resolve(kernel)
     guard(kernel, kernel_dir, is_fixture, unlocked)
-    built = _checked(kernel, kernel_dir).built
+    built = _checked(kernel, kernel_dir, arch=arch).built
     k = built.k
     if not built.kernel:
-        log.error("\ncannot compare: %s has no %s assembly", kernel, ARCH)
+        log.error("\ncannot compare: %s has no %s assembly", kernel, arch)
         raise typer.Exit(EXIT_REFUSED)
-    old_dylib = _build_old_version(built, against)
+    if against in KERNEL_VARIANTS:
+        old_dylib = _build_variant_baseline(built, against)
+    else:
+        old_dylib = _build_old_version(built, against)
 
     harness = B.Harness(k, built.harness)
     sizes, samples = _sweep(quick, k)
@@ -571,7 +649,7 @@ def compare(
     report = B.analyse_rounds(measured, NEW, [OLD])
     log.info("\n" + render(
         "timing.txt.j2",
-        title=(f"{k.name} ({ARCH}): working copy vs {against}, "
+        title=(f"{k.name} ({arch}): working copy vs {against}, "
                f"{B.COMPARE_ROUNDS} rounds of up to {per_round} samples per point"
                f"{_format_load(load_before, load_after)}"),
         warnings=B.noise_warnings(canary_before, canary_after, harness.core,
