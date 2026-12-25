@@ -38,6 +38,8 @@ TEMPLATE_NAME = "tabular_bench.txt"
 DEFAULT_N = 16_000_000
 DEFAULT_ROUNDS = 5
 RNG_SEED = 596
+# Dictionary sizes that need `uint16` codes: within, and past, the table lookup of the ARM64 mask kernel.
+WIDE_CARDS = (1_000, 5_000)
 
 app = typer.Typer(add_completion=False)
 
@@ -79,6 +81,33 @@ def _g(val: Any) -> Any:
     return val.gather() if hasattr(val, "gather") else val
 
 
+def _wide_cases(lz: Any, ids: dict[int, np.ndarray], dense: dict[int, np.ndarray],
+                encoded: dict[int, Any]) -> list[tuple[str, Callable[[], Any], Callable[[], Any], str]]:
+    """Return the mask cases on `uint16` codes, for each dictionary size.
+
+    Args:
+        lz: The lazy namespace.
+        ids: Sorted palette of each dictionary size.
+        dense: Decoded column of each dictionary size.
+        encoded: Dictionary-encoded column of each dictionary size.
+
+    Returns:
+        Name, eager call, compressed call and note of each case.
+    """
+    cases = []
+    for card in WIDE_CARDS:
+        pivot, some = int(ids[card][card // 2]), ids[card][::3]
+        cases.append((f"dict count(x > c) (|D|={card})",
+                      lambda x=dense[card], c=pivot: np.count_nonzero(x > c),
+                      lambda d=encoded[card], c=pivot: _g(lz.count_nonzero(lz.greater(d, c))),
+                      "contiguous codes"))
+        cases.append((f"dict isin (|D|={card}, a third)",
+                      lambda x=dense[card], t=some: np.count_nonzero(np.isin(x, t)),
+                      lambda d=encoded[card], t=some: _g(lz.count_nonzero(lz.isin(d, t))),
+                      "scattered codes"))
+    return cases
+
+
 def _run_all(n: int, rounds: int) -> list[BenchRow]:
     """Run all Dictionary, RLE, and fallback-threshold benchmarks."""
     rng = np.random.default_rng(RNG_SEED)
@@ -92,10 +121,15 @@ def _run_all(n: int, rounds: int) -> list[BenchRow]:
     store_codes = rng.integers(0, 200, size=n, dtype=np.uint8)
     store_dense = store_pal[store_codes]
 
-    # `quantity`: 9 values (-1..7), small palette |D| <= 16 register accumulator path.
+    # `quantity`: 9 values (-1..7), a palette small enough to sum in one byte-shuffle pass.
     qty_pal = np.arange(-1, 8, dtype=np.int64)
     qty_codes = rng.integers(0, 9, size=n, dtype=np.uint8)
     qty_dense = qty_pal[qty_codes]
+
+    # `product`: 1,000 and 5,000 integer identifiers (int64 palette + uint16 codes).
+    ids = {card: np.arange(card, dtype=np.int64) * 7 + 100_000 for card in WIDE_CARDS}
+    id_codes = {card: rng.integers(0, card, size=n, dtype=np.uint16) for card in WIDE_CARDS}
+    id_dense = {card: ids[card][id_codes[card]] for card in WIDE_CARDS}
 
     # RLE with R = 16,000 (mean run length = 1,000 at 16M rows, R / N = 0.001).
     num_runs = max(1, n // 1000)
@@ -114,6 +148,8 @@ def _run_all(n: int, rounds: int) -> list[BenchRow]:
         d_cat = from_dictionary(cat_codes, cat_pal, palette_exact=True, sorted_palette=True)
         d_store = from_dictionary(store_codes, store_pal, palette_exact=True, sorted_palette=True)
         d_qty = from_dictionary(qty_codes, qty_pal, palette_exact=True, sorted_palette=True)
+        d_ids = {card: from_dictionary(id_codes[card], ids[card], palette_exact=True, sorted_palette=True)
+                 for card in WIDE_CARDS}
         r_col = from_rle(rle_vals, rle_ends)
 
         cases: list[tuple[str, Callable[[], Any], Callable[[], Any], str]] = [
@@ -133,14 +169,27 @@ def _run_all(n: int, rounds: int) -> list[BenchRow]:
              lambda: np.isin(cat_dense, cat_pal[:5]),
              lambda: _g(lz.count_nonzero(lz.isin(d_cat, cat_pal[:5]))),
              "palette + bitmask"),
-            ("dict int64 sum (|D|=9, reg)",
+            ("dict count(x > c) (|D|=200)",
+             lambda: np.count_nonzero(store_dense > 1100),
+             lambda: _g(lz.count_nonzero(lz.greater(d_store, 1100))),
+             "contiguous codes"),
+            ("dict count(x != c) (|D|=200)",
+             lambda: np.count_nonzero(store_dense != 1100),
+             lambda: _g(lz.count_nonzero(lz.not_equal(d_store, 1100))),
+             "all but one code"),
+            *_wide_cases(lz, ids, id_dense, d_ids),
+            ("dict int64 sum (|D|=9, first)",
              lambda: np.sum(qty_dense),
-             lambda: _g(lz.sum(d_qty)),
-             "register accum"),
-            ("dict int64 sum (|D|=200, cached)",
+             lambda: _g(lz.sum(from_dictionary(qty_codes, qty_pal, palette_exact=True, sorted_palette=True))),
+             "byte shuffle"),
+            ("dict int64 sum (|D|=200, first)",
+             lambda: np.sum(store_dense),
+             lambda: _g(lz.sum(from_dictionary(store_codes, store_pal, palette_exact=True, sorted_palette=True))),
+             "bincount"),
+            ("dict int64 sum (|D|=200, again)",
              lambda: np.sum(store_dense),
              lambda: _g(lz.sum(d_store)),
-             "cached bincount"),
+             "cached counts"),
             ("rle sum (int64, R/N=0.001)",
              lambda: np.sum(rle_dense),
              lambda: _g(lz.sum(r_col)),

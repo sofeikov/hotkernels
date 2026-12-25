@@ -1,6 +1,6 @@
 # Compressed array representations in the lazy layer
 
-This document defines compressed physical representations for `prototypes/lazy/` under [issue 592](https://github.com/sofeikov/hotkernels/issues/592) and closes [issue 593](https://github.com/sofeikov/hotkernels/issues/593). It builds on [lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), and [lazy-laws-design.md](lazy-laws-design.md). It specifies the `Node` representation contract, materialization boundaries, dispatch and verification rules, the cost model, and a native workload survey on Apple Silicon (ARM64) and x86-64 with target benchmarks and go/no-go thresholds for [issue 594](https://github.com/sofeikov/hotkernels/issues/594), [issue 595](https://github.com/sofeikov/hotkernels/issues/595), [issue 596](https://github.com/sofeikov/hotkernels/issues/596), and [issue 597](https://github.com/sofeikov/hotkernels/issues/597).
+This document defines compressed physical representations for `prototypes/lazy/` under [issue 592](https://github.com/sofeikov/hotkernels/issues/592) and closes [issue 593](https://github.com/sofeikov/hotkernels/issues/593). It builds on [lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), and [lazy-laws-design.md](lazy-laws-design.md). The residual models that follow frame of reference and first differences, and the ones decided against, are in [compression-models-design.md](compression-models-design.md). This document specifies the `Node` representation contract, materialization boundaries, dispatch and verification rules, the cost model, and a native workload survey on Apple Silicon (ARM64) and x86-64 with target benchmarks and go/no-go thresholds for [issue 594](https://github.com/sofeikov/hotkernels/issues/594), [issue 595](https://github.com/sofeikov/hotkernels/issues/595), [issue 596](https://github.com/sofeikov/hotkernels/issues/596), and [issue 597](https://github.com/sofeikov/hotkernels/issues/597).
 
 ## Summary
 
@@ -110,7 +110,7 @@ flowchart TD
 | `symbolic-arange-sum-int` | `COMPRESSED` | `SYMBOLIC` | Closed-form integer `sum` on `Arange` when intermediate arithmetic cannot overflow. |
 | `dict-palette-ufunc` | `COMPRESSED` | `DICTIONARY` | Unary and scalar elementwise ufuncs apply to `palette` in O(`\|D\|`). Bit-exact for all dtypes including NaN payloads and `-0.0`; guarded by `palette_exact` for FP warnings. |
 | `dict-set-ops` | `COMPRESSED` | `DICTIONARY` | `unique`, `isin`, `min`, `max`, `any`, and `all` run in O(`\|D\|`) when `palette_exact=True`. |
-| `dict-sum-int` | `COMPRESSED` | `DICTIONARY` | `bincount(codes) @ palette` for integer dtypes only; exact because integer addition is associative (modulo width). |
+| `dict-sum-int` | `COMPRESSED` | `DICTIONARY` | `bincount(codes) @ palette`, or one byte-shuffle pass for a small palette, for integer dtypes only; exact because integer addition is associative (modulo width). |
 | `rle-elementwise` | `COMPRESSED` | `RLE` | Unary and scalar elementwise ufuncs apply to `values` in O(`R`). |
 | `rle-reduce-exact` | `COMPRESSED` | `RLE` | `min`, `max`, `any`, `all`, `count_nonzero`, `unique`, and integer `sum`/`cumsum` run in O(`R`). |
 | `bitpacked-fused-scan` | `COMPRESSED` | `BITPACKED_INT` | In-register unpack fused with `sum`, `argmin`, `argmax`, comparisons (emitting `BITMASK`), `clip`, and `searchsorted` matches dense bits exactly. |
@@ -347,7 +347,7 @@ All numbers below come from `uv run --group apps --group codebases python -m pro
 
 ## Native measurements: dictionary and RLE (#596)
 
-All numbers below come from `uv run python -m prototypes.lazy.programs.tabular_bench` on the same two native hosts at `N = 16,000,000` (best of 5 rounds), modeling `delivery/apps/pandas_sales.py` columns (`category` `|D|=30`, `store` `|D|=200`, `quantity` `|D|=9`) plus RLE (`R = 16,000`, `R / N = 0.001`) and high-cardinality/run-count fallback probes:
+All numbers below come from `uv run python -m prototypes.lazy.programs.tabular_bench` on the same two native hosts at `N = 16,000,000` (best of 5 rounds), modeling `delivery/apps/pandas_sales.py` columns (`category` `|D|=30`, `store` `|D|=200`, `quantity` `|D|=9`) plus RLE (`R = 16,000`, `R / N = 0.001`) and high-cardinality/run-count fallback probes. The `dict isin` and first `dict int64 sum` rows were measured again when their kernels were replaced, best of 3 rounds:
 
 - **ARM64:** Apple M1 Pro, Python 3.13.12, NumPy 2.5.5 (`hotkernels`: 112 of 112 hooks).
 - **x86-64:** Intel Core i5-14600KF pinned to one P-core (`taskset -c 0`), Python 3.14.10 (`hotkernels`: 106 of 106 hooks).
@@ -357,8 +357,8 @@ All numbers below come from `uv run python -m prototypes.lazy.programs.tabular_b
 | `dict exp(x)*2+1` (unmat, `\|D\|=30`) | 43.598 | 0.001 | **40,257x** | 57.016 | 0.001 | **48,483x** | palette only |
 | `dict exp(x)*2+1` (mat, `\|D\|=30`) | 43.603 | 4.018 | **10.85x** | 57.261 | 8.138 | **7.04x** | includes materialize |
 | `dict unique` (`\|D\|=30`) | 171.232 | 0.007 | **24,033x** | 49.095 | 0.008 | **6,285x** | O(`\|D\|`) sorted |
-| `dict isin` (`\|D\|=30`, → bitmask) | 16.557 | 5.508 | **3.01x** | 29.344 | 6.484 | **4.53x** | palette + bitmask |
-| `dict int64 sum` (`\|D\|=9`, reg) | 2.426 | 6.664 | 0.36x | 4.910 | 4.272 | **1.15x** | register accum |
+| `dict isin` (`\|D\|=30`, → bitmask) | 17.913 | 0.492 | **36.40x** | 39.096 | 0.611 | **64.03x** | palette + bitmask |
+| `dict int64 sum` (`\|D\|=9`, first) | 3.256 | 0.416 | **7.82x** | 6.213 | 0.319 | **19.45x** | byte shuffle |
 | `dict int64 sum` (`\|D\|=200`, cached) | 2.910 | 0.014 | **210.36x** | 4.925 | 0.016 | **301.79x** | cached bincount |
 | `rle sum` (`int64`, `R/N=0.001`) | 2.279 | 0.035 | **65.27x** | 4.977 | 0.037 | **133.37x** | O(`R`) |
 | `rle min+max` (`R/N=0.001`) | 4.604 | 0.025 | **181.74x** | 9.460 | 0.026 | **370.89x** | O(`R`) |
@@ -370,9 +370,9 @@ All numbers below come from `uv run python -m prototypes.lazy.programs.tabular_b
 
 ### What changed in the building (dictionary and RLE)
 
-- **Palette ufuncs and set ops beat the 5.0x threshold on both CPUs:** Materialized `dict exp(x)*2+1` hits **10.85x** on M1 Pro and **7.04x** on i5-14600KF (unmaterialized **>40,000x**). `dict unique` hits **24,033x / 6,285x**, and `dict isin` emitting a `Bitmask` hits **3.01x / 4.53x**.
+- **Palette ufuncs and set ops beat the 5.0x threshold on both CPUs:** Materialized `dict exp(x)*2+1` hits **10.85x** on M1 Pro and **7.04x** on i5-14600KF (unmaterialized **>40,000x**). `dict unique` hits **24,033x / 6,285x**, and `dict isin` emitting a `Bitmask` hits **36.4x / 64.0x** with the SIMD mask kernels of [compression-models-design.md](compression-models-design.md#1-simd-kernels-on-dictionary-codes).
 - **RLE reductions clear 10x by a wide margin:** At `R/N = 0.001`, `rle sum` hits **65.3x / 133.4x**, `rle min+max` **181.7x / 370.9x**, `rle unique` **520.6x / 872.4x**, and unmaterialized `RLELinear` `cumsum` **5,881x / 14,678x**.
-- **Uncached `dict int64 sum` vs cached `bincount`:** The `|D|=9` uncached register-accumulator histogram runs at **0.36x** on Apple M1 Pro (store-to-load forwarding bottleneck on 16-entry `c0`/`c1` arrays vs wide streaming `add`), and **1.15x** on i5-14600KF. Once `bincount` is cached across reused queries (`|D|=200`), `sum` jumps to **210.4x / 301.8x**. Float64 dictionary and RLE sums stay rejected under default bit-exact mode (`dict-sum-f64`, `rle-sum-f64`).
+- **`dict int64 sum` is one pass or none:** With `uint8` codes and at most 16 `int64` palette entries that span at most 255, a byte shuffle sums the codes in one pass, **7.8x** NumPy on Apple M1 Pro and **19.5x** on i5-14600KF. Any other palette counts its codes once (4.8 ms and 4.1 ms, against 2.8 ms and 5.8 ms for the dense sum), and every later `sum` uses the cached counts (**210.4x / 301.8x**). Float64 dictionary and RLE sums stay rejected under default bit-exact mode (`dict-sum-f64`, `rle-sum-f64`).
 - **Prefix probe rejection takes 3–4 µs:** Scaling the `encode_dictionary` probe cap by `probe_n * max_ratio` (with a 4x margin for sampling variance) rejects 16M high-cardinality `float64` arrays in **0.003–0.004 ms** with zero full-array pass.
 - **Bit-exact `np.unique` signed-zero guard:** NumPy's `np.unique` retains the sign of the first `-0.0`/`+0.0` encountered in sort order. Unsorted float dictionary palettes fall back to dense NumPy on `np.unique` to preserve exact `-0.0` sign bits.
 

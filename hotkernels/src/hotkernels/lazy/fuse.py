@@ -4636,13 +4636,21 @@ def _dict_apply_palette_ufunc(d: Dictionary, fn: Callable[[np.ndarray], np.ndarr
 
 
 def _dict_int_sum(d: Dictionary, node_dtype: np.dtype) -> tuple[bool, Any]:
-    """Compute exact integer/bool `sum(d)` using register accumulators or cached counts."""
+    """Compute exact integer/bool `sum(d)` from the counts of the codes, or in one pass over them.
+
+    Args:
+        d: The dictionary-encoded operand.
+        node_dtype: The dtype NumPy gives the sum.
+
+    Returns:
+        `(True, sum)`, or `(False, None)` when the dtypes are not exact integers.
+    """
     if node_dtype not in _SYM_EXACT_INT_SUM_DTYPES or d.dtype not in _SYM_EXACT_INT_SUM_DTYPES:
         return False, None
     if d.size == 0:
         return True, node_dtype.type(0)
-    if (d.dtype == np.dtype(np.int64) and node_dtype == np.dtype(np.int64)
-            and d.palette.size <= 16 and _fused is not None and hasattr(_fused, "dict_sum_i64_small")):
+    if (not d.has_counts and d.dtype == np.dtype(np.int64) and node_dtype == np.dtype(np.int64)
+            and _fused is not None and hasattr(_fused, "dict_sum_i64_small")):
         res = _fused.dict_sum_i64_small(d.codes, d.palette)
         if res is not None:
             return True, np.int64(res)

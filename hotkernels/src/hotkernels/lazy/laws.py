@@ -902,7 +902,7 @@ LAWS: tuple[Law, ...] = (
             Program("dict set ops", lambda a: (np.min(a), np.max(a), np.any(a), np.all(a)), 1, 0, (), True),
         )),
     Law(name="dict-sum-int", kind=Kind.COMPRESSED,
-        statement="integer sum on Dictionary uses exact register accumulators or bincount(codes) @ palette",
+        statement="integer sum on Dictionary is one byte-shuffle pass over the codes or bincount(codes) @ palette",
         condition="integer or bool dtype only (modulo-width exact)",
         limits=(Limit.MIN_ELEMENTS,),
         programs=(

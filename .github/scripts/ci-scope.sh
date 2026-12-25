@@ -9,8 +9,9 @@
 #   package_tests=true|false  true when a path can affect the shipped package,
 #                             its kernels, delivery checks, judge, or shared
 #                             environment
-#   lazy_tests=true|false     true when a path can affect prototypes/lazy/, its
-#                             tests, judge, or shared environment
+#   lazy_tests=true|false     true when a path can affect prototypes/lazy/, the
+#                             package's lazy layer and fused C, their tests,
+#                             judge, or shared environment
 #   numpy_range=true|false    true when a path is one the NumPy range check is
 #                             for: the package, the lock, or this workflow
 #   judge_kernels=true|false  true when a path can affect the per-architecture
@@ -30,7 +31,7 @@ SHARED_ENV='(uv\.lock$|pyproject\.toml$|\.github/workflows/(ci|pick-runner)\.yml
 # What package jobs (delivery, numpy-tests, delivery-linux, numpy-tests-linux, guard pages, sanitize) test.
 PACKAGE_TESTS="^(hotkernels/|kernels/|delivery/|judge/|${SHARED_ENV})"
 # What lazy prototype jobs (replay, replay-linux, lazy fusion laws) test.
-LAZY_TESTS="^(prototypes/lazy/|tests/(test_lazy_[^/]+\.py|conftest\.py)$|judge/|${SHARED_ENV})"
+LAZY_TESTS="^(prototypes/lazy/|hotkernels/src/hotkernels/(_fused|lazy)/|tests/(test_lazy_[^/]+\.py|conftest\.py)$|judge/|${SHARED_ENV})"
 # What the numpy-range job checks against other NumPy versions. It runs on
 # ARM64 macOS, where the package builds every kernel under kernels/ that has
 # an arm64/ directory, or its naive.c where it has none: so the package and its
