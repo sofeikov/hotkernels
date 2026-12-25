@@ -4,29 +4,206 @@
 # rdi = y, rsi = x, rdx = out, rcx = n. out[i] = atan2(y[i], x[i]) within 1 ULP.
 #
 # Clean-room AVX-512 (x86-64-v4) IEEE-754 double-precision atan2 with no
-# lookup table and no dependency on any C library. Processes 8 elements
-# (1 ZMM vector) per iteration using opmask registers (k1..k6) for swap,
-# domain check, sign, reduction, and zero-masked error terms, with hot
-# constants kept in zmm16..zmm27. Out may alias y or x.
+# lookup table and no dependency on any C library.
+# v2: 2x-unrolled main loop (16 double lanes per iteration) overlapping two
+# independent 512-bit vdivpd instructions using zmm0..zmm25 as working
+# registers and zmm26..zmm31 for core constants. Out may alias y or x.
 
 .text
 .globl atan2_inexact_f64
 .type atan2_inexact_f64, @function
 .p2align 6
 atan2_inexact_f64:
-    vbroadcastsd zmm16, [rip + .Labs_mask]
-    vbroadcastsd zmm17, [rip + .Lsign_bit]
-    vbroadcastsd zmm18, [rip + .Lone]
-    vbroadcastsd zmm19, [rip + .Llo_b]
-    vbroadcastsd zmm20, [rip + .Lhi_b_m1]
-    vbroadcastsd zmm21, [rip + .Lmax_diff_m1]
-    vbroadcastsd zmm22, [rip + .Ltan_pi8]
-    vbroadcastsd zmm23, [rip + .Lneg_one]
-    vbroadcastsd zmm24, [rip + .Ltwo]
-    vbroadcastsd zmm25, [rip + .Lfour]
     vbroadcastsd zmm26, [rip + .Lpi4_hi]
     vbroadcastsd zmm27, [rip + .Lpi4_lo]
+    vbroadcastsd zmm28, [rip + .Labs_mask]
+    vbroadcastsd zmm29, [rip + .Lsign_bit]
+    vbroadcastsd zmm30, [rip + .Lone]
+    vbroadcastsd zmm31, [rip + .Lneg_one]
 
+    cmp     rcx, 16
+    jb      .Lvec8_check
+
+.p2align 6
+.Lvec16:
+    vmovupd zmm0, [rdi]                 # yA
+    vmovupd zmm1, [rdi + 64]            # yB
+    vmovupd zmm2, [rsi]                 # xA
+    vmovupd zmm3, [rsi + 64]            # xB
+
+    vpandq  zmm4, zmm0, zmm28           # ayA
+    vpandq  zmm5, zmm1, zmm28           # ayB
+    vpandq  zmm6, zmm2, zmm28           # axA
+    vpandq  zmm7, zmm3, zmm28           # axB
+
+    # swap = (ay > ax); u = max(ay, ax); v = min(ay, ax).
+    vpcmpuq k1, zmm4, zmm6, 6           # swapA
+    vpcmpuq k5, zmm5, zmm7, 6           # swapB
+    vblendmpd zmm8{k1}, zmm6, zmm4      # uA
+    vblendmpd zmm9{k5}, zmm7, zmm5      # uB
+    vblendmpd zmm10{k1}, zmm4, zmm6     # vA
+    vblendmpd zmm11{k5}, zmm5, zmm7     # vB
+
+    # Domain check on A and B.
+    vptestmq k2, zmm8, zmm8             # u_nzA
+    vpcmpuq k3, zmm8, [rip + .Llo_b]{1to8}, 1 # uA < LO_B
+    kandw   k3, k3, k2
+    vpcmpuq k4, zmm8, [rip + .Lhi_b_m1]{1to8}, 6
+    korw    k3, k3, k4
+    vptestmq k4, zmm10, zmm10           # vA != 0
+    vpsubq  zmm12, zmm8, zmm10          # uA - vA
+    vpcmpuq k6, zmm12, [rip + .Lmax_diff_m1]{1to8}, 6
+    kandw   k4, k4, k6
+    kortestw k3, k4
+    jnz     .Lvec16_slow
+
+    vptestmq k6, zmm9, zmm9             # u_nzB
+    vpcmpuq k3, zmm9, [rip + .Llo_b]{1to8}, 1 # uB < LO_B
+    kandw   k3, k3, k6
+    vpcmpuq k4, zmm9, [rip + .Lhi_b_m1]{1to8}, 6
+    korw    k3, k3, k4
+    vptestmq k4, zmm11, zmm11           # vB != 0
+    vpsubq  zmm13, zmm9, zmm11          # uB - vB
+    vpcmpuq k7, zmm13, [rip + .Lmax_diff_m1]{1to8}, 6
+    kandw   k4, k4, k7
+    kortestw k3, k4
+    jnz     .Lvec16_slow
+
+    # Save y_sign in zmm0/zmm1; x_neg masks in k3/k4.
+    vpandq  zmm0, zmm0, zmm29           # y_signA
+    vpandq  zmm1, zmm1, zmm29           # y_signB
+    vptestmq k3, zmm2, zmm29            # x_negA
+    vptestmq k4, zmm3, zmm29            # x_negB
+
+    # Octant sign s (+1/-1) -> zmm16/zmm17, base multiple q0 -> zmm18/zmm19.
+    kxorw   k7, k3, k1                  # flipA = x_negA ^ swapA
+    vblendmpd zmm16{k7}, zmm30, zmm31   # sA
+    vbroadcastsd zmm2{k3}{z}, [rip + .Lfour]
+    vblendmpd zmm18{k1}, zmm2, [rip + .Ltwo]{1to8} # q0A
+
+    kxorw   k7, k4, k5                  # flipB = x_negB ^ swapB
+    vblendmpd zmm17{k7}, zmm30, zmm31   # sB
+    vbroadcastsd zmm3{k4}{z}, [rip + .Lfour]
+    vblendmpd zmm19{k5}, zmm3, [rip + .Ltwo]{1to8} # q0B
+
+    # Reduction test: v > u * TAN_PI8.
+    vmulpd  zmm4, zmm8, [rip + .Ltan_pi8]{1to8}
+    vmulpd  zmm5, zmm9, [rip + .Ltan_pi8]{1to8}
+    vcmppd  k1, zmm10, zmm4, 14         # redA
+    vcmppd  k5, zmm11, zmm5, 14         # redB
+
+    vsubpd  zmm4, zmm10, zmm8           # num_redA = vA - uA
+    vsubpd  zmm5, zmm11, zmm9           # num_redB = vB - uB
+    vaddpd  zmm6, zmm10, zmm8           # den_redA = vA + uA
+    vaddpd  zmm7, zmm11, zmm9           # den_redB = vB + uB
+    vblendmpd zmm12{k1}, zmm10, zmm4    # numA
+    vblendmpd zmm13{k5}, zmm11, zmm5    # numB
+    vblendmpd zmm2{k1}, zmm8, zmm6      # den_rawA
+    vblendmpd zmm3{k5}, zmm9, zmm7      # den_rawB
+    vblendmpd zmm14{k2}, zmm30, zmm2    # denA
+    vblendmpd zmm15{k6}, zmm30, zmm3    # denB
+
+    # Issue BOTH divisions back-to-back while computing num_lo, den_lo, qf.
+    vdivpd  zmm20, zmm30, zmm14         # inv_denA
+    vdivpd  zmm21, zmm30, zmm15         # inv_denB
+
+    vaddpd  zmm2, zmm8, zmm4
+    vaddpd  zmm3, zmm9, zmm5
+    vsubpd  zmm2{k1}{z}, zmm10, zmm2    # num_loA
+    vsubpd  zmm3{k5}{z}, zmm11, zmm3    # num_loB
+    vsubpd  zmm4, zmm6, zmm8
+    vsubpd  zmm5, zmm7, zmm9
+    vsubpd  zmm4{k1}{z}, zmm10, zmm4    # den_loA
+    vsubpd  zmm5{k5}{z}, zmm11, zmm5    # den_loB
+
+    vaddpd  zmm18{k1}, zmm18, zmm16     # qfA
+    vaddpd  zmm19{k5}, zmm19, zmm17     # qfB
+
+    # r = num * inv_den; r_lo = ((num - r*den) + (num_lo - r*den_lo)) * inv_den.
+    vmulpd  zmm6, zmm12, zmm20          # rA
+    vmulpd  zmm7, zmm13, zmm21          # rB
+    vfnmadd231pd zmm12, zmm6, zmm14     # remA
+    vfnmadd231pd zmm13, zmm7, zmm15     # remB
+    vfnmadd231pd zmm2, zmm6, zmm4       # rem_loA
+    vfnmadd231pd zmm3, zmm7, zmm5       # rem_loB
+    vaddpd  zmm12, zmm12, zmm2
+    vaddpd  zmm13, zmm13, zmm3
+    vmulpd  zmm12, zmm12, zmm20         # r_loA
+    vmulpd  zmm13, zmm13, zmm21         # r_loB
+
+    # t = r * r, t2 = t * t.
+    vmulpd  zmm8, zmm6, zmm6            # tA
+    vmulpd  zmm9, zmm7, zmm7            # tB
+    vmulpd  zmm10, zmm8, zmm8           # t2A
+    vmulpd  zmm11, zmm9, zmm9           # t2B
+
+    # 2-way Horner for P(t) = c0 + ... + c10*t^10.
+    vbroadcastsd zmm2, [rip + .Lc10]
+    vbroadcastsd zmm4, [rip + .Lc9]
+    vmovapd zmm3, zmm2
+    vmovapd zmm5, zmm4
+    vfmadd213pd zmm2, zmm10, [rip + .Lc8]{1to8}
+    vfmadd213pd zmm3, zmm11, [rip + .Lc8]{1to8}
+    vfmadd213pd zmm4, zmm10, [rip + .Lc7]{1to8}
+    vfmadd213pd zmm5, zmm11, [rip + .Lc7]{1to8}
+    vfmadd213pd zmm2, zmm10, [rip + .Lc6]{1to8}
+    vfmadd213pd zmm3, zmm11, [rip + .Lc6]{1to8}
+    vfmadd213pd zmm4, zmm10, [rip + .Lc5]{1to8}
+    vfmadd213pd zmm5, zmm11, [rip + .Lc5]{1to8}
+    vfmadd213pd zmm2, zmm10, [rip + .Lc4]{1to8}
+    vfmadd213pd zmm3, zmm11, [rip + .Lc4]{1to8}
+    vfmadd213pd zmm4, zmm10, [rip + .Lc3]{1to8}
+    vfmadd213pd zmm5, zmm11, [rip + .Lc3]{1to8}
+    vfmadd213pd zmm2, zmm10, [rip + .Lc2]{1to8}
+    vfmadd213pd zmm3, zmm11, [rip + .Lc2]{1to8}
+    vfmadd213pd zmm4, zmm10, [rip + .Lc1]{1to8}
+    vfmadd213pd zmm5, zmm11, [rip + .Lc1]{1to8}
+    vfmadd213pd zmm2, zmm10, [rip + .Lc0]{1to8}
+    vfmadd213pd zmm3, zmm11, [rip + .Lc0]{1to8}
+    vfmadd231pd zmm2, zmm8, zmm4        # pA
+    vfmadd231pd zmm3, zmm9, zmm5        # pB
+
+    # poly = (r * t) * p; atan_lo = poly + r_lo * (1 - t * (1 - t)).
+    vmulpd  zmm4, zmm6, zmm8            # rA * tA
+    vmulpd  zmm5, zmm7, zmm9            # rB * tB
+    vmulpd  zmm2, zmm4, zmm2            # polyA
+    vmulpd  zmm3, zmm5, zmm3            # polyB
+    vsubpd  zmm4, zmm30, zmm8           # 1 - tA
+    vsubpd  zmm5, zmm30, zmm9           # 1 - tB
+    vfnmadd213pd zmm4, zmm8, zmm30      # corrA
+    vfnmadd213pd zmm5, zmm9, zmm30      # corrB
+    vfmadd231pd zmm2, zmm12, zmm4       # atan_loA
+    vfmadd231pd zmm3, zmm13, zmm5       # atan_loB
+
+    # Base angle: b_hi = qf * PI4_HI, b_lo = (qf * PI4_HI - b_hi) + qf * PI4_LO.
+    vmulpd  zmm4, zmm18, zmm26          # b_hiA
+    vmulpd  zmm5, zmm19, zmm26          # b_hiB
+    vmovapd zmm8, zmm18
+    vmovapd zmm9, zmm19
+    vfmsub213pd zmm8, zmm26, zmm4
+    vfmsub213pd zmm9, zmm26, zmm5
+    vfmadd231pd zmm8, zmm18, zmm27      # b_loA
+    vfmadd231pd zmm9, zmm19, zmm27      # b_loB
+
+    vfmadd231pd zmm8, zmm16, zmm2       # b_loA + sA * atan_loA
+    vfmadd231pd zmm9, zmm17, zmm3       # b_loB + sB * atan_loB
+    vfmadd231pd zmm8, zmm16, zmm6       # midA
+    vfmadd231pd zmm9, zmm17, zmm7       # midB
+    vaddpd  zmm4, zmm4, zmm8            # resA
+    vaddpd  zmm5, zmm5, zmm9            # resB
+    vporq   zmm4, zmm4, zmm0            # copysign(resA, yA)
+    vporq   zmm5, zmm5, zmm1            # copysign(resB, yB)
+
+    vmovupd [rdx], zmm4
+    vmovupd [rdx + 64], zmm5
+    add     rdi, 128
+    add     rsi, 128
+    add     rdx, 128
+    sub     rcx, 16
+    cmp     rcx, 16
+    jae     .Lvec16
+
+.Lvec8_check:
     cmp     rcx, 8
     jb      .Ltail
 
@@ -35,72 +212,59 @@ atan2_inexact_f64:
     vmovupd zmm0, [rdi]                 # y
     vmovupd zmm1, [rsi]                 # x
 
-    vpandq  zmm2, zmm0, zmm16           # ay
-    vpandq  zmm3, zmm1, zmm16           # ax
+    vpandq  zmm2, zmm0, zmm28           # ay
+    vpandq  zmm3, zmm1, zmm28           # ax
 
-    # Unsigned compare (bit 63 of ay, ax is 0; NaN > finite).
     vpcmpuq k1, zmm2, zmm3, 6           # swap = (ay > ax)
-    vblendmpd zmm5{k1}, zmm3, zmm2      # u = max(ay, ax)
-    vblendmpd zmm6{k1}, zmm2, zmm3      # v = min(ay, ax)
+    vblendmpd zmm5{k1}, zmm3, zmm2      # u
+    vblendmpd zmm6{k1}, zmm2, zmm3      # v
 
-    # Domain check: (u == 0 || u in [2^-500, 2^500)) AND (v == 0 || u - v < 240 << 52).
-    vptestmq k2, zmm5, zmm5             # u_nz = (u != 0)
-    vpcmpuq k3, zmm19, zmm5, 6          # u < LO_B
-    kandw   k3, k3, k2                  # (u < LO_B) & (u != 0)
-    vpcmpuq k4, zmm5, zmm20, 6          # u >= HI_B (incl. inf, NaN)
+    vptestmq k2, zmm5, zmm5             # u_nz
+    vpcmpuq k3, zmm5, [rip + .Llo_b]{1to8}, 1
+    kandw   k3, k3, k2
+    vpcmpuq k4, zmm5, [rip + .Lhi_b_m1]{1to8}, 6
     korw    k3, k3, k4
-
-    vptestmq k4, zmm6, zmm6             # v != 0
-    vpsubq  zmm10, zmm5, zmm6           # u - v
-    vpcmpuq k5, zmm10, zmm21, 6         # u - v >= 240 << 52
+    vptestmq k4, zmm6, zmm6
+    vpsubq  zmm10, zmm5, zmm6
+    vpcmpuq k5, zmm10, [rip + .Lmax_diff_m1]{1to8}, 6
     kandw   k4, k4, k5
     kortestw k3, k4
     jnz     .Lvec8_slow
 
-    # Save y_sign in zmm0, x_neg mask in k4 (bit 63 set iff x sign bit set).
-    vpandq  zmm0, zmm0, zmm17           # y_sign
-    vptestmq k4, zmm1, zmm17            # x_neg
+    vpandq  zmm0, zmm0, zmm29           # y_sign
+    vptestmq k4, zmm1, zmm29            # x_neg
 
-    # Reduction test: v > u * TAN_PI8.
-    vmulpd  zmm7, zmm5, zmm22
-    vcmppd  k5, zmm6, zmm7, 14          # red = (v > u * TAN_PI8), _CMP_GT_OS
+    vmulpd  zmm7, zmm5, [rip + .Ltan_pi8]{1to8}
+    vcmppd  k5, zmm6, zmm7, 14          # red
 
-    vsubpd  zmm8, zmm6, zmm5            # num_red = v - u
-    vaddpd  zmm9, zmm6, zmm5            # den_red = v + u
+    vsubpd  zmm8, zmm6, zmm5            # num_red
+    vaddpd  zmm9, zmm6, zmm5            # den_red
     vblendmpd zmm10{k5}, zmm6, zmm8     # num
     vblendmpd zmm2{k5}, zmm5, zmm9      # den_raw
-    vblendmpd zmm11{k2}, zmm18, zmm2    # den = (u == 0) ? 1.0 : den_raw
+    vblendmpd zmm11{k2}, zmm30, zmm2    # den
 
-    # Single division: inv_den = 1.0 / den.
-    vdivpd  zmm12, zmm18, zmm11         # inv_den
+    vdivpd  zmm12, zmm30, zmm11         # inv_den
 
-    # num_lo = red ? (v - (u + num_red)) : 0
-    # den_lo = red ? (v - (den_red - u)) : 0
-    vaddpd  zmm2, zmm5, zmm8            # u + num_red
+    vaddpd  zmm2, zmm5, zmm8
     vsubpd  zmm2{k5}{z}, zmm6, zmm2     # num_lo
-    vsubpd  zmm3, zmm9, zmm5            # den_red - u
+    vsubpd  zmm3, zmm9, zmm5
     vsubpd  zmm3{k5}{z}, zmm6, zmm3     # den_lo
 
-    # Octant sign s (+1.0 or -1.0) in zmm8, multiple qf in zmm9.
-    kxorw   k6, k4, k1                  # flip = x_neg ^ swap
-    vblendmpd zmm8{k6}, zmm18, zmm23    # s = flip ? -1.0 : +1.0
+    kxorw   k6, k4, k1
+    vblendmpd zmm8{k6}, zmm30, zmm31    # s
+    vbroadcastsd zmm1{k4}{z}, [rip + .Lfour]
+    vblendmpd zmm9{k1}, zmm1, [rip + .Ltwo]{1to8}
+    vaddpd  zmm9{k5}, zmm9, zmm8        # qf
 
-    vmovdqa64 zmm1{k4}{z}, zmm25        # x_neg ? 4.0 : 0.0
-    vblendmpd zmm9{k1}, zmm1, zmm24     # q0 = swap ? 2.0 : (x_neg ? 4.0 : 0.0)
-    vaddpd  zmm9{k5}, zmm9, zmm8        # qf = red ? q0 + s : q0
-
-    # r = num * inv_den; r_lo = ((num - r*den) + (num_lo - r*den_lo)) * inv_den.
     vmulpd  zmm5, zmm10, zmm12          # r
-    vfnmadd231pd zmm10, zmm5, zmm11     # rem = num - r * den
-    vfnmadd231pd zmm2, zmm5, zmm3       # rem_lo = num_lo - r * den_lo
+    vfnmadd231pd zmm10, zmm5, zmm11
+    vfnmadd231pd zmm2, zmm5, zmm3
     vaddpd  zmm10, zmm10, zmm2
     vmulpd  zmm10, zmm10, zmm12         # r_lo
 
-    # t = r * r, t2 = t * t.
     vmulpd  zmm6, zmm5, zmm5            # t
     vmulpd  zmm7, zmm6, zmm6            # t2
 
-    # 2-way Horner for P(t) = c0 + c1*t + ... + c10*t^10.
     vbroadcastsd zmm2, [rip + .Lc10]
     vbroadcastsd zmm3, [rip + .Lc9]
     vfmadd213pd zmm2, zmm7, [rip + .Lc8]{1to8}
@@ -112,26 +276,22 @@ atan2_inexact_f64:
     vfmadd213pd zmm2, zmm7, [rip + .Lc2]{1to8}
     vfmadd213pd zmm3, zmm7, [rip + .Lc1]{1to8}
     vfmadd213pd zmm2, zmm7, [rip + .Lc0]{1to8}
-    vfmadd231pd zmm2, zmm6, zmm3        # p = pe + t * po
+    vfmadd231pd zmm2, zmm6, zmm3
 
-    # poly = (r * t) * p; atan_lo = poly + r_lo * (1 - t * (1 - t)).
-    vmulpd  zmm3, zmm5, zmm6            # r * t
-    vmulpd  zmm2, zmm3, zmm2            # poly
-    vsubpd  zmm3, zmm18, zmm6           # 1 - t
-    vfnmadd213pd zmm3, zmm6, zmm18      # corr = 1 - t * (1 - t)
-    vfmadd231pd zmm2, zmm10, zmm3       # atan_lo
+    vmulpd  zmm3, zmm5, zmm6
+    vmulpd  zmm2, zmm3, zmm2
+    vsubpd  zmm3, zmm30, zmm6
+    vfnmadd213pd zmm3, zmm6, zmm30
+    vfmadd231pd zmm2, zmm10, zmm3
 
-    # Base angle: b_hi = qf * PI4_HI, b_lo = (qf * PI4_HI - b_hi) + qf * PI4_LO.
-    vmulpd  zmm3, zmm9, zmm26           # b_hi
+    vmulpd  zmm3, zmm9, zmm26
     vmovapd zmm4, zmm9
-    vfmsub213pd zmm4, zmm26, zmm3       # qf * PI4_HI - b_hi
-    vfmadd231pd zmm4, zmm9, zmm27       # b_lo
-
-    # res = (b_hi + (s * r + (b_lo + s * atan_lo))) | y_sign.
-    vfmadd231pd zmm4, zmm8, zmm2        # b_lo + s * atan_lo
-    vfmadd231pd zmm4, zmm8, zmm5        # mid
-    vaddpd  zmm3, zmm3, zmm4            # res
-    vporq   zmm3, zmm3, zmm0            # copysign(res, y)
+    vfmsub213pd zmm4, zmm26, zmm3
+    vfmadd231pd zmm4, zmm9, zmm27
+    vfmadd231pd zmm4, zmm8, zmm2
+    vfmadd231pd zmm4, zmm8, zmm5
+    vaddpd  zmm3, zmm3, zmm4
+    vporq   zmm3, zmm3, zmm0
 
     vmovupd [rdx], zmm3
     add     rdi, 64
@@ -147,6 +307,16 @@ atan2_inexact_f64:
     mov     r8, rcx
     lea     r9, [rip + .Ldone]
     jmp     .Lscalar
+
+.Lvec16_slow:
+    mov     r8, 16
+    lea     r9, [rip + .Lvec16_slow_ret]
+    jmp     .Lscalar
+.Lvec16_slow_ret:
+    sub     rcx, 16
+    cmp     rcx, 16
+    jae     .Lvec16
+    jmp     .Lvec8_check
 
 .Lvec8_slow:
     mov     r8, 8
@@ -164,7 +334,7 @@ atan2_inexact_f64:
 
 # ---------------------------------------------------------------------------
 # Scalar fallback: computes r8 elements from rdi (y) and rsi (x) into rdx (out),
-# advancing rdi, rsi, rdx, and jumping to r9. Preserves rcx, zmm16..zmm27.
+# advancing rdi, rsi, rdx, and jumping to r9. Preserves rcx, zmm26..zmm31.
 # ---------------------------------------------------------------------------
 .p2align 4
 .Lscalar:
@@ -173,21 +343,21 @@ atan2_inexact_f64:
     vmovsd  xmm1, qword ptr [rsi]       # x
     add     rdi, 8
     add     rsi, 8
-    vmovq   rax, xmm0                   # yb
-    vmovq   r10, xmm1                   # xb
+    vmovq   rax, xmm0
+    vmovq   r10, xmm1
     mov     r11, rax
     shr     r11, 63
-    shl     r11, 63                     # y_sign
-    vmovq   xmm11, r11
+    shl     r11, 63
+    vmovq   xmm11, r11                  # y_sign
     mov     r11, r10
     shr     r11, 63
-    shl     r11, 63                     # x_sign
-    vmovq   xmm12, r11
+    shl     r11, 63
+    vmovq   xmm12, r11                  # x_sign
 
     movabs  r11, 0x7FFFFFFFFFFFFFFF
-    and     rax, r11                    # ay_b
-    and     r10, r11                    # ax_b
-    movabs  r11, 0x7FF0000000000000     # INF_BITS
+    and     rax, r11
+    and     r10, r11
+    movabs  r11, 0x7FF0000000000000
 
     cmp     rax, r11
     ja      .Lsc_nan
@@ -206,18 +376,18 @@ atan2_inexact_f64:
 
     cmp     rax, r10
     mov     r11, rax
-    cmovb   r11, r10                    # u_b
-    cmovb   r10, rax                    # v_b
+    cmovb   r11, r10
+    cmovb   r10, rax
     seta    al
-    movzx   eax, al                     # swap
+    movzx   eax, al
 
     sub     r10, r11
-    neg     r10                         # u_b - v_b
+    neg     r10
     cmp     r10, [rip + .Lmax_diff]
     jae     .Lsc_tiny
 
-    vandpd  xmm2, xmm0, xmm16           # ay
-    vandpd  xmm3, xmm1, xmm16           # ax
+    vandpd  xmm2, xmm0, xmm28
+    vandpd  xmm3, xmm1, xmm28
     cmp     r11, [rip + .Lhi_b]
     jae     .Lsc_scale_down
     cmp     r11, [rip + .Llo_b]
@@ -240,10 +410,10 @@ atan2_inexact_f64:
     vmovsd  xmm4, xmm4, xmm2
     vmovsd  xmm5, xmm5, xmm3
 .Lsc_uv_ready:
-    vmulsd  xmm6, xmm4, xmm22
+    vmulsd  xmm6, xmm4, [rip + .Ltan_pi8]
     vcomisd xmm5, xmm6
     seta    r10b
-    movzx   r10d, r10b                  # reduce
+    movzx   r10d, r10b
 
     test    r10d, r10d
     jnz     .Lsc_reduced
@@ -261,7 +431,7 @@ atan2_inexact_f64:
     vsubsd  xmm3, xmm5, xmm3
 
 .Lsc_div:
-    vdivsd  xmm8, xmm18, xmm7
+    vdivsd  xmm8, xmm30, xmm7
     vmulsd  xmm9, xmm6, xmm8
     vfnmadd231sd xmm6, xmm9, xmm7
     vfnmadd231sd xmm2, xmm9, xmm3
@@ -286,17 +456,17 @@ atan2_inexact_f64:
 
     vmulsd  xmm3, xmm9, xmm7
     vmulsd  xmm2, xmm3, xmm2
-    vsubsd  xmm3, xmm18, xmm7
-    vfnmadd213sd xmm3, xmm7, xmm18
+    vsubsd  xmm3, xmm30, xmm7
+    vfnmadd213sd xmm3, xmm7, xmm30
     vfmadd231sd xmm2, xmm6, xmm3
 
     vmovq   r11, xmm12
     shr     r11, 63
-    xor     eax, r11d                   # flip
-    vmovsd  xmm8, xmm8, xmm18
+    xor     eax, r11d
+    vmovsd  xmm8, xmm8, xmm30
     test    eax, eax
     jz      .Lsc_s_pos
-    vxorpd  xmm8, xmm8, xmm17           # -1.0
+    vxorpd  xmm8, xmm8, xmm29
 .Lsc_s_pos:
     cmp     eax, r11d
     jne     .Lsc_q2
