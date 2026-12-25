@@ -3,13 +3,13 @@
 #
 # rdi = c, rsi = a, rdx = b, rcx = out, r8 = n. out[i] = c[i] ? a[i] : b[i].
 #
-# AVX-512 (x86-64-v4) version. Elements are selected with `vblendmpd`, which
-# copies the bits of `a` or `b` without arithmetic or exception side effects:
-# NaN payloads, signalling NaNs, and signed zeros pass through unchanged. Any
-# non-zero byte of `c` is true via `vpcmpneqb`.
+# AVX-512 (x86-64-v4) version. Elements are selected with `vpblendmq`, which
+# copies the raw 64-bit patterns of `a` or `b` without arithmetic or exception
+# side effects: NaN payloads, signalling NaNs, and signed zeros pass through
+# unchanged. Any non-zero byte of `c` is true via `vpcmpneqb`.
 #
 # Sixty-four elements are one block (512 bytes of a, b, out): one `vpcmpneqb`
-# builds a 64-bit opmask, and eight `vblendmpd` select eight 8-element `zmm`
+# builds a 64-bit opmask, and eight `vpblendmq` select eight 8-element `zmm`
 # vectors. For large arrays, `out` is aligned to 64 bytes and stores switch to
 # non-temporal `vmovntdq` past STREAM_MIN_N elements.
 #
@@ -19,19 +19,12 @@
 #   8..63                 groups of 8, last group overlapping the end
 #   1..7                  one element at a time, with a conditional move
 
-# From this many elements out is brought to a 64-byte boundary: up to 7
-# elements to align plus one 64-element block.
-.set ALIGN_MIN, 80
-# Prefetch distance for aligned blocks, in bytes.
-.set PREFETCH_BYTES, 1024
+# From this many elements out is brought to a 64-byte boundary.
+.set ALIGN_MIN, 256
 # From this many elements stores bypass the caches (24 MiB of output).
 .set STREAM_MIN_N, 3 * 1024 * 1024
 
-.macro SELECT_ZMM k, dst, a, b, o, off, store=vmovupd
-    \store  [\o + \off], \dst
-.endm
-
-.macro BLOCK c, a, b, o, store=vmovupd
+.macro BLOCK c, a, b, o, store=vmovdqu64
     vpcmpneqb k1, zmm0, zmmword ptr [\c]
     kshiftrq k2, k1, 8
     kshiftrq k3, k1, 16
@@ -40,28 +33,36 @@
     kshiftrq k6, k1, 40
     kshiftrq k7, k1, 48
 
-    vmovupd   zmm1, [\b]
-    vmovupd   zmm2, [\b + 64]
-    vmovupd   zmm3, [\b + 128]
-    vmovupd   zmm4, [\b + 192]
-    vblendmpd zmm1{k1}, zmm1, [\a]
-    vblendmpd zmm2{k2}, zmm2, [\a + 64]
-    vblendmpd zmm3{k3}, zmm3, [\a + 128]
-    vblendmpd zmm4{k4}, zmm4, [\a + 192]
+    vmovdqu64 zmm1, [\b]
+    vmovdqu64 zmm2, [\b + 64]
+    vmovdqu64 zmm3, [\b + 128]
+    vmovdqu64 zmm4, [\b + 192]
+    vmovdqu64 zmm9, [\a]
+    vmovdqu64 zmm10, [\a + 64]
+    vmovdqu64 zmm11, [\a + 128]
+    vmovdqu64 zmm12, [\a + 192]
+    vpblendmq zmm1{k1}, zmm1, zmm9
+    vpblendmq zmm2{k2}, zmm2, zmm10
+    vpblendmq zmm3{k3}, zmm3, zmm11
+    vpblendmq zmm4{k4}, zmm4, zmm12
     \store    [\o], zmm1
     \store    [\o + 64], zmm2
     \store    [\o + 128], zmm3
     \store    [\o + 192], zmm4
 
     kshiftrq  k1, k1, 56
-    vmovupd   zmm5, [\b + 256]
-    vmovupd   zmm6, [\b + 320]
-    vmovupd   zmm7, [\b + 384]
-    vmovupd   zmm8, [\b + 448]
-    vblendmpd zmm5{k5}, zmm5, [\a + 256]
-    vblendmpd zmm6{k6}, zmm6, [\a + 320]
-    vblendmpd zmm7{k7}, zmm7, [\a + 384]
-    vblendmpd zmm8{k1}, zmm8, [\a + 448]
+    vmovdqu64 zmm5, [\b + 256]
+    vmovdqu64 zmm6, [\b + 320]
+    vmovdqu64 zmm7, [\b + 384]
+    vmovdqu64 zmm8, [\b + 448]
+    vmovdqu64 zmm13, [\a + 256]
+    vmovdqu64 zmm14, [\a + 320]
+    vmovdqu64 zmm15, [\a + 384]
+    vmovdqu64 zmm16, [\a + 448]
+    vpblendmq zmm5{k5}, zmm5, zmm13
+    vpblendmq zmm6{k6}, zmm6, zmm14
+    vpblendmq zmm7{k7}, zmm7, zmm15
+    vpblendmq zmm8{k1}, zmm8, zmm16
     \store    [\o + 256], zmm5
     \store    [\o + 320], zmm6
     \store    [\o + 384], zmm7
@@ -82,9 +83,9 @@
 .macro GROUP i
     vmovq     xmm1, qword ptr [rdi + \i]
     vpcmpneqb k1, xmm0, xmm1
-    vmovupd   zmm2, [rdx + \i * 8]
-    vblendmpd zmm2{k1}, zmm2, [rsi + \i * 8]
-    vmovupd   [rcx + \i * 8], zmm2
+    vmovdqu64 zmm2, [rdx + \i * 8]
+    vpblendmq zmm2{k1}, zmm2, [rsi + \i * 8]
+    vmovdqu64 [rcx + \i * 8], zmm2
 .endm
 
 .text
@@ -105,34 +106,6 @@ where_f64:
     cmp     r8, STREAM_MIN_N
     jae     .Lstream
     ALIGN
-    lea     r8, [r10 - (PREFETCH_BYTES + 512) / 8]
-    cmp     rdi, r8
-    jae     .Lblock
-.p2align 6
-.Lfetchblock:
-    prefetcht0 [rsi + PREFETCH_BYTES]
-    prefetcht0 [rsi + PREFETCH_BYTES + 64]
-    prefetcht0 [rsi + PREFETCH_BYTES + 128]
-    prefetcht0 [rsi + PREFETCH_BYTES + 192]
-    prefetcht0 [rsi + PREFETCH_BYTES + 256]
-    prefetcht0 [rsi + PREFETCH_BYTES + 320]
-    prefetcht0 [rsi + PREFETCH_BYTES + 384]
-    prefetcht0 [rsi + PREFETCH_BYTES + 448]
-    prefetcht0 [rdx + PREFETCH_BYTES]
-    prefetcht0 [rdx + PREFETCH_BYTES + 64]
-    prefetcht0 [rdx + PREFETCH_BYTES + 128]
-    prefetcht0 [rdx + PREFETCH_BYTES + 192]
-    prefetcht0 [rdx + PREFETCH_BYTES + 256]
-    prefetcht0 [rdx + PREFETCH_BYTES + 320]
-    prefetcht0 [rdx + PREFETCH_BYTES + 384]
-    prefetcht0 [rdx + PREFETCH_BYTES + 448]
-    BLOCK   rdi, rsi, rdx, rcx
-    add     rdi, 64
-    add     rsi, 512
-    add     rdx, 512
-    add     rcx, 512
-    cmp     rdi, r8
-    jb      .Lfetchblock
 .p2align 6
 .Lblock:
     BLOCK   rdi, rsi, rdx, rcx
@@ -158,7 +131,7 @@ where_f64:
     jnz     .Lblock
 .p2align 6
 .Lstreamblock:
-    BLOCK   rdi, rsi, rdx, rcx, vmovntpd
+    BLOCK   rdi, rsi, rdx, rcx, vmovntdq
     add     rdi, 64
     add     rsi, 512
     add     rdx, 512

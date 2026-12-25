@@ -7,17 +7,16 @@
 # count of indices has to be right.
 #
 # AVX-512 (x86-64-v4) version. Sixty-four mask bytes are compared against zero
-# in one `vpcmpneqb` into a 64-bit opmask. Eight precomputed `zmm` index
-# vectors (`zmm10..zmm17`) hold the 64 consecutive indices of the current
-# block; eight `vpcompressq` instructions compact them directly to `zmm20..27`
-# without a lookup table or intra-block index additions. All eight index
-# vectors advance by 64 at the end of each block.
-#
-# A block of 64 with at most SPARSE_MAX true elements takes `tzcnt` and `blsr`
-# scalar stores instead, skipping vector stores on sparse masks.
+# in one `vpcmpneqb` into a 64-bit opmask.
+#   - zero mask: skipped completely (zero vector work)
+#   - 1..SPARSE_MAX set bits: fixed SPARSE_MAX scalar `tzcnt`/`blsr` stores
+#     with zero vector work
+#   - dense: broadcasts the block base index `r11`, builds the 8 consecutive
+#     index vectors `zmm10..zmm17`, and compacts them with eight `vpcompressq`
+#     instructions into `zmm20..zmm27`
 #
 # Paths, by what is left:
-#   64 or more  blocks of 64: one 64-bit mask, sparse scalar or eight vpcompressq
+#   64 or more  blocks of 64: one 64-bit mask, skip, sparse scalar, or eight vpcompressq
 #   8..63       one vpcompressq per 8 elements
 #   1..7        one element at a time
 
@@ -27,8 +26,6 @@
     .quad 0, 1, 2, 3, 4, 5, 6, 7
 .Leight:
     .quad 8
-.Lsixtyfour:
-    .quad 64
 
 # A block of 64 with more true elements than this uses vpcompressq.
 .set SPARSE_MAX, 4
@@ -40,21 +37,12 @@
 nonzero_bool:
     xor     r9d, r9d                    # indices written
     vpxor   xmm0, xmm0, xmm0
+    vmovdqa64    zmm7, zmmword ptr [rip + .Liota]
+    vpbroadcastq zmm8, qword ptr [rip + .Leight]
+    xor     r11d, r11d                  # index of the block's first element
     mov     r10, rdx
     and     r10, -64                    # where the blocks end
-    jz      .Lgroups_init
-
-    vmovdqa64    zmm10, zmmword ptr [rip + .Liota]
-    vpbroadcastq zmm8, qword ptr [rip + .Leight]
-    vpbroadcastq zmm9, qword ptr [rip + .Lsixtyfour]
-    vpaddq  zmm11, zmm10, zmm8
-    vpaddq  zmm12, zmm11, zmm8
-    vpaddq  zmm13, zmm12, zmm8
-    vpaddq  zmm14, zmm13, zmm8
-    vpaddq  zmm15, zmm14, zmm8
-    vpaddq  zmm16, zmm15, zmm8
-    vpaddq  zmm17, zmm16, zmm8
-    xor     r11d, r11d                  # index of the block's first element
+    jz      .Lgroups
 .p2align 6
 .Lblock:
     vpcmpneqb k1, zmm0, zmmword ptr [rdi + r11]
@@ -84,14 +72,6 @@ nonzero_bool:
     mov     [rsi + r9 * 8 + 24], r8
     add     r9, rcx
 .Lnext_block:
-    vpaddq  zmm10, zmm10, zmm9
-    vpaddq  zmm11, zmm11, zmm9
-    vpaddq  zmm12, zmm12, zmm9
-    vpaddq  zmm13, zmm13, zmm9
-    vpaddq  zmm14, zmm14, zmm9
-    vpaddq  zmm15, zmm15, zmm9
-    vpaddq  zmm16, zmm16, zmm9
-    vpaddq  zmm17, zmm17, zmm9
     add     r11, 64
     cmp     r11, r10
     jne     .Lblock
@@ -99,6 +79,16 @@ nonzero_bool:
 
 .p2align 4
 .Ldense:
+    vpbroadcastq zmm10, r11
+    vpaddq  zmm10, zmm10, zmm7
+    vpaddq  zmm11, zmm10, zmm8
+    vpaddq  zmm12, zmm11, zmm8
+    vpaddq  zmm13, zmm12, zmm8
+    vpaddq  zmm14, zmm13, zmm8
+    vpaddq  zmm15, zmm14, zmm8
+    vpaddq  zmm16, zmm15, zmm8
+    vpaddq  zmm17, zmm16, zmm8
+
     kshiftrq k2, k1, 8
     kshiftrq k3, k1, 16
     kshiftrq k4, k1, 24
@@ -162,29 +152,18 @@ nonzero_bool:
     popcnt  eax, eax
     add     r9, rax
 
-    vpaddq  zmm10, zmm10, zmm9
-    vpaddq  zmm11, zmm11, zmm9
-    vpaddq  zmm12, zmm12, zmm9
-    vpaddq  zmm13, zmm13, zmm9
-    vpaddq  zmm14, zmm14, zmm9
-    vpaddq  zmm15, zmm15, zmm9
-    vpaddq  zmm16, zmm16, zmm9
-    vpaddq  zmm17, zmm17, zmm9
     add     r11, 64
     cmp     r11, r10
     jne     .Lblock
-    jmp     .Lgroups
 
-.Lgroups_init:
-    xor     r11d, r11d
-    vmovdqa64    zmm10, zmmword ptr [rip + .Liota]
-    vpbroadcastq zmm8, qword ptr [rip + .Leight]
 .Lgroups:
     add     rdi, r11
     mov     ecx, edx
     and     ecx, 63                     # elements left
     cmp     ecx, 8
     jb      .Ltail
+    vpbroadcastq zmm10, r11
+    vpaddq       zmm10, zmm10, zmm7
 .Lgroup:
     vmovq       xmm1, qword ptr [rdi]
     vpcmpneqb   k1, xmm0, xmm1
