@@ -688,8 +688,8 @@ def _wrap_i64(val: int) -> int:
 _probe_dict_fn: Callable[[np.ndarray, int, int], int | None] | None = None
 _probe_rle_fn: Callable[[np.ndarray, int], int | None] | None = None
 # Optional C/SIMD bitpacked int64 hooks registered by `fuse.enable()`.
-_bp_encode_fn: Callable[[np.ndarray, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]] | None = None
-_bp_decode_fn: Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int], np.ndarray] | None = None
+_bp_encode_fn: Callable[[np.ndarray, int], tuple[tuple[np.ndarray, ...], bool]] | None = None
+_bp_decode_fn: Callable[..., np.ndarray] | None = None
 _bp_probe_fn: Callable[[np.ndarray], tuple[int, int] | None] | None = None
 
 
@@ -704,17 +704,18 @@ def set_probe_kernels(
 
 
 def set_bitpacked_kernels(
-    encode: Callable[[np.ndarray, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]] | None,
-    decode: Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int], np.ndarray] | None,
+    encode: Callable[[np.ndarray, int], tuple[tuple[np.ndarray, ...], bool]] | None,
+    decode: Callable[..., np.ndarray] | None,
     probe: Callable[[np.ndarray], tuple[int, int] | None] | None,
 ) -> None:
     """Register or clear C/SIMD bitpacked int64 encode, decode, and probe hooks.
 
     Args:
         encode: Callable mapping `(int64_arr, forced_mode)` to
-            `(payload, bases, bit_widths, modes, offsets, sorted_blocks)`, or None.
-        decode: Callable mapping `(payload, bases, bit_widths, modes, offsets, n)`
-            to a 1D `int64` `ndarray`, or None.
+            `(buffers, sorted_blocks)`, with the buffers in the order of
+            `BitpackedInt.buffers`, or None.
+        decode: Callable mapping those buffers and the element count to a 1D
+            `int64` `ndarray`, or None.
         probe: Callable mapping a 1D `int64` array to `(bit_width, mode)`, or None.
     """
     global _bp_encode_fn, _bp_decode_fn, _bp_probe_fn
@@ -731,47 +732,65 @@ _I64_DTYPE = np.dtype(np.int64)
 
 
 class BitpackedInt:
-    """Immutable fixed-block FOR/DELTA bitpacked `int64` array.
+    """Immutable `int64` array packed in blocks of 1,024 values.
 
-    Each 1,024-element block stores its own `base` (`int64`), `bit_width`
-    (`0..64`), `mode` (`BP_MODE_FOR` or `BP_MODE_DELTA`), and packed payload
-    slice `payload[offsets[b]:offsets[b + 1]]`.
+    A block stores residuals of `bit_widths[b]` bits, in one of two forms, with
+    all arithmetic modulo 2**64:
+
+    - `BP_MODE_FOR`: `x[k] = base + r[k]`, where `base` is the block's minimum.
+    - `BP_MODE_DELTA`: `x[k] = base + step * k + r[0] + ... + r[k]`, where
+      `base` is the block's first value and `step` its smallest difference.
+
+    `payload[offsets[b]:offsets[b + 1]]` holds the residuals in the layout of
+    `_fused/_bp256.h`. `mins` and `maxs` are the block's true extremes.
     """
 
     BLOCK_SIZE = BP_BLOCK_SIZE
     MODE_FOR = BP_MODE_FOR
     MODE_DELTA = BP_MODE_DELTA
 
-    __slots__ = ("payload", "bases", "bit_widths", "modes", "offsets", "shape", "size", "sorted_blocks")
+    __slots__ = ("payload", "bases", "steps", "mins", "maxs", "bit_widths", "modes", "offsets", "shape", "size",
+                 "sorted_blocks")
 
     # Physical representation tag matching `RepKind.BITPACKED_INT`.
     rep: int = int(RepKind.BITPACKED_INT)
     # Logical NumPy dtype of a materialized array.
     dtype: np.dtype = _I64_DTYPE
 
-    def __init__(self, payload: np.ndarray, bases: np.ndarray, bit_widths: np.ndarray,
-                 modes: np.ndarray, offsets: np.ndarray, shape: tuple[int, ...],
-                 size: int | None = None, sorted_blocks: bool = False) -> None:
-        """Create a bitpacked `int64` payload from encoded block buffers.
+    def __init__(self, payload: np.ndarray, bases: np.ndarray, steps: np.ndarray, mins: np.ndarray,
+                 maxs: np.ndarray, bit_widths: np.ndarray, modes: np.ndarray, offsets: np.ndarray,
+                 shape: tuple[int, ...], size: int | None = None, sorted_blocks: bool = False) -> None:
+        """Create a bit-packed `int64` payload from encoded block buffers.
 
         Args:
             payload: 1D C-contiguous `uint8` packed bytes buffer.
-            bases: 1D C-contiguous `int64` per-block base values.
-            bit_widths: 1D C-contiguous `uint8` per-block bit widths (`0..64`).
-            modes: 1D C-contiguous `uint8` per-block modes (`0=FOR`, `1=DELTA`).
-            offsets: 1D C-contiguous `uint64` byte offsets of length `nblocks + 1`.
+            bases: `int64` base of each block.
+            steps: `int64` smallest difference of each `BP_MODE_DELTA` block, 0 for the others.
+            mins: `int64` smallest value of each block.
+            maxs: `int64` largest value of each block.
+            bit_widths: `uint8` bits of a residual in each block (`0..64`).
+            modes: `uint8` form of each block.
+            offsets: `uint64` byte offset of each block, and the payload's length after the last.
             shape: Logical array shape.
             size: Optional cached total element count matching `prod(shape)`.
             sorted_blocks: True when the full array is globally non-decreasing.
         """
         self.payload = payload
         self.bases = bases
+        self.steps = steps
+        self.mins = mins
+        self.maxs = maxs
         self.bit_widths = bit_widths
         self.modes = modes
         self.offsets = offsets
         self.shape = tuple(int(dim) for dim in shape)
         self.size = _shape_size(self.shape) if size is None else int(size)
         self.sorted_blocks = bool(sorted_blocks)
+
+    @property
+    def buffers(self) -> tuple[np.ndarray, ...]:
+        """Return the arrays in the order the C kernels take them, which is that of `bp_col`."""
+        return (self.payload, self.bases, self.steps, self.mins, self.maxs, self.bit_widths, self.modes, self.offsets)
 
     @property
     def num_blocks(self) -> int:
@@ -781,38 +800,21 @@ class BitpackedInt:
     @property
     def physical_nbytes(self) -> int:
         """Return total backing bytes for payload and block metadata."""
-        return int(
-            self.payload.nbytes
-            + self.bases.nbytes
-            + self.bit_widths.nbytes
-            + self.modes.nbytes
-            + self.offsets.nbytes
-        )
+        return int(sum(buffer.nbytes for buffer in self.buffers))
 
     def _unpack_python(self) -> np.ndarray:
-        """Decode all blocks into a 1D `int64` array using pure Python fallback."""
+        """Decode all blocks into a 1D `int64` array without the C kernels."""
         out = np.empty(self.size, dtype=_I64_DTYPE)
         for blk in range(self.bases.size):
             start = blk * self.BLOCK_SIZE
             count = min(self.BLOCK_SIZE, self.size - start)
-            base = int(self.bases[blk])
-            width = int(self.bit_widths[blk])
-            mode = int(self.modes[blk])
-            off = int(self.offsets[blk])
-            end_off = int(self.offsets[blk + 1])
-            raw = self.payload[off:end_off]
-            if mode == self.MODE_FOR:
-                vals = _bp_unpack_for_python(raw, count, width)
-                for idx in range(count):
-                    out[start + idx] = _wrap_i64(base + vals[idx])
-            else:
-                out[start] = base
-                if count > 1:
-                    deltas = _bp_unpack_for_python(raw, count - 1, width)
-                    cur = base
-                    for idx in range(1, count):
-                        cur = _wrap_i64(cur + deltas[idx - 1])
-                        out[start + idx] = cur
+            raw = self.payload[int(self.offsets[blk]):int(self.offsets[blk + 1])]
+            residuals = _bp_unpack_for_python(raw, count, int(self.bit_widths[blk]))
+            values = np.full(count, self.bases[blk], dtype=_I64_DTYPE).view(np.uint64)
+            if int(self.modes[blk]) == self.MODE_DELTA:
+                values += np.arange(count, dtype=np.uint64) * self.steps[blk:blk + 1].view(np.uint64)
+                residuals = np.cumsum(residuals, dtype=np.uint64)
+            out[start:start + count] = (values + residuals).view(_I64_DTYPE)
         return out
 
     def materialize(self) -> np.ndarray:
@@ -823,10 +825,7 @@ class BitpackedInt:
         """
         if self.size == 0:
             return np.empty(self.shape, dtype=_I64_DTYPE)
-        if _bp_decode_fn is not None:
-            flat = _bp_decode_fn(self.payload, self.bases, self.bit_widths, self.modes, self.offsets, self.size)
-        else:
-            flat = self._unpack_python()
+        flat = _bp_decode_fn(*self.buffers, self.size) if _bp_decode_fn is not None else self._unpack_python()
         return flat.reshape(self.shape) if flat.shape != self.shape else flat
 
     def __repr__(self) -> str:
@@ -835,30 +834,37 @@ class BitpackedInt:
                 f"sorted={self.sorted_blocks}, physical_nbytes={self.physical_nbytes})")
 
 
-def _bp_unpack_for_python(raw: np.ndarray, count: int, width: int) -> list[int]:
-    """Unpack `count` unsigned `width`-bit integers from a block payload buffer."""
-    if count <= 0 or width == 0:
-        return [0] * max(count, 0)
-    if width == 8:
-        return [int(raw[idx]) for idx in range(count)]
-    if width == 16:
-        return [int(v) for v in raw[:count * 2].view(np.uint16)]
-    if width == 32:
-        return [int(v) for v in raw[:count * 4].view(np.uint32)]
-    if width == 64:
-        return [int(v) for v in raw[:count * 8].view(np.uint64)]
-    words = raw.view(WORD_DTYPE)
+# Values in a group: the part of a block that can be decoded alone. Bits of a row, as in `_bp256.h`.
+BP_GROUP_SIZE = 256
+BP_ROW_BITS = 256
+
+
+def _bp_unpack_for_python(raw: np.ndarray, count: int, width: int) -> np.ndarray:
+    """Unpack the residuals of one block by the definition of the layout in `_bp256.h`.
+
+    Args:
+        raw: The block's `uint8` payload.
+        count: Values in the block.
+        width: Bits of each residual (`0..64`).
+
+    Returns:
+        `count` residuals as `uint64`.
+    """
+    if width == 0:
+        return np.zeros(count, dtype=np.uint64)
+    lane_bits = next(bits for bits in (8, 16, 32, 64) if width <= bits)
+    lanes = BP_ROW_BITS // lane_bits
+    words = raw.view(f"u{lane_bits // 8}").reshape(-1, lanes)
     mask = (1 << width) - 1
-    out: list[int] = []
-    bit_pos = 0
-    for _ in range(count):
-        widx = bit_pos >> 6
-        boff = bit_pos & 63
-        val = int(words[widx]) >> boff
-        if boff + width > 64:
-            val |= int(words[widx + 1]) << (64 - boff)
-        out.append(val & mask)
-        bit_pos += width
+    out = np.empty(count, dtype=np.uint64)
+    for idx in range(count):
+        group, at = divmod(idx, BP_GROUP_SIZE)
+        row, lane = divmod(at, lanes)
+        word, shift = divmod(row * width, lane_bits)
+        field = int(words[group * width + word, lane]) >> shift
+        if shift + width > lane_bits:
+            field |= int(words[group * width + word + 1, lane]) << (lane_bits - shift)
+        out[idx] = field & mask
     return out
 
 

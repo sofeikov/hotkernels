@@ -13,9 +13,9 @@ Candidates were built as stand-alone C programs and timed on an Apple M1 Pro (AR
 | Candidate | Decision | Reason |
 |---|---|---|
 | SIMD kernels on plain dictionary codes | **Build** | 4 to 28 times faster than the scalar kernels they replace, in every case but one, with no change of format |
-| A block layout with SIMD code at every width | **Build** | Today only widths 8, 12, 16 and 20 have it. Every other width is slower than the dense array |
+| A block layout with SIMD code at every width | **Build** | Only widths 8, 12, 16 and 20 had it. Every other width was slower than the dense array |
 | Patches on frame of reference (issue 655) | **Build** | One outlier or sentinel no longer sets the width of 1,024 values |
-| First differences above the block's smallest difference | **Build** | Replaces today's differences. It is what issue 656 needs |
+| First differences above the block's smallest difference | **Build** | Replaces differences stored as they are. It is what issue 656 needs |
 | Second differences (issue 656) | Discard | Wider than the row above on every jittered stride, and the slowest to scan |
 | Linear model (issue 657) | Discard | No real column chose it, and its search does not beat `np.searchsorted` on both machines |
 | `int32` and `uint32` (issue 658) | **Build**, narrow widths | The dense array is half as large, so the width at which packing stops paying is lower |
@@ -74,22 +74,43 @@ Blocks stay at 1,024 values with one base and one width `w`. What changes is whe
 
 Example: at `w = 12`, `T` is 16 and `L` is 16. Value 300 of a block is value 44 of group 1, so row 2 and lane 12. Its field starts at bit 24 of that lane, which is bit 8 of word 1, and its last four bits are in word 2.
 
-One row costs one or two shifts, an OR and an AND, the same for all lanes, and rows come out in the order of the array. That order is the difference from FastLanes [[1]](#ref-1). Its layout permutes the values so that differences decode in parallel. Here the order is needed: `argmax` returns the first of equal values, and a mask has one bit for each position. The compiler generates the code for each width from one template. At widths 8, 16 and 32 the bytes are the same as before.
+One row costs one or two shifts, an OR and an AND, the same for all lanes, and rows come out in the order of the array. That order is the difference from FastLanes [[1]](#ref-1). Its layout permutes the values so that differences decode in parallel. Here the order is needed: `argmax` returns the first of equal values, and a mask has one bit for each position. The compiler generates the code for each width up to 32 from one template. Wider fields share one loop whose shifts are set at run time. At widths 8, 16 and 32 the residuals are a plain array of that type.
 
-`sum`, the block maximum and `x > c` run on the row while it is in registers. All other operations unpack a block into a small buffer first.
+Each block also stores its true minimum and maximum. They decide most blocks of a comparison without reading the payload, and they name the block that holds `argmin` or `argmax`, so only that block is read. This costs 16 bytes for 1,024 values.
 
-| 16,000,000 `int64`, ms | ARM64 before | ARM64 new | ARM64 dense | x86-64 before | x86-64 new | x86-64 dense |
+`sum` and `x > c` run on the row while it is in registers. All other operations unpack a block into a small buffer first. `searchsorted` reads single fields and steps 16 searches together. Before, it decoded a whole block for each value.
+
+Through the lazy layer, with the Python call included (`prototypes/lazy/programs/bitpacked_bench.py`):
+
+| 16,000,000 `int64`, ms | ARM64 NumPy | before | new | x86-64 NumPy | before | new |
 |---|---:|---:|---:|---:|---:|---:|
-| sum, `w = 8` | 0.28 | 0.27 | 2.12 | 0.63 | 0.53 | 4.72 |
-| sum, `w = 13` | 14.06 | 0.60 | 2.12 | 10.03 | 1.00 | 4.72 |
-| sum, `w = 20` | 1.41 | 1.03 | 2.12 | 2.35 | 1.53 | 4.72 |
-| `x > c` to a mask, `w = 8` | 0.74 | 0.33 | 2.13 | 0.80 | 0.68 | 4.89 |
-| `x > c` to a mask, `w = 13` | 63.72 | 0.91 | 2.13 | 49.92 | 1.08 | 4.89 |
-| `x > c` to a mask, `w = 20` | 5.33 | 1.53 | 2.13 | 6.32 | 1.65 | 4.89 |
+| sum, `w = 8` | 2.15 | 0.35 | 0.33 | 5.18 | 0.27 | 0.20 |
+| sum, `w = 13` | 2.13 | 13.85 | 0.67 | 5.17 | 9.58 | 0.69 |
+| sum, `w = 16` | 2.13 | 0.60 | 0.60 | 5.17 | 1.24 | 0.87 |
+| sum, `w = 20` | 2.13 | 1.46 | 1.13 | 5.17 | 2.51 | 1.53 |
+| `x > c`, counted, `w = 8` | 2.77 | 0.78 | 0.45 | 6.27 | 0.46 | 0.36 |
+| `x > c`, counted, `w = 13` | 2.76 | 72.11 | 1.01 | 6.31 | 53.25 | 0.83 |
+| `x > c`, counted, `w = 16` | 2.75 | 0.99 | 0.69 | 6.33 | 1.21 | 1.02 |
+| `x > c`, counted, `w = 20` | 2.76 | 5.32 | 1.66 | 6.31 | 5.08 | 1.56 |
+| `argmax`, `w = 8` | 2.61 | 0.05 | 0.04 | 5.91 | 0.05 | 0.02 |
+| `argmax`, `w = 13` | 2.61 | 22.17 | 0.04 | 5.92 | 11.27 | 0.01 |
+| `argmax`, `w = 20` | 2.61 | 1.49 | 0.04 | 5.90 | 3.51 | 0.02 |
+| decode, against a copy, `w = 8` | 2.86 | 2.29 | 2.79 | 13.53 | 7.28 | 7.33 |
+| decode, against a copy, `w = 13` | 2.96 | 14.70 | 3.05 | 13.54 | 10.21 | 8.01 |
+| decode, against a copy, `w = 16` | 2.86 | 2.59 | 2.98 | 13.59 | 7.49 | 7.55 |
+| decode, against a copy, `w = 20` | 2.86 | 3.41 | 3.55 | 13.51 | 8.24 | 8.41 |
+| `clip`, `w = 8` | 3.03 | 5.42 | 5.97 | 16.43 | 18.39 | 17.99 |
+| `clip`, `w = 13` | 3.04 | 17.51 | 6.68 | 16.46 | 21.01 | 19.11 |
+| `clip`, `w = 20` | 3.02 | 7.25 | 6.72 | 16.35 | 18.96 | 19.00 |
+| `searchsorted`, 10,000 values, `w = 8` | 0.40 | 1.99 | 0.62 | 0.21 | 1.75 | 1.21 |
+| `searchsorted`, 10,000 values, `w = 13` | 0.39 | 10.31 | 0.64 | 0.20 | 7.14 | 1.21 |
+| `searchsorted`, 10,000 values, `w = 20` | 0.40 | 3.66 | 0.65 | 0.20 | 3.23 | 1.23 |
 
-Two things get slower. Reading single values at random positions costs 1.1 to 1.7 times what it did at 16 million elements, because a field can lie in two words 32 bytes apart. Decoding to a dense array at widths 8 to 16 costs up to 1.2 times what it did on ARM64.
+`sum` and comparisons now beat the dense array at every width measured, on both machines. What a user must know:
 
-`searchsorted` used to decode a whole block for each value searched. It now reads single fields and steps several searches together. That repairs a slow path: it takes 70 to 160 ns for each value instead of 575 to 1,180. `np.searchsorted` on the dense array takes 50 to 65 ns and stays faster.
+- **Decoding at widths 8 and 16, which had SIMD code before, costs up to 1.2 times what it did on ARM64,** and `clip`, which decodes, up to 1.1 times. Widths that had no SIMD code gain a factor of 2.6 to 5 there.
+- **`clip` and `searchsorted` stay slower than on the dense array.** `clip` writes a dense result, so memory limits it.
+- **Reading single values at random positions** costs 1.1 to 1.7 times what it did in the C prototype, because a field can lie in two words 32 bytes apart. The lazy layer has no such operation today.
 
 ### 3. Patches
 
@@ -118,14 +139,17 @@ Bits for each value, metadata included, for small integers with outliers:
 
 ### 4. Differences above the smallest difference
 
-Today's differences are stored as they are, so a clock that ticks every 1,000,000 ± 5 needs 20 bits, and a block that falls anywhere cannot use them. The new form stores the block's smallest difference once and packs what is left. Parquet does the same [[4]](#ref-4).
+Differences stored as they are need 20 bits for a clock that ticks every 1,000,000 ± 5, and a block that falls anywhere cannot use them. This form stores the block's smallest difference once and packs what is left. Parquet does the same [[4]](#ref-4).
 
 With `x[0]` the first value, `s` the smallest difference and `r[k] = x[k] - x[k-1] - s`:
 
 - **Decode:** `x[k] = x[k-1] + s + r[k]`, modulo 2^64.
-- **Sum:** `n * x[0] + s * n * (n - 1) / 2 + sum((n - k) * r[k])`, modulo 2^64. Nothing is decoded.
+- **Sum:** `n * x[0] + s * n * (n - 1) / 2 + sum((n - k) * r[k])`, modulo 2^64. No running sum over the values is needed.
+- **Comparisons:** a block that its bounds do not decide is decoded as distances from its minimum. These are unsigned numbers in the order of the values, so one comparison without sign serves every input.
 
 All of this wraps as `int64` does, so any input decodes exactly. Differences take patches too. A dropped tick is one patch and not a wider block.
+
+Example: `[100, 110, 121, 130]` is stored as the first value 100, the smallest difference 9 and the residuals `[0, 1, 2, 0]`.
 
 **Why not second differences.** Issue 656 asks for them because the first differences of a clock are large. Subtracting the smallest one removes that cost. When the stride has noise, a second difference adds two noise terms and needs one more bit.
 
@@ -137,9 +161,30 @@ All of this wraps as `int64` does, so any input decodes exactly. Differences tak
 | git commit times | **18.7** | 19.7 | 19.2 |
 | line offsets in CPython's sources | **7.3** | 8.2 | 11.3 |
 
+The sizes come from the prototype. The header that was built is larger, and adds 0.2 bits for each value to the first column.
+
 Gorilla [[5]](#ref-5) stores most timestamps in one bit with second differences. It uses codes of variable length, which a fixed width cannot do, and decodes one value at a time.
 
 **The cost.** Decoding needs a running sum. On ARM64 that makes a comparison slower than on the dense array: 4.2 ms against 2.2 at 16 million elements. The stored minimum and maximum avoid most of it, because on a sorted column nearly every block is decided without decoding.
+
+Through the lazy layer, on sorted data whose differences take `w` bits:
+
+| 16,000,000 `int64`, ms | ARM64 NumPy | before | new | x86-64 NumPy | before | new |
+|---|---:|---:|---:|---:|---:|---:|
+| sum, `w = 8` | 2.14 | 1.98 | 0.90 | 5.16 | 3.13 | 0.45 |
+| sum, `w = 13` | 2.13 | 20.87 | 1.46 | 5.16 | 14.33 | 1.00 |
+| sum, `w = 20` | 2.13 | 6.92 | 2.92 | 5.16 | 4.22 | 2.29 |
+| `x > c`, counted, `w = 8` | 2.75 | 21.75 | 0.10 | 6.31 | 11.77 | 0.21 |
+| `x > c`, counted, `w = 13` | 2.75 | 34.26 | 0.10 | 6.31 | 20.05 | 0.21 |
+| `x > c`, counted, `w = 20` | 2.76 | 22.80 | 0.10 | 6.31 | 13.60 | 0.21 |
+| decode, against a copy, `w = 8` | 2.86 | 10.51 | 7.36 | 13.55 | 8.60 | 7.68 |
+| decode, against a copy, `w = 13` | 2.85 | 22.98 | 7.74 | 13.48 | 16.88 | 7.92 |
+| decode, against a copy, `w = 20` | 2.85 | 11.83 | 7.79 | 13.59 | 10.91 | 8.83 |
+| `searchsorted`, 10,000 values, `w = 8` | 0.41 | 5.55 | 3.68 | 0.20 | 3.87 | 2.78 |
+| `searchsorted`, 10,000 values, `w = 13` | 0.40 | 13.50 | 4.29 | 0.20 | 9.19 | 3.05 |
+| `searchsorted`, 10,000 values, `w = 20` | 0.40 | 6.57 | 4.75 | 0.20 | 5.21 | 3.58 |
+
+The sum of differences is slower than the dense sum on ARM64 from about 20 bits.
 
 ### 5. 32-bit integers
 
@@ -152,7 +197,7 @@ The present encoders look at the first 4,096 values. A header that differs from 
 For each block the encoder takes the smallest of the allowed forms, with two rules:
 
 1. Patches must save at least 5% of the block. A clean block then runs exactly the code it runs today.
-2. Differences must earn their slower scan. A block that never falls may use them for any clear saving, because its bounds decide most comparisons. Any other block uses them only when they halve its size.
+2. Differences must earn their slower scan. A block that never falls uses them when they save two bits for each value, because its bounds decide most comparisons. Any other block uses them only when they halve its size.
 
 The second rule comes from a measurement. On a sine wave, choosing by size alone shrank the column from 14.2 to 8.2 bits and made `x > c` five times slower on ARM64.
 
@@ -211,7 +256,8 @@ It does not belong in this package. hotkernels makes NumPy calls faster, and a f
 
 - The timed code is C compiled with clang at `-O3`, on one thread. On x86-64 it is pinned to one performance core. Other jobs were running on that machine, so differences below 15% there are not evidence.
 - Every result is compared with a scalar or NumPy reference before it is timed.
-- The tables of sections 1 and 2 have 128 MB of other data read before each call, or were repeated that way with the same outcome, so they do not describe a payload that stays in the last-level cache.
+- The table of section 1 has 128 MB of other data read before each call, or was repeated that way with the same outcome, so it does not describe a payload that stays in the last-level cache.
+- The tables of sections 2 and 4 are the best of five calls in a row on the same column. On the x86-64 machine a payload of 16 MB, which is `w = 8`, stays in the last-level cache between the calls, so its first scan is slower than the table says.
 - Sizes in bits are computed for the best choice in each block and include headers and patches.
 - Times through the lazy layer include the Python call and, for a mask, `np.count_nonzero` of it.
 

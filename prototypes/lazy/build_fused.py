@@ -57,8 +57,9 @@ BITMASK_SOURCE, BITMASK_HEADER = C_DIR / "_bitmask.c", C_DIR / "_bitmask.h"
 SYMBOLIC_SOURCE, SYMBOLIC_HEADER = C_DIR / "_symbolic.c", C_DIR / "_symbolic.h"
 # Pure C11/SIMD Dictionary and RLE kernels linked into `_fused`.
 DICT_RLE_SOURCE, DICT_RLE_HEADER = C_DIR / "_dict_rle.c", C_DIR / "_dict_rle.h"
-# Pure C11/SIMD FastLanes-style bitpacked int64 kernels linked into `_fused`.
+# Pure C11/SIMD bit-packed int64 columns linked into `_fused`, and the block layout under them.
 BITPACKED_SOURCE, BITPACKED_HEADER = C_DIR / "_bitpacked.c", C_DIR / "_bitpacked.h"
+BP256_SOURCE, BP256_HEADERS = C_DIR / "_bp256.c", (C_DIR / "_bp256.h", C_DIR / "_bp256_simd.h")
 # Time-boxed ALP lossless float64 spike kernels linked into `_fused` (compiled with `-ffp-contract=off`).
 ALP_SOURCE, ALP_HEADER = C_DIR / "_alp_spike.c", C_DIR / "_alp_spike.h"
 # Where the generated table and the kernels' objects go. Not committed: the name is in `.gitignore`.
@@ -259,6 +260,7 @@ def build(force: bool = False) -> Path:
     sources = [SOURCE, POOL_INCLUDE / "hk_pool.h", MATH_STEPS_HEADER,
                BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
                DICT_RLE_SOURCE, DICT_RLE_HEADER, BITPACKED_SOURCE, BITPACKED_HEADER,
+               BP256_SOURCE, *BP256_HEADERS,
                ALP_SOURCE, ALP_HEADER,
                Path(__file__), TEMPLATES / TABLE_TEMPLATE,
                *(kernel.source for kernel in fused),
@@ -304,9 +306,10 @@ def build(force: bool = False) -> Path:
         dict_rle_obj = BUILD / "_dict_rle.o"
         subprocess.run([CC, "-c", *bm_flags, str(DICT_RLE_SOURCE), "-o", str(dict_rle_obj)], check=True, capture_output=True, text=True)
         objects.append(str(dict_rle_obj))
-        bp_obj = BUILD / "_bitpacked.o"
-        subprocess.run([CC, "-c", *bm_flags, str(BITPACKED_SOURCE), "-o", str(bp_obj)], check=True, capture_output=True, text=True)
-        objects.append(str(bp_obj))
+        for bp_source in (BITPACKED_SOURCE, BP256_SOURCE):
+            bp_obj = BUILD / f"{bp_source.stem}.o"
+            subprocess.run([CC, "-c", *bm_flags, str(bp_source), "-o", str(bp_obj)], check=True, capture_output=True, text=True)
+            objects.append(str(bp_obj))
         alp_obj = BUILD / "_alp_spike.o"
         subprocess.run([CC, "-c", *sym_flags, str(ALP_SOURCE), "-o", str(alp_obj)], check=True, capture_output=True, text=True)
         objects.append(str(alp_obj))

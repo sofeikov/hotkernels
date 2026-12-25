@@ -1,7 +1,8 @@
 """Benchmark SIMD bitpacked int64 (FOR/DELTA) against dense hotkernels and NumPy (issue 597).
 
-Measures `sum`, `argmin`, `argmax`, scalar comparison to `Bitmask`, `clip`, and
-`searchsorted` across widths 8, 12, 16, 20 and sizes 4K, 64K, 1M, 16M.
+Measures `sum`, `argmin`, `argmax`, scalar comparison to `Bitmask`, `clip`,
+`searchsorted` and decoding for blocks of both forms. Decoding is compared with a
+copy of the dense array. Width 13 stands for the widths that are not a multiple of 4.
 
 Run with:
     uv run python -m prototypes.lazy.programs.bitpacked_bench
@@ -30,9 +31,11 @@ TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 TEMPLATE_NAME = "bitpacked_bench.txt"
 # Default benchmark sizes, bit widths, and timing rounds.
 DEFAULT_SIZES: tuple[int, ...] = (4_096, 65_536, 1_000_000, 16_000_000)
-DEFAULT_WIDTHS: tuple[int, ...] = (8, 12, 16, 20)
+DEFAULT_WIDTHS: tuple[int, ...] = (8, 13, 16, 20)
 DEFAULT_ROUNDS = 5
 SEARCH_NEEDLES = 10_000
+# Values in a block of `BitpackedInt`.
+BLOCK = 1024
 RNG_SEED = 597
 
 app = typer.Typer(add_completion=False)
@@ -123,6 +126,11 @@ def _run_suite(sizes: tuple[int, ...], widths: tuple[int, ...], rounds: int) -> 
         for width in widths:
             for_arr = _make_for_data(rng, n, width)
             delta_arr = _make_delta_data(rng, n, width)
+            # Sorted data with the same width in every block.
+            sorted_arr = (for_arr - 1_000_000) + (np.arange(n) // BLOCK << width)
+            sorted_arr = np.sort(sorted_arr, kind="stable")
+            near = sorted_arr[rng.integers(0, n, size=min(SEARCH_NEEDLES, n))]
+            mid_delta = int(delta_arr[n // 2])
             mid_for = int(1_000_000 + (1 << (width - 1)))
             lo_for = int(1_000_000 + (1 << (width - 2)))
             hi_for = int(1_000_000 + (3 << (width - 2)))
@@ -132,6 +140,7 @@ def _run_suite(sizes: tuple[int, ...], widths: tuple[int, ...], rounds: int) -> 
             fuse.enable(bitmasks=True, symbolic=True, compressed_ops=True)
             bp_for = encode_bitpacked_int(for_arr, mode="for", max_bit_width=64)
             bp_delta = encode_bitpacked_int(delta_arr, mode="delta", max_bit_width=64)
+            bp_sorted = encode_bitpacked_int(sorted_arr, mode="for", max_bit_width=64)
             ratio_for = for_arr.nbytes / bp_for._node.value.physical_nbytes
             ratio_delta = delta_arr.nbytes / bp_delta._node.value.physical_nbytes
             fuse.disable()
@@ -156,6 +165,22 @@ def _run_suite(sizes: tuple[int, ...], widths: tuple[int, ...], rounds: int) -> 
                                     lambda a=for_arr, lo=lo_for, hi=hi_for: np.clip(a, lo, hi),
                                     lambda b=bp_for, lo=lo_for, hi=hi_for: _g(lz.clip(b, lo, hi)),
                                     ratio_for, rounds))
+            rows.append(_bench_pair(f"for/decode w={width:<2} n={size_tag}",
+                                    lambda a=for_arr: a.copy(),
+                                    lambda b=bp_for: b._node.value.materialize(),
+                                    ratio_for, rounds))
+            rows.append(_bench_pair(f"for/search w={width:<2} n={size_tag}",
+                                    lambda a=sorted_arr, v=near: np.searchsorted(a, v),
+                                    lambda b=bp_sorted, v=near: _g(lz.searchsorted(b, v)),
+                                    ratio_for, rounds))
+            rows.append(_bench_pair(f"delta/cmp w={width:<2} n={size_tag}",
+                                    lambda a=delta_arr, s=mid_delta: np.count_nonzero(a > s),
+                                    lambda b=bp_delta, s=mid_delta: _g(lz.count_nonzero(b > s)),
+                                    ratio_delta, rounds))
+            rows.append(_bench_pair(f"delta/decode w={width:<2} n={size_tag}",
+                                    lambda a=delta_arr: a.copy(),
+                                    lambda b=bp_delta: b._node.value.materialize(),
+                                    ratio_delta, rounds))
             rows.append(_bench_pair(f"delta/sum w={width:<2} n={size_tag}",
                                     lambda a=delta_arr: np.sum(a),
                                     lambda b=bp_delta: _g(lz.sum(b)),
@@ -169,7 +194,7 @@ def _run_suite(sizes: tuple[int, ...], widths: tuple[int, ...], rounds: int) -> 
 
 def main(
     sizes: str = typer.Option("16000000", help="Comma-separated element counts."),
-    widths: str = typer.Option("8,12,16,20", help="Comma-separated bit widths."),
+    widths: str = typer.Option(",".join(map(str, DEFAULT_WIDTHS)), help="Comma-separated bit widths."),
     rounds: int = typer.Option(DEFAULT_ROUNDS, help="Timed rounds per case (best kept)."),
 ) -> None:
     """Run the bitpacked `int64` benchmark suite and render the report."""
