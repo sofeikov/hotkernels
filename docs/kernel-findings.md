@@ -1424,6 +1424,81 @@ Key findings:
 - **Isolated wheel builds must not import `scipy` from `spec.py`.** `meson.build` runs `generate.py` inside a build environment without `scipy`, so the five SciPy-oracle specs import `scipy.special` inside `oracle(x)`.
 - **Black-Scholes 1M speedup:** on Apple M1 Pro, `sp.erf` pricing drops from `38.51 ms` to `17.52 ms` (**2.20x**) single-threaded and `9.87 ms` (**3.90x**) with `threads=4`.
 
+## Runtime AVX-512 dispatch (`x86-64-v4`)
+
+Built for [issue 637](https://github.com/sofeikov/hotkernels/issues/637) inside the standard Linux `x86-64-v3` wheel (design in [docs/avx512-design.md](avx512-design.md)). Seventeen assembly kernels ship under `x86_64_avx512/`, alongside AVX-512 C paths in `_bitmask.c`, `_bp256_simd.h`, `_bp256.c`, and `_bitpacked.c`.
+
+### Assembly kernels on AMD EPYC 9B45 (Zen 5)
+
+Measured uncontended on GCP `c4d-standard-8` (`AMD EPYC 9B45`, `threads_per_core = 1`, `clang 21.1.8`) with `uv run judge compare <kernel> --arch x86_64_avx512 --against x86_64`:
+
+| Kernel | Tier | Cases passed | Speedup vs AVX2 | 95% CI |
+|---|---|---:|---:|---:|
+| `log_inexact_f64` | `v4` | 35,780 | **2.422x** | `[2.419 – 2.425]` |
+| `compress_u8` | `v4+vbmi2` | 22,379 | **2.357x** | `[2.285 – 2.431]` |
+| `exp_inexact_f64` | `v4` | 35,780 | **1.989x** | `[1.973 – 2.004]` |
+| `atan2_inexact_f64` | `v4` | 88,797 | **1.985x** | `[1.982 – 1.988]` |
+| `cos_inexact_f64` | `v4` | 35,780 | **1.982x** | `[1.981 – 1.984]` |
+| `sin_inexact_f64` | `v4` | 35,780 | **1.972x** | `[1.971 – 1.973]` |
+| `tanh_inexact_f64` | `v4` | 35,780 | **1.946x** | `[1.939 – 1.952]` |
+| `exp_inexact_f32` | `v4` | 35,780 | **1.922x** | `[1.912 – 1.933]` |
+| `log_inexact_f32` | `v4` | 35,780 | **1.814x** | `[1.804 – 1.823]` |
+| `maskfill_f64` | `v4` | 103,706 | **1.441x** | `[1.432 – 1.450]` |
+| `compress_i16` | `v4+vbmi2` | 22,379 | **1.422x** | `[1.372 – 1.475]` |
+| `compress_f32` | `v4` | 50,327 | **1.406x** | `[1.391 – 1.420]` |
+| `compress_f64` | `v4` | 50,327 | **1.250x** | `[1.238 – 1.261]` |
+| `nonzero_bool` | `v4` | 11,003 | **1.237x** | `[1.194 – 1.283]` |
+| `fft_inexact_c64` | `v4` | 4,434 | **1.216x** | `[1.206 – 1.226]` |
+| `fft_inexact_c128` | `v4` | 4,434 | **1.214x** | `[1.209 – 1.219]` |
+| `fft_cols_inexact_c128` | `v4` | 8,087 | **1.153x** | `[1.149 – 1.157]` |
+
+Two mask kernels did not clear the `1.02x` keep margin and were dropped: `where_f64` (`1.017x` `[1.010 – 1.024]`) and `where_f32` (`1.017x` `[1.007 – 1.028]`).
+
+### Bitmask and bitpacked C paths on Zen 5
+
+Median latency in microseconds at `n = 1,048,576` on the same `c4d-standard-8` (`AMD EPYC 9B45`), AVX-512 vs AVX2:
+
+| Operation | AVX2 (us) | AVX-512 (us) | Speedup |
+|---|---:|---:|---:|
+| `bitmask_where_f64_1M` | 3,206.6 | 208.0 | **15.41x** |
+| `bitmask_compress_f32_1M` | 455.3 | 66.7 | **6.83x** |
+| `bitmask_maskfill_scalar_f64_1M` | 336.2 | 71.2 | **4.72x** |
+| `bitmask_compress_f64_1M` | 459.4 | 135.0 | **3.40x** |
+| `bitmask_unpack_1M` | 16.3 | 9.2 | **1.77x** |
+| `bitmask_pack_1M` | 11.6 | 9.2 | **1.26x** |
+| `bp_for16_range_count_1M` | 284.5 | 226.6 | **1.26x** |
+| `bitmask_nonzero_1M` | 86.7 | 75.4 | **1.15x** |
+| `bitmask_cmp_range_f64_1M` | 74.9 | 72.0 | `1.04x` |
+| `bitmask_count_1M` | 2.5 | 2.5 | `1.00x` |
+| `bp_delta16_sum_1M` | 128.3 | 128.3 | `1.00x` |
+| `bp_for16_sum_1M` | 128.4 | 129.1 | `0.99x` |
+| `bitmask_cmp_array_f64_1M` | 144.7 | 156.5 | `0.92x` |
+
+`bp_*_decode_1M` hit an `np.asarray` no-op at `1.2 us`.
+
+### Intel Emerald Rapids (`c4-standard-8`) and Cascade Lake (`n2-standard-4`)
+
+Measured on GCP `c4-standard-8` (`INTEL(R) XEON(R) PLATINUM 8581C`, family `6` model `207` / `0xCF`, 4 physical cores, `8 MiB` L2/core, `260 MiB` L3, `clang 21.1.8`). All 17 shipped kernels passed `judge check --arch x86_64_avx512`, and `delivery check` passed under both `HOTKERNELS_ISA=avx512` and `HOTKERNELS_ISA=avx2` (`781,780` cases, `456,358` kernel took, `0` failed). Representative `judge compare --arch x86_64_avx512 --against x86_64` results:
+
+| Kernel | Tier | Speedup vs AVX2 | 95% CI | Zen 5 for comparison |
+|---|---|---:|---:|---:|
+| `compress_u8` | `v4+vbmi2` | **1.904x** | `[1.834 – 1.976]` | `2.357x` |
+| `sin_inexact_f64` | `v4` | **1.869x** | `[1.865 – 1.873]` | `1.972x` |
+| `log_inexact_f64` | `v4` | **1.570x** | `[1.567 – 1.573]` | `2.422x` |
+| `exp_inexact_f64` | `v4` | **1.314x** | `[1.308 – 1.321]` | `1.989x` |
+| `maskfill_f64` | `v4` | **1.311x** | `[1.284 – 1.338]` | `1.441x` |
+| `compress_f32` | `v4` | **1.266x** | `[1.239 – 1.294]` | `1.406x` |
+| `fft_inexact_c64` | `v4` | **1.081x** | `[1.071 – 1.090]` | `1.216x` |
+| `fft_inexact_c128` | `v4` | `0.937x` | `[0.913 – 0.962]` | `1.214x` |
+
+`fft_inexact_c128` is slower than AVX2 on Emerald Rapids (`0.937x`) despite winning on Zen 5 (`1.214x`).
+
+On legacy Intel Cascade Lake (`n2-standard-4`, `Intel(R) Xeon(R) CPU @ 2.80GHz`, family `6` model `85` / `0x55`, 2 physical cores, no `avx512vbmi2`, `clang 21.1.8`):
+
+- `HOTKERNELS_ISA=auto` kept `hotkernels.report()` on `x86-64-v3 (AVX2)` (`throttled_intel=True`) with the throttling guardrail note.
+- `HOTKERNELS_ISA=avx512` switched to `x86-64-v4 (AVX-512)` without `VBMI2` (`forced_override=True`), keeping `vbmi2` kernels on AVX2.
+- `delivery check` passed under both `HOTKERNELS_ISA=auto` and `HOTKERNELS_ISA=avx512` (`781,780` cases, `456,358` kernel took, `0` failed).
+
 ## What is next
 
 - Re-run every kernel locked after this is merged, record the results and generate the leaderboard.
