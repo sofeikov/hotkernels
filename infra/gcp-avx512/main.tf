@@ -34,11 +34,12 @@ locals {
     }
   }
 
-  selected = local.profiles[var.profile]
+  selected    = local.profiles[var.profile]
+  name_suffix = replace(var.profile, "_", "-")
 }
 
 resource "google_compute_firewall" "ssh" {
-  name    = "hotkernels-avx512-ssh-${var.profile}"
+  name    = "hotkernels-avx512-ssh-${local.name_suffix}"
   network = "default"
 
   allow {
@@ -51,7 +52,7 @@ resource "google_compute_firewall" "ssh" {
 }
 
 resource "google_compute_instance" "bench" {
-  name         = "hotkernels-avx512-${var.profile}"
+  name         = "hotkernels-avx512-${local.name_suffix}"
   machine_type = local.selected.machine_type
   zone         = var.zone
 
