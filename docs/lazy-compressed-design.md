@@ -383,7 +383,7 @@ The numbers of the ALP spike below come from `prototypes/lazy/programs/alp_spike
 - **ARM64:** Apple M1 Pro, Python 3.13.12, NumPy 2.5.5 (`hotkernels`: 112 of 112 hooks).
 - **x86-64:** Intel Core i5-14600KF pinned to one P-core (`taskset -c 0`) for single-core runs and `taskset -c 0-3` for 4-thread ALP runs, Python 3.14.10 (`hotkernels`: 106 of 106 hooks).
 
-### Bitpacked `int64`
+### Bitpacked integers
 
 The timings of the packed blocks are in [compression-models-design.md](compression-models-design.md#2-a-block-layout-with-simd-code-at-every-width), with the layout they belong to.
 

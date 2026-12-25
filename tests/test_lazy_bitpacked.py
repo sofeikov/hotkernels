@@ -501,6 +501,9 @@ def test_default_width_limit_depends_on_the_type() -> None:
     assert encode_bitpacked_int(arr)._node.rep == compressed.RepKind.BITPACKED_INT
     assert encode_bitpacked_int(arr.astype(np.int32))._node.rep == compressed.RepKind.DENSE
     assert encode_bitpacked_int((arr >> 8).astype(np.int32))._node.rep == compressed.RepKind.BITPACKED_INT
+    # A partial tail block padded to 256 slots must not push a clean 16-bit int32 array over the limit.
+    at_limit = np.random.default_rng(6585).integers(0, 1 << 16, size=100_000, dtype=np.int32)
+    assert encode_bitpacked_int(at_limit)._node.rep == compressed.RepKind.BITPACKED_INT
 
 
 def test_array_without_dimensions_stays_dense() -> None:
