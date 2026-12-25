@@ -9202,8 +9202,8 @@ py_prefix_probe_rle(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
 /* Python bindings for the bit-packed int64 columns of `_bitpacked.c`.
  *
  * A column is passed as its buffers in the order of `bp_col`, then its element count:
- * payload, bases, steps, mins, maxs, widths, modes, offsets, n. */
-#define BP_COLUMN_ARGS 9
+ * payload, bases, steps, mins, maxs, widths, modes, offsets, patch_ends, patch_at, patch_values, n. */
+#define BP_COLUMN_ARGS 12
 
 /* The data of a 1-D C-contiguous array of one type and at least `len` elements, or NULL with an
  * exception set. */
@@ -9227,7 +9227,7 @@ bp_parse_column(PyObject *const *args, Py_ssize_t nargs, Py_ssize_t extra, bp_co
         PyErr_Format(PyExc_TypeError, "expected %zd arguments, got %zd", BP_COLUMN_ARGS + extra, nargs);
         return 0;
     }
-    Py_ssize_t n = PyLong_AsSsize_t(args[8]);
+    Py_ssize_t n = PyLong_AsSsize_t(args[BP_COLUMN_ARGS - 1]);
     if (n < 0) {
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "bit-packed column: negative size");
         return 0;
@@ -9241,7 +9241,10 @@ bp_parse_column(PyObject *const *args, Py_ssize_t nargs, Py_ssize_t extra, bp_co
         || !(c->widths = bp_buffer(args[5], NPY_UINT8, nblocks, "widths"))
         || !(c->modes = bp_buffer(args[6], NPY_UINT8, nblocks, "modes"))
         || !(c->offsets = bp_buffer(args[7], NPY_UINT64, nblocks + 1, "offsets"))
-        || !(c->payload = bp_buffer(args[0], NPY_UINT8, c->offsets[nblocks], "payload"))) {
+        || !(c->payload = bp_buffer(args[0], NPY_UINT8, c->offsets[nblocks], "payload"))
+        || !(c->patch_ends = bp_buffer(args[8], NPY_UINT64, nblocks + 1, "patch_ends"))
+        || !(c->patch_at = bp_buffer(args[9], NPY_UINT16, c->patch_ends[nblocks], "patch_at"))
+        || !(c->patch_values = bp_buffer(args[10], NPY_UINT64, c->patch_ends[nblocks], "patch_values"))) {
         return 0;
     }
     return 1;
@@ -9261,32 +9264,35 @@ py_bitpacked_encode_i64(PyObject *module, PyObject *const *args, Py_ssize_t narg
     const int64_t *x = PyArray_DATA(arr);
     size_t n = (size_t)PyArray_SIZE(arr);
     npy_intp nblocks = (npy_intp)((n + BP_BLOCK_SIZE - 1) / BP_BLOCK_SIZE), noffsets = nblocks + 1;
-    /* bases, steps, mins, maxs, widths, modes, offsets */
-    static const int types[7] = {NPY_INT64, NPY_INT64, NPY_INT64, NPY_INT64, NPY_UINT8, NPY_UINT8, NPY_UINT64};
-    PyObject *made[7] = {NULL}, *payload = NULL, *result = NULL;
-    for (int k = 0; k < 7; k++) {
-        made[k] = PyArray_SimpleNew(1, k == 6 ? &noffsets : &nblocks, types[k]);
+    /* In the order of `bp_col`. The payload and the patches are made once their sizes are known. */
+    static const int types[11] = {NPY_UINT8, NPY_INT64, NPY_INT64, NPY_INT64, NPY_INT64, NPY_UINT8, NPY_UINT8,
+                                  NPY_UINT64, NPY_UINT64, NPY_UINT16, NPY_UINT64};
+    PyObject *made[11] = {NULL}, *result = NULL;
+    for (int k = 1; k < 9; k++) {
+        made[k] = PyArray_SimpleNew(1, k >= 7 ? &noffsets : &nblocks, types[k]);
         if (made[k] == NULL) goto done;
     }
 #define BP_MADE(k) PyArray_DATA((PyArrayObject *)made[k])
-    bp_header h = {BP_MADE(0), BP_MADE(1), BP_MADE(2), BP_MADE(3), BP_MADE(4), BP_MADE(5), BP_MADE(6)};
-#undef BP_MADE
+    bp_header h = {BP_MADE(1), BP_MADE(2), BP_MADE(3), BP_MADE(4), BP_MADE(5), BP_MADE(6), BP_MADE(7), BP_MADE(8)};
     int sorted;
     Py_BEGIN_ALLOW_THREADS
     sorted = bp_plan_i64(x, n, mode, &h);
     Py_END_ALLOW_THREADS
-    npy_intp nbytes = (npy_intp)h.offsets[nblocks];
-    payload = PyArray_SimpleNew(1, &nbytes, NPY_UINT8);
-    if (payload == NULL) goto done;
-    bp_col c = {n, NULL, h.bases, h.steps, h.mins, h.maxs, h.widths, h.modes, h.offsets};
+    npy_intp nbytes = (npy_intp)h.offsets[nblocks], npatches = (npy_intp)h.patch_ends[nblocks];
+    static const int late[3] = {0, 9, 10};
+    for (int k = 0; k < 3; k++) {
+        made[late[k]] = PyArray_SimpleNew(1, k == 0 ? &nbytes : &npatches, types[late[k]]);
+        if (made[late[k]] == NULL) goto done;
+    }
+    bp_col c = {n, NULL, h.bases, h.steps, h.mins, h.maxs, h.widths, h.modes, h.offsets, h.patch_ends, NULL, NULL};
     Py_BEGIN_ALLOW_THREADS
-    bp_pack_i64(x, &c, PyArray_DATA((PyArrayObject *)payload));
+    bp_pack_i64(x, &c, BP_MADE(0), BP_MADE(9), BP_MADE(10));
     Py_END_ALLOW_THREADS
-    result = Py_BuildValue("((OOOOOOOO)O)", payload, made[0], made[1], made[2], made[3], made[4], made[5], made[6],
-                           sorted ? Py_True : Py_False);
+#undef BP_MADE
+    result = Py_BuildValue("((OOOOOOOOOOO)O)", made[0], made[1], made[2], made[3], made[4], made[5], made[6], made[7],
+                           made[8], made[9], made[10], sorted ? Py_True : Py_False);
 done:
-    for (int k = 0; k < 7; k++) Py_XDECREF(made[k]);
-    Py_XDECREF(payload);
+    for (int k = 0; k < 11; k++) Py_XDECREF(made[k]);
     return result;
 }
 
@@ -9388,14 +9394,18 @@ py_bitpacked_searchsorted_i64(PyObject *module, PyObject *const *args, Py_ssize_
 }
 
 static PyObject *
-py_bitpacked_probe_width_i64(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+py_bitpacked_probe_bits_i64(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
 {
-    if (nargs != 1 || !PyArray_Check(args[0])) Py_RETURN_NONE;
+    if (nargs != 3 || !PyArray_Check(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "bitpacked_probe_bits_i64(arr, mode, samples) expects (ndarray, int, int)");
+        return NULL;
+    }
     PyArrayObject *arr = (PyArrayObject *)args[0];
+    int mode = (int)PyLong_AsLong(args[1]);
+    size_t samples = PyLong_AsSize_t(args[2]);
+    if (PyErr_Occurred()) return NULL;
     if (!PyArray_IS_C_CONTIGUOUS(arr) || PyArray_TYPE(arr) != NPY_INT64) Py_RETURN_NONE;
-    int mode = 0;
-    unsigned w = bp_probe_width_i64(PyArray_DATA(arr), (size_t)PyArray_SIZE(arr), &mode);
-    return Py_BuildValue("(ii)", (int)w, mode);
+    return PyFloat_FromDouble(bp_probe_bits_i64(PyArray_DATA(arr), (size_t)PyArray_SIZE(arr), mode, samples));
 }
 
 /* Tests only: run the portable code where the vector code would run. Returns the old setting. */
@@ -9623,23 +9633,23 @@ static PyMethodDef methods[] = {
     {"bitpacked_force_portable", (PyCFunction)py_bitpacked_force_portable, METH_O,
      "bitpacked_force_portable(on) -> bool: tests only, run the portable code; returns the old setting"},
     {"bitpacked_encode_i64", (PyCFunction)(void (*)(void))py_bitpacked_encode_i64, METH_FASTCALL,
-     "bitpacked_encode_i64(arr, mode) -> ((payload, bases, steps, mins, maxs, widths, modes, offsets), sorted)"},
+     "bitpacked_encode_i64(arr, mode) -> (column, sorted), column being the buffers of `bp_col` in order"},
     {"bitpacked_decode_i64", (PyCFunction)(void (*)(void))py_bitpacked_decode_i64, METH_FASTCALL,
-     "bitpacked_decode_i64(payload, bases, steps, mins, maxs, widths, modes, offsets, n) -> 1D int64 ndarray"},
+     "bitpacked_decode_i64(*column, n) -> 1D int64 ndarray"},
     {"bitpacked_sum_i64", (PyCFunction)(void (*)(void))py_bitpacked_sum_i64, METH_FASTCALL,
-     "bitpacked_sum_i64(payload, bases, steps, mins, maxs, widths, modes, offsets, n) -> int"},
+     "bitpacked_sum_i64(*column, n) -> int"},
     {"bitpacked_argmin_i64", (PyCFunction)(void (*)(void))py_bitpacked_argmin_i64, METH_FASTCALL,
-     "bitpacked_argmin_i64(payload, bases, steps, mins, maxs, widths, modes, offsets, n) -> int"},
+     "bitpacked_argmin_i64(*column, n) -> int"},
     {"bitpacked_argmax_i64", (PyCFunction)(void (*)(void))py_bitpacked_argmax_i64, METH_FASTCALL,
-     "bitpacked_argmax_i64(payload, bases, steps, mins, maxs, widths, modes, offsets, n) -> int"},
+     "bitpacked_argmax_i64(*column, n) -> int"},
     {"bitpacked_cmp_bitmask_i64", (PyCFunction)(void (*)(void))py_bitpacked_cmp_bitmask_i64, METH_FASTCALL,
-     "bitpacked_cmp_bitmask_i64(payload, bases, steps, mins, maxs, widths, modes, offsets, n, op, scalar) -> uint64 words"},
+     "bitpacked_cmp_bitmask_i64(*column, n, op, scalar) -> uint64 words"},
     {"bitpacked_clip_i64", (PyCFunction)(void (*)(void))py_bitpacked_clip_i64, METH_FASTCALL,
-     "bitpacked_clip_i64(payload, bases, steps, mins, maxs, widths, modes, offsets, n, lo, hi) -> 1D int64 ndarray"},
+     "bitpacked_clip_i64(*column, n, lo, hi) -> 1D int64 ndarray"},
     {"bitpacked_searchsorted_i64", (PyCFunction)(void (*)(void))py_bitpacked_searchsorted_i64, METH_FASTCALL,
-     "bitpacked_searchsorted_i64(payload, bases, steps, mins, maxs, widths, modes, offsets, n, needles, side_right) -> int64 ndarray"},
-    {"bitpacked_probe_width_i64", (PyCFunction)(void (*)(void))py_bitpacked_probe_width_i64, METH_FASTCALL,
-     "bitpacked_probe_width_i64(arr) -> (width, mode)"},
+     "bitpacked_searchsorted_i64(*column, n, needles, side_right) -> int64 ndarray"},
+    {"bitpacked_probe_bits_i64", (PyCFunction)(void (*)(void))py_bitpacked_probe_bits_i64, METH_FASTCALL,
+     "bitpacked_probe_bits_i64(arr, mode, samples) -> bits for each value over that many blocks"},
     {"alp_encode_f64", py_alp_encode_f64, METH_O,
      "alp_encode_f64(arr) -> capsule"},
     {"alp_physical_bytes", py_alp_physical_bytes, METH_O,

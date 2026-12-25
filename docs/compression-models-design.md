@@ -117,25 +117,58 @@ Through the lazy layer, with the Python call included (`prototypes/lazy/programs
 A block may leave out values that do not fit its window. The window is chosen on both sides, because a sentinel such as -1 or `INT64_MIN` is as common as a large outlier.
 
 - The base is the smallest value inside the window. The packed field of a value outside it holds 0.
-- The patch list of a block holds positions (`uint16`) and the exact differences from the base, modulo 2^64.
-- Each block also stores its true minimum and maximum. With patches, the base no longer bounds the block.
+- Every value below the base is outside, also one so far below it that the distance wraps modulo 2^64 to a number that fits the width.
+- The patch list of a block holds positions (`uint16`) and the exact differences from the base (`uint64`, modulo 2^64), so a patch takes 10 bytes whatever its value.
+- The base no longer bounds the block, so the stored minimum and maximum do. They include the values left out.
+- At most one value in eight may be left out, because a scan visits patches one by one.
+
+Example: `[7, 5, -1, 6]` can be stored with base 5, the residuals `[2, 0, 0, 1]` in two bits, and one patch of value -6 at position 2.
+
+The window is found from a sample. In a full block, one value in eight is sorted by its distance from a pivot, the median of nine values, and the distances are counted by bit length on each side. Each pair of a length below and a length above is a window whose cost the counts give. Only lengths that occur in the sample can be the best, so few pairs are tried. A pass over the whole block then makes the best one exact.
 
 The scans run the same code as on a clean block and then apply the list:
 
 - **Sum:** the packed sum plus the sum of the patches. No position is read.
 - **Comparisons:** the packed mask, then one bit rewritten for each patch. The mask is updated by bytes. Updates of whole words wait for each other.
-- **`argmin` and `argmax`:** the stored minimum and maximum name the block. The block is then decoded and searched.
+- **`argmin` and `argmax`:** the stored minimum and maximum name the block. The block is then compared with the extreme, as above.
+- **Decode:** the packed values, then one store for each patch. A patched difference moves every value after it, so its value is added to the rest of the block.
+- **`searchsorted`:** a block with patches is decoded, because its fields cannot be read one at a time.
 
 This is PFOR [[2]](#ref-2), with the exceptions applied after the loop and not tested inside it. The positions are an explicit list. The linked list of the original forces extra exceptions at small widths [[3]](#ref-3).
 
 Bits for each value, metadata included, for small integers with outliers:
 
-| Outliers | none stored apart | 0.1% | 1% | 5% |
+| Outliers | | 0.1% | 1% | 5% |
 |---|---|---:|---:|---:|
-| 99999999 | without patches | 19.0 | 27.1 | 27.1 |
-| | with patches | 7.2 | 7.6 | 9.6 |
-| `INT64_MIN` | without patches | 41.0 | 64.1 | 64.1 |
-| | with patches | 7.2 | 8.0 | 11.2 |
+| 99999999 | without patches | 20.2 | 27.3 | 27.3 |
+| | with patches | 7.5 | 8.2 | 11.4 |
+| `INT64_MIN` | without patches | 44.1 | 64.3 | 64.3 |
+| | with patches | 7.5 | 8.2 | 11.4 |
+
+Times through the lazy layer. The outliers of the 7-bit values are `INT64_MIN`, and those of the clock are steps 60,000 times longer than the others:
+
+| 16,000,000 `int64`, ms | ARM64 NumPy | no patches | patches | x86-64 NumPy | no patches | patches |
+|---|---:|---:|---:|---:|---:|---:|
+| 7-bit values, sum, 0.1% outliers | 2.12 | 3.92 | 0.50 | 4.95 | 3.75 | 0.33 |
+| 7-bit values, sum, 1.0% outliers | 2.12 | 5.78 | 0.57 | 4.94 | 5.47 | 0.40 |
+| 7-bit values, sum, 5.0% outliers | 2.20 | 5.85 | 0.63 | 4.96 | 5.48 | 0.52 |
+| 7-bit values, `x > c` counted, 0.1% outliers | 2.74 | 4.72 | 0.82 | 6.04 | 4.20 | 0.50 |
+| 7-bit values, `x > c` counted, 1.0% outliers | 2.74 | 6.94 | 1.01 | 6.11 | 6.14 | 0.67 |
+| 7-bit values, `x > c` counted, 5.0% outliers | 2.73 | 7.05 | 1.78 | 6.08 | 6.14 | 1.25 |
+| 7-bit values, decode against a copy, 1.0% outliers | 2.81 | 5.82 | 2.91 | 13.34 | 10.26 | 7.75 |
+| clock, sum, 0.1% outliers | 2.12 | 1.29 | 0.81 | 4.92 | 1.61 | 0.56 |
+| clock, sum, 1.0% outliers | 2.12 | 3.03 | 0.87 | 4.94 | 2.97 | 0.62 |
+| clock, sum, 5.0% outliers | 2.12 | 3.04 | 1.31 | 4.95 | 2.99 | 0.80 |
+| clock, decode against a copy, 1.0% outliers | 2.81 | 13.39 | 7.60 | 13.27 | 9.87 | 9.03 |
+| clock, decode against a copy, 5.0% outliers | 2.83 | 13.35 | 14.52 | 13.31 | 9.91 | 14.97 |
+| 7-bit values, encode against a copy, 0.0% outliers | 2.81 | 11.43 | 23.67 | 13.23 | 16.28 | 28.67 |
+| 7-bit values, encode against a copy, 1.0% outliers | 2.81 | 17.34 | 43.25 | 13.34 | 22.23 | 44.53 |
+| 7-bit values, encode against a copy, 5.0% outliers | 2.85 | 17.18 | 48.55 | 13.33 | 22.09 | 49.98 |
+| clock, encode against a copy, 0.0% outliers | 2.83 | 12.38 | 25.77 | 13.31 | 15.97 | 28.32 |
+| clock, encode against a copy, 1.0% outliers | 2.81 | 14.51 | 49.97 | 13.24 | 17.75 | 46.81 |
+| clock, encode against a copy, 5.0% outliers | 2.81 | 14.44 | 55.19 | 13.28 | 17.82 | 52.27 |
+
+At 1% the 7-bit column is 7.8 times smaller than the dense array, where it saved nothing before, and the clock 15 times against 2.4. Encoding takes about twice as long on clean data, and up to four times as long with outliers, because each block is tried with patches in both forms.
 
 ### 4. Differences above the smallest difference
 
@@ -192,11 +225,11 @@ The sum of differences is slower than the dense sum on ARM64 from about 20 bits.
 
 ## Choosing the model for a column
 
-The present encoders look at the first 4,096 values. A header that differs from the rest, or one early outlier, then decides for the whole array. In a model of that rule on 15 test columns, the codecs it chose used 20.1 bits for each value, and the best ones 9.4. Sixteen blocks spread evenly over the array also gave 9.4. BtrBlocks samples in the same way, for the same reason [[6]](#ref-6).
+`encode_bitpacked_int` tries 16 blocks spread evenly over the array and packs it if they need at most `max_bit_width` bits for each value, patches included. It used to look at the first 4,096 values. A header that differs from the rest, or one early outlier, then decided for the whole array. In a model of that rule on 15 test columns, the codecs it chose used 20.1 bits for each value, and the best ones 9.4. Sixteen spread blocks also gave 9.4. BtrBlocks samples in the same way, for the same reason [[6]](#ref-6). `encode_dictionary` and `encode_rle` still look at the first values.
 
 For each block the encoder takes the smallest of the allowed forms, with two rules:
 
-1. Patches must save at least 5% of the block. A clean block then runs exactly the code it runs today.
+1. Patches must save at least 5% of the block. A clean block then has none, and runs the plain code.
 2. Differences must earn their slower scan. A block that never falls uses them when they save two bits for each value, because its bounds decide most comparisons. Any other block uses them only when they halve its size.
 
 The second rule comes from a measurement. On a sine wave, choosing by size alone shrank the column from 14.2 to 8.2 bits and made `x > c` five times slower on ARM64.
@@ -228,7 +261,7 @@ Comparisons do not need that. Decoding never decreases as the integer grows, so 
 | the same with 2% exceptions | 1.3 times | 2.5 times |
 | sum | 0.4 times | 1.5 times |
 
-This passes the gate the prototype failed. It is still not built here, because encoding takes 17 to 33 ms and a comparison saves 1 to 3 ms. It pays only for a column that is compared about ten times. The work is described in an issue. `float32` is discarded: from 18 bits it is slower than dense on ARM64. So is `sum`, which has to restore every value to return NumPy's bits.
+This passes the gate the prototype failed. It is still not built here, because encoding takes 17 to 33 ms and a comparison saves 1 to 3 ms. It pays only for a column that is compared about ten times. The work is described in [issue 662](https://github.com/sofeikov/hotkernels/issues/662). `float32` is discarded: from 18 bits it is slower than dense on ARM64. So is `sum`, which has to restore every value to return NumPy's bits.
 
 ### Cascades and cross-column residuals
 

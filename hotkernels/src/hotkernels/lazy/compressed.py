@@ -690,7 +690,7 @@ _probe_rle_fn: Callable[[np.ndarray, int], int | None] | None = None
 # Optional C/SIMD bitpacked int64 hooks registered by `fuse.enable()`.
 _bp_encode_fn: Callable[[np.ndarray, int], tuple[tuple[np.ndarray, ...], bool]] | None = None
 _bp_decode_fn: Callable[..., np.ndarray] | None = None
-_bp_probe_fn: Callable[[np.ndarray], tuple[int, int] | None] | None = None
+_bp_probe_fn: Callable[[np.ndarray, int, int], float | None] | None = None
 
 
 def set_probe_kernels(
@@ -706,7 +706,7 @@ def set_probe_kernels(
 def set_bitpacked_kernels(
     encode: Callable[[np.ndarray, int], tuple[tuple[np.ndarray, ...], bool]] | None,
     decode: Callable[..., np.ndarray] | None,
-    probe: Callable[[np.ndarray], tuple[int, int] | None] | None,
+    probe: Callable[[np.ndarray, int, int], float | None] | None,
 ) -> None:
     """Register or clear C/SIMD bitpacked int64 encode, decode, and probe hooks.
 
@@ -716,7 +716,8 @@ def set_bitpacked_kernels(
             `BitpackedInt.buffers`, or None.
         decode: Callable mapping those buffers and the element count to a 1D
             `int64` `ndarray`, or None.
-        probe: Callable mapping a 1D `int64` array to `(bit_width, mode)`, or None.
+        probe: Callable mapping `(int64_arr, forced_mode, blocks)` to the bits for each value
+            over that many blocks spread over the array, or None.
     """
     global _bp_encode_fn, _bp_decode_fn, _bp_probe_fn
     _bp_encode_fn = encode
@@ -743,14 +744,19 @@ class BitpackedInt:
 
     `payload[offsets[b]:offsets[b + 1]]` holds the residuals in the layout of
     `_fused/_bp256.h`. `mins` and `maxs` are the block's true extremes.
+
+    A residual that does not fit is packed as 0 and is a patch: entries
+    `patch_ends[b]:patch_ends[b + 1]` of `patch_at` and `patch_values` give the
+    positions in block `b` and the residuals modulo 2**64. In a block with
+    patches, `base` (`step`) is the smallest value (difference) not patched.
     """
 
     BLOCK_SIZE = BP_BLOCK_SIZE
     MODE_FOR = BP_MODE_FOR
     MODE_DELTA = BP_MODE_DELTA
 
-    __slots__ = ("payload", "bases", "steps", "mins", "maxs", "bit_widths", "modes", "offsets", "shape", "size",
-                 "sorted_blocks")
+    __slots__ = ("payload", "bases", "steps", "mins", "maxs", "bit_widths", "modes", "offsets",
+                 "patch_ends", "patch_at", "patch_values", "shape", "size", "sorted_blocks")
 
     # Physical representation tag matching `RepKind.BITPACKED_INT`.
     rep: int = int(RepKind.BITPACKED_INT)
@@ -759,7 +765,7 @@ class BitpackedInt:
 
     def __init__(self, payload: np.ndarray, bases: np.ndarray, steps: np.ndarray, mins: np.ndarray,
                  maxs: np.ndarray, bit_widths: np.ndarray, modes: np.ndarray, offsets: np.ndarray,
-                 shape: tuple[int, ...], size: int | None = None, sorted_blocks: bool = False) -> None:
+                 patch_ends: np.ndarray, patch_at: np.ndarray, patch_values: np.ndarray, shape: tuple[int, ...], size: int | None = None, sorted_blocks: bool = False) -> None:
         """Create a bit-packed `int64` payload from encoded block buffers.
 
         Args:
@@ -771,6 +777,9 @@ class BitpackedInt:
             bit_widths: `uint8` bits of a residual in each block (`0..64`).
             modes: `uint8` form of each block.
             offsets: `uint64` byte offset of each block, and the payload's length after the last.
+            patch_ends: `uint64` number of patches before each block, and their total after the last.
+            patch_at: `uint16` position of each patch in its block, rising within a block.
+            patch_values: `uint64` residual of each patch, modulo 2**64.
             shape: Logical array shape.
             size: Optional cached total element count matching `prod(shape)`.
             sorted_blocks: True when the full array is globally non-decreasing.
@@ -783,6 +792,9 @@ class BitpackedInt:
         self.bit_widths = bit_widths
         self.modes = modes
         self.offsets = offsets
+        self.patch_ends = patch_ends
+        self.patch_at = patch_at
+        self.patch_values = patch_values
         self.shape = tuple(int(dim) for dim in shape)
         self.size = _shape_size(self.shape) if size is None else int(size)
         self.sorted_blocks = bool(sorted_blocks)
@@ -790,7 +802,8 @@ class BitpackedInt:
     @property
     def buffers(self) -> tuple[np.ndarray, ...]:
         """Return the arrays in the order the C kernels take them, which is that of `bp_col`."""
-        return (self.payload, self.bases, self.steps, self.mins, self.maxs, self.bit_widths, self.modes, self.offsets)
+        return (self.payload, self.bases, self.steps, self.mins, self.maxs, self.bit_widths, self.modes, self.offsets,
+                self.patch_ends, self.patch_at, self.patch_values)
 
     @property
     def num_blocks(self) -> int:
@@ -810,6 +823,8 @@ class BitpackedInt:
             count = min(self.BLOCK_SIZE, self.size - start)
             raw = self.payload[int(self.offsets[blk]):int(self.offsets[blk + 1])]
             residuals = _bp_unpack_for_python(raw, count, int(self.bit_widths[blk]))
+            patches = slice(int(self.patch_ends[blk]), int(self.patch_ends[blk + 1]))
+            residuals[self.patch_at[patches]] = self.patch_values[patches]
             values = np.full(count, self.bases[blk], dtype=_I64_DTYPE).view(np.uint64)
             if int(self.modes[blk]) == self.MODE_DELTA:
                 values += np.arange(count, dtype=np.uint64) * self.steps[blk:blk + 1].view(np.uint64)
@@ -831,7 +846,7 @@ class BitpackedInt:
     def __repr__(self) -> str:
         """Return a short diagnostic summary without decoding."""
         return (f"BitpackedInt(shape={self.shape}, blocks={self.num_blocks}, "
-                f"sorted={self.sorted_blocks}, physical_nbytes={self.physical_nbytes})")
+                f"patches={self.patch_at.size}, sorted={self.sorted_blocks}, physical_nbytes={self.physical_nbytes})")
 
 
 # Values in a group: the part of a block that can be decoded alone. Bits of a row, as in `_bp256.h`.

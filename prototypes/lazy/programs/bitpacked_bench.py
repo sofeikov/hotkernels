@@ -3,6 +3,8 @@
 Measures `sum`, `argmin`, `argmax`, scalar comparison to `Bitmask`, `clip`,
 `searchsorted` and decoding for blocks of both forms. Decoding is compared with a
 copy of the dense array. Width 13 stands for the widths that are not a multiple of 4.
+Then it times `sum`, comparison, `argmax`, decoding and encoding of 7-bit values and
+of a clock, with a share of outliers.
 
 Run with:
     uv run python -m prototypes.lazy.programs.bitpacked_bench
@@ -34,6 +36,17 @@ DEFAULT_SIZES: tuple[int, ...] = (4_096, 65_536, 1_000_000, 16_000_000)
 DEFAULT_WIDTHS: tuple[int, ...] = (8, 13, 16, 20)
 DEFAULT_ROUNDS = 5
 SEARCH_NEEDLES = 10_000
+# Outliers: their shares of the data, and the value that stands for a missing one.
+OUTLIER_SHARES: tuple[float, ...] = (0.0, 0.001, 0.01, 0.05)
+MISSING = np.iinfo(np.int64).min
+# The other values lie below this one, and a comparison splits them in the middle.
+SMALL_VALUES = 100
+# The clock, in microseconds: where it starts (in 2025), its tick, the noise on a tick, and the
+# minute that passes where ticks were lost.
+CLOCK_START = 1_750_000_000_000_000
+CLOCK_TICK = 1000
+CLOCK_NOISE = 8
+CLOCK_GAP = 60_000_000
 # Values in a block of `BitpackedInt`.
 BLOCK = 1024
 RNG_SEED = 597
@@ -192,16 +205,56 @@ def _run_suite(sizes: tuple[int, ...], widths: tuple[int, ...], rounds: int) -> 
     return rows
 
 
+def _run_outliers(n: int, rounds: int) -> list[BenchRow]:
+    """Time scans, decoding and encoding of data with a share of outliers.
+
+    Args:
+        n: Element count.
+        rounds: Timed rounds per case.
+
+    Returns:
+        Rows for 7-bit values with a sentinel far below them, and for a clock that loses ticks.
+    """
+    rng = np.random.default_rng(RNG_SEED)
+    lz = get_lazy()
+    rows: list[BenchRow] = []
+    for share in OUTLIER_SHARES:
+        chosen = rng.random(n) < share
+        small = np.where(chosen, MISSING, rng.integers(0, SMALL_VALUES, size=n))
+        ticks = np.where(chosen, CLOCK_GAP, CLOCK_TICK) + rng.integers(0, CLOCK_NOISE, size=n)
+        clock = CLOCK_START + np.cumsum(ticks)
+        for name, arr, limit in (("small", small, SMALL_VALUES // 2), ("clock", clock, int(clock[n // 2]))):
+            fuse.enable(bitmasks=True, symbolic=True, compressed_ops=True)
+            packed = encode_bitpacked_int(arr, max_bit_width=64)
+            ratio = arr.nbytes / packed._node.value.physical_nbytes
+            fuse.disable()
+            tag = f"{name}/{{}} {share:.1%}"
+            rows.append(_bench_pair(tag.format("sum"), lambda a=arr: np.sum(a),
+                                    lambda b=packed: _g(lz.sum(b)), ratio, rounds))
+            rows.append(_bench_pair(tag.format("cmp"), lambda a=arr, s=limit: np.count_nonzero(a > s),
+                                    lambda b=packed, s=limit: _g(lz.count_nonzero(b > s)), ratio, rounds))
+            rows.append(_bench_pair(tag.format("argmax"), lambda a=arr: np.argmax(a),
+                                    lambda b=packed: _g(lz.argmax(b)), ratio, rounds))
+            rows.append(_bench_pair(tag.format("decode"), lambda a=arr: a.copy(),
+                                    lambda b=packed: b._node.value.materialize(), ratio, rounds))
+            rows.append(_bench_pair(tag.format("encode"), lambda a=arr: a.copy(),
+                                    lambda a=arr: encode_bitpacked_int(a, max_bit_width=64), ratio, rounds))
+    return rows
+
+
 def main(
     sizes: str = typer.Option("16000000", help="Comma-separated element counts."),
     widths: str = typer.Option(",".join(map(str, DEFAULT_WIDTHS)), help="Comma-separated bit widths."),
     rounds: int = typer.Option(DEFAULT_ROUNDS, help="Timed rounds per case (best kept)."),
+    outliers: bool = typer.Option(True, help="Also run the cases with outliers, at the largest size."),
 ) -> None:
     """Run the bitpacked `int64` benchmark suite and render the report."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     size_tuple = tuple(int(s.strip()) for s in sizes.split(",") if s.strip())
     width_tuple = tuple(int(w.strip()) for w in widths.split(",") if w.strip())
-    rows = _run_suite(size_tuple, width_tuple, rounds)
+    rows = _run_suite(size_tuple, width_tuple, rounds) if width_tuple else []
+    if outliers:
+        rows += _run_outliers(max(size_tuple), rounds)
     env = Environment(loader=FileSystemLoader(TEMPLATE_DIR), trim_blocks=True, lstrip_blocks=True)
     text = env.get_template(TEMPLATE_NAME).render(
         arch=platform.machine(),
