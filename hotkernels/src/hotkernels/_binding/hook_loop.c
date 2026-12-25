@@ -899,10 +899,10 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
         arctan2_input_clear(args[ARCTAN2_Y], steps[ARCTAN2_Y], out, out_step, n) &&
         arctan2_input_clear(args[ARCTAN2_X], steps[ARCTAN2_X], out, out_step, n)) {
 #if defined(__aarch64__)
-        const arctan2_kernel_fn kernel = hk_inexact ? atan2_inexact_f64 : atan2_f64;
+        const arctan2_kernel_fn kernel = hk_inexact ? hk_fn_atan2_inexact_f64 : hk_fn_atan2_f64;
         const hk_kernel id = hk_inexact ? HK_ATAN2_INEXACT_F64 : HK_ATAN2_F64;
 #else
-        const arctan2_kernel_fn kernel = atan2_inexact_f64;
+        const arctan2_kernel_fn kernel = hk_fn_atan2_inexact_f64;
         const hk_kernel id = HK_ATAN2_INEXACT_F64;
 #endif
         run_binary_f64_math(args, n, steps, kernel);
@@ -1014,14 +1014,14 @@ static void dispatch_unary_inexact_f64(char **args, npy_intp const *dimensions, 
                                    (kernel_id));                                             \
     }
 
-HK_UNARY_INEXACT_LOOP(loop_cos_f64, LOOP_COS_F64, cos_inexact_f64, HK_COS_INEXACT_F64)
-HK_UNARY_INEXACT_LOOP(loop_sin_f64, LOOP_SIN_F64, sin_inexact_f64, HK_SIN_INEXACT_F64)
-HK_UNARY_INEXACT_LOOP(loop_exp_f64, LOOP_EXP_F64, exp_inexact_f64, HK_EXP_INEXACT_F64)
-HK_UNARY_INEXACT_LOOP(loop_cbrt_f64, LOOP_CBRT_F64, cbrt_inexact_f64, HK_CBRT_INEXACT_F64)
-HK_UNARY_INEXACT_LOOP(loop_tanh_f64, LOOP_TANH_F64, tanh_inexact_f64, HK_TANH_INEXACT_F64)
-HK_UNARY_INEXACT_LOOP(loop_log_f64, LOOP_LOG_F64, log_inexact_f64, HK_LOG_INEXACT_F64)
-HK_UNARY_INEXACT_LOOP(loop_log1p_f64, LOOP_LOG1P_F64, log1p_inexact_f64, HK_LOG1P_INEXACT_F64)
-HK_UNARY_INEXACT_LOOP(loop_tan_f64, LOOP_TAN_F64, tan_inexact_f64, HK_TAN_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_cos_f64, LOOP_COS_F64, hk_fn_cos_inexact_f64, HK_COS_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_sin_f64, LOOP_SIN_F64, hk_fn_sin_inexact_f64, HK_SIN_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_exp_f64, LOOP_EXP_F64, hk_fn_exp_inexact_f64, HK_EXP_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_cbrt_f64, LOOP_CBRT_F64, hk_fn_cbrt_inexact_f64, HK_CBRT_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_tanh_f64, LOOP_TANH_F64, hk_fn_tanh_inexact_f64, HK_TANH_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_log_f64, LOOP_LOG_F64, hk_fn_log_inexact_f64, HK_LOG_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_log1p_f64, LOOP_LOG1P_F64, hk_fn_log1p_inexact_f64, HK_LOG1P_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_tan_f64, LOOP_TAN_F64, hk_fn_tan_inexact_f64, HK_TAN_INEXACT_F64)
 
 static void loop_hypot_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
     if (!hk_inexact) {
@@ -1035,7 +1035,7 @@ static void loop_hypot_f64(char **args, npy_intp const *dimensions, npy_intp con
     if (n > 0 && out_step != 0 &&
         arctan2_input_clear(args[BINARY_IN1], steps[BINARY_IN1], out, out_step, n) &&
         arctan2_input_clear(args[BINARY_IN2], steps[BINARY_IN2], out, out_step, n)) {
-        run_binary_f64_math(args, n, steps, hypot_inexact_f64);
+        run_binary_f64_math(args, n, steps, hk_fn_hypot_inexact_f64);
         hk_take(HK_HYPOT_INEXACT_F64);
         return;
     }
@@ -1170,11 +1170,11 @@ static void dispatch_unary_inexact_f32(char **args, npy_intp const *dimensions, 
                                    (kernel_id));                                             \
     }
 
-HK_UNARY_INEXACT_F32_LOOP(loop_cos_f32, LOOP_COS_F32, cos_inexact_f32, HK_COS_INEXACT_F32)
-HK_UNARY_INEXACT_F32_LOOP(loop_sin_f32, LOOP_SIN_F32, sin_inexact_f32, HK_SIN_INEXACT_F32)
-HK_UNARY_INEXACT_F32_LOOP(loop_exp_f32, LOOP_EXP_F32, exp_inexact_f32, HK_EXP_INEXACT_F32)
-HK_UNARY_INEXACT_F32_LOOP(loop_log_f32, LOOP_LOG_F32, log_inexact_f32, HK_LOG_INEXACT_F32)
-HK_UNARY_INEXACT_F32_LOOP(loop_tanh_f32, LOOP_TANH_F32, tanh_inexact_f32, HK_TANH_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_cos_f32, LOOP_COS_F32, hk_fn_cos_inexact_f32, HK_COS_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_sin_f32, LOOP_SIN_F32, hk_fn_sin_inexact_f32, HK_SIN_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_exp_f32, LOOP_EXP_F32, hk_fn_exp_inexact_f32, HK_EXP_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_log_f32, LOOP_LOG_F32, hk_fn_log_inexact_f32, HK_LOG_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_tanh_f32, LOOP_TANH_F32, hk_fn_tanh_inexact_f32, HK_TANH_INEXACT_F32)
 
 static void arctan2_f32_blocks_range(char **args, npy_intp start, npy_intp end, npy_intp const *steps,
                                      arctan2_f32_kernel_fn kernel) {
@@ -1240,14 +1240,14 @@ static void loop_arctan2_f32(char **args, npy_intp const *dimensions, npy_intp c
                                          HK_PAR_MIN_MATH_F32, HK_PAR_CHUNK_MATH_F32);
         if (nt <= 1) {
             if (contiguous)
-                arctan2_inexact_f32((const float *)args[ARCTAN2_Y], (const float *)args[ARCTAN2_X], (float *)out,
-                                    (size_t)n);
+                hk_fn_arctan2_inexact_f32((const float *)args[ARCTAN2_Y], (const float *)args[ARCTAN2_X], (float *)out,
+                                          (size_t)n);
             else
-                arctan2_f32_blocks_range(args, 0, n, steps, arctan2_inexact_f32);
+                arctan2_f32_blocks_range(args, 0, n, steps, hk_fn_arctan2_inexact_f32);
         } else {
             const unsigned int pre_hw = hk_hw_flags_read();
             unsigned int all_hw = 0;
-            binary_f32_par_ctx ctx = {args, steps, (size_t)n, contiguous, arctan2_inexact_f32};
+            binary_f32_par_ctx ctx = {args, steps, (size_t)n, contiguous, hk_fn_arctan2_inexact_f32};
             hk_pool_dispatch_auto(nt, binary_f32_par_job, &ctx, &all_hw);
             hk_hw_flags_raise(pre_hw | all_hw);
         }
@@ -1288,7 +1288,7 @@ static void pow_int_blocks_range(char **args, npy_intp start, npy_intp end, npy_
         const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
         const double *xp = arctan2_gather(x, steps[BINARY_IN1], m, x_block);
         double *op = out_contiguous ? (double *)out : out_block;
-        pow_int_inexact_f64(xp, op, (size_t)m, k);
+        hk_fn_pow_int_inexact_f64(xp, op, (size_t)m, k);
         if (!out_contiguous)
             for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[BINARY_OUT], &out_block[i], sizeof(double));
         x += m * steps[BINARY_IN1];
@@ -1310,7 +1310,7 @@ static void pow_scalar_blocks_range(char **args, npy_intp start, npy_intp end, n
         const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
         const double *xp = arctan2_gather(x, steps[BINARY_IN1], m, x_block);
         double *op = out_contiguous ? (double *)out : out_block;
-        pow_inexact_f64(xp, y_block, op, (size_t)m);
+        hk_fn_pow_inexact_f64(xp, y_block, op, (size_t)m);
         if (!out_contiguous)
             for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[BINARY_OUT], &out_block[i], sizeof(double));
         x += m * steps[BINARY_IN1];
@@ -1333,8 +1333,8 @@ static void pow_int_par_job(int tid, int n_threads, void *opaque) {
     hk_split_range(c->n, 16u, tid, n_threads, &start, &end);
     if (start >= end) return;
     if (c->contiguous)
-        pow_int_inexact_f64((const double *)c->args[BINARY_IN1] + start,
-                            (double *)c->args[BINARY_OUT] + start, end - start, c->k);
+        hk_fn_pow_int_inexact_f64((const double *)c->args[BINARY_IN1] + start,
+                                  (double *)c->args[BINARY_OUT] + start, end - start, c->k);
     else
         pow_int_blocks_range(c->args, (npy_intp)start, (npy_intp)end, c->steps, c->k);
 }
@@ -1389,7 +1389,7 @@ static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp con
                                                      HK_PAR_MIN_MATH_F64, HK_PAR_CHUNK_MATH_F64);
                     if (nt <= 1) {
                         if (contiguous)
-                            pow_int_inexact_f64((const double *)args[BINARY_IN1], (double *)out, (size_t)n, k);
+                            hk_fn_pow_int_inexact_f64((const double *)args[BINARY_IN1], (double *)out, (size_t)n, k);
                         else
                             pow_int_blocks_range(args, 0, n, steps, k);
                     } else {
@@ -1417,7 +1417,7 @@ static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp con
             hk_take(HK_POW_INEXACT_F64);
             return;
         }
-        run_binary_f64_math(args, n, steps, pow_inexact_f64);
+        run_binary_f64_math(args, n, steps, hk_fn_pow_inexact_f64);
         hk_take(HK_POW_INEXACT_F64);
         return;
     }
@@ -1514,12 +1514,12 @@ static void dispatch_scipy_unary_inexact_f32(char **args, npy_intp const *dimens
                                          (kernel), (kernel_id));                             \
     }
 
-HK_SCIPY_UNARY_F64_LOOP(loop_scipy_erf_f64, LOOP_SCIPY_ERF_F64, erf_inexact_f64, HK_ERF_INEXACT_F64)
-HK_SCIPY_UNARY_F64_LOOP(loop_scipy_erfc_f64, LOOP_SCIPY_ERFC_F64, erfc_inexact_f64, HK_ERFC_INEXACT_F64)
-HK_SCIPY_UNARY_F64_LOOP(loop_scipy_expit_f64, LOOP_SCIPY_EXPIT_F64, expit_inexact_f64, HK_EXPIT_INEXACT_F64)
-HK_SCIPY_UNARY_F32_LOOP(loop_scipy_erf_f32, LOOP_SCIPY_ERF_F32, erf_inexact_f32, HK_ERF_INEXACT_F32)
-HK_SCIPY_UNARY_F32_LOOP(loop_scipy_erfc_f32, LOOP_SCIPY_ERFC_F32, erfc_inexact_f32, HK_ERFC_INEXACT_F32)
-HK_SCIPY_UNARY_F32_LOOP(loop_scipy_expit_f32, LOOP_SCIPY_EXPIT_F32, expit_inexact_f32, HK_EXPIT_INEXACT_F32)
+HK_SCIPY_UNARY_F64_LOOP(loop_scipy_erf_f64, LOOP_SCIPY_ERF_F64, hk_fn_erf_inexact_f64, HK_ERF_INEXACT_F64)
+HK_SCIPY_UNARY_F64_LOOP(loop_scipy_erfc_f64, LOOP_SCIPY_ERFC_F64, hk_fn_erfc_inexact_f64, HK_ERFC_INEXACT_F64)
+HK_SCIPY_UNARY_F64_LOOP(loop_scipy_expit_f64, LOOP_SCIPY_EXPIT_F64, hk_fn_expit_inexact_f64, HK_EXPIT_INEXACT_F64)
+HK_SCIPY_UNARY_F32_LOOP(loop_scipy_erf_f32, LOOP_SCIPY_ERF_F32, hk_fn_erf_inexact_f32, HK_ERF_INEXACT_F32)
+HK_SCIPY_UNARY_F32_LOOP(loop_scipy_erfc_f32, LOOP_SCIPY_ERFC_F32, hk_fn_erfc_inexact_f32, HK_ERFC_INEXACT_F32)
+HK_SCIPY_UNARY_F32_LOOP(loop_scipy_expit_f32, LOOP_SCIPY_EXPIT_F32, hk_fn_expit_inexact_f32, HK_EXPIT_INEXACT_F32)
 
 #define LOOP_SCIPY_ERF_F64_WRAPPER loop_scipy_erf_f64
 #define LOOP_SCIPY_ERFC_F64_WRAPPER loop_scipy_erfc_f64

@@ -38,6 +38,7 @@
 #include <arm_neon.h>
 #endif
 
+#include "../_x86_caps.h"
 #include "kernels.h"
 #include "hk_pool.h"
 
