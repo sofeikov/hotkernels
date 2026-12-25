@@ -61,8 +61,16 @@ from .lazy.replay_ir import (
 )
 from .lazy.replay_opt import _optimize_tape, _plan_scratch_arena
 from .lazy.replay_tracer import _CountInt, _TracedArange, _TracedInt, _TracedLen, _TracedRange, _Tracer
+from .lazy.temporal_blocking import (
+    TEMPORAL_STENCIL_TRANSFORM,
+    is_temporal_blocking_enabled,
+    set_temporal_blocking,
+)
 
 log = logging.getLogger(__name__)
+
+# Total number of loops lowered to `OP_TEMPORAL_STENCIL` since the last `clear()`.
+_TEMPORAL_LOOPS_TILED = 0
 
 
 def _build_return_template(
@@ -800,7 +808,7 @@ def _trace_and_compile_attempt(
         opt_ops = _optimize_tape(tracer.ops, tracer.bufs, output_bufs)
         _finalize_loop_ops(opt_ops)
 
-        # Promote rotated or oversized loop scratch buffers to per-call BUF_LARGE_SCRATCH.
+        # Promote rotated, temporal-stencil, or oversized loop scratch buffers to per-call BUF_LARGE_SCRATCH.
         # Never promote BUF_BITMASK (it is 8x smaller and always lives in scratch_arena).
         if has_loops:
             rotated_bufs: set[int] = set()
@@ -808,6 +816,16 @@ def _trace_and_compile_attempt(
                 if op["opcode"] == _replay.OP_ROTATE:
                     rotated_bufs.update(op.get("from_bufs", ()))
                     rotated_bufs.update(op.get("to_bufs", ()))
+                elif op["opcode"] == _replay.OP_TEMPORAL_STENCIL:
+                    ts = op.get("temporal_stencil", {})
+                    for st in ts.get("states", ()):
+                        for key in ("buf_id", "ping_buf_id"):
+                            bid = st.get(key, -1)
+                            if isinstance(bid, int) and bid >= 0:
+                                rotated_bufs.add(bid)
+                    rpb = ts.get("rotate_ping_buf", -1)
+                    if isinstance(rpb, int) and rpb >= 0:
+                        rotated_bufs.add(rpb)
             for bid, b in enumerate(tracer.bufs):
                 if b.kind == _replay.BUF_SCRATCH:
                     nelems = 1
@@ -872,9 +890,18 @@ def _trace_and_compile_attempt(
             "rets": rets,
             "ret_root": ret_root,
         }
+        temporal_count = sum(1 for op in opt_ops if op["opcode"] == _replay.OP_TEMPORAL_STENCIL)
         if not _replay.register_tape(code, spec):
             log.debug("replay register_tape rejected tape for %s", code.co_qualname)
             _replay.reject_code(code, False)
+        elif temporal_count > 0:
+            global _TEMPORAL_LOOPS_TILED
+            _TEMPORAL_LOOPS_TILED += temporal_count
+            transforms = _LOOP_TRANSFORMS.get(code)
+            if transforms is None:
+                _LOOP_TRANSFORMS[code] = [TEMPORAL_STENCIL_TRANSFORM] * temporal_count
+            else:
+                transforms.extend([TEMPORAL_STENCIL_TRANSFORM] * temporal_count)
     except _TraceAbort as exc:
         log.debug("replay compile aborted for %s: %s", code.co_qualname, exc)
         if (not tracer.ops and not view_bufs) or tracer.lazy_inputs:
@@ -926,6 +953,8 @@ def disable() -> None:
 
 def clear() -> None:
     """Clear all compiled tapes and reset replay counters."""
+    global _TEMPORAL_LOOPS_TILED
+    _TEMPORAL_LOOPS_TILED = 0
     _PURITY_CACHE.clear()
     _LOOP_CLASSES.clear()
     _LOOP_CLASSIFICATIONS.clear()
@@ -992,5 +1021,8 @@ def stats() -> dict[str, int]:
             "code_cache_hits": 0,
             "code_cache_entries": 0,
             "globals_rebinds": 0,
+            "temporal_loops_tiled": _TEMPORAL_LOOPS_TILED,
         }
-    return dict(_replay.stats())
+    out = dict(_replay.stats())
+    out["temporal_loops_tiled"] = _TEMPORAL_LOOPS_TILED
+    return out

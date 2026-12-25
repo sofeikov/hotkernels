@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: implemented through Phase 6 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#547](https://github.com/sofeikov/hotkernels/issues/547)). A full polyhedral tiling/skewing scheduler and speculative runtime conflict checking remain optional future backends.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: implemented through Phase 6 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#547](https://github.com/sofeikov/hotkernels/issues/547)). Temporal blocking over affine 2D stencils is now implemented in [lazy-temporal-blocking-design.md](lazy-temporal-blocking-design.md); general polyhedral scheduling and speculative runtime conflict checking remain optional future backends.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -1215,8 +1215,9 @@ by preserving the exact sequential order of every operation:
   constant byte stride per iteration.  Each iteration executes the identical
   sequence of scalar operations and loads/stores, so every output element keeps
   its exact operation sequence; outer loops and their dependence order stay in
-  place.  Multi-axis tiling/skewing/wavefront scheduling is left to a later
-  optional backend once the simple fused scan shows where more is needed.
+  place.  In Phase 5, multi-axis tiling/skewing/wavefront scheduling was left to
+  a later backend; affine 2D outer stencil loops are now handled by
+  [lazy-temporal-blocking-design.md](lazy-temporal-blocking-design.md).
 - **Unknown**: no transformation; stays on the conservative sequential VM or
   fallback.
 
@@ -1313,11 +1314,13 @@ Rejected attempts / deferred directions:
   depend on exact left-to-right floating-point order; pairwise or prefix
   vector forms change bits.  They keep the sequential order and are fused only
   at the scalar-operation/pointer-advance level.
-- **A full polyhedral tiling/skewing/wavefront scheduler** was deferred: the
-  measured stencil inner extents are short (6–32 cells) and the fused scalar
+- **A full polyhedral tiling/skewing/wavefront scheduler** was deferred in Phase 5:
+  the measured stencil inner extents are short (6–32 cells) and the fused scalar
   loop already gives 5–9x over prior replay on large microbenchmarks and
-  ~5x on `seidel_2d` large; a scheduler remains an optional later backend if
-  larger outer-loop extracts need it.
+  ~5x on `seidel_2d` large. Temporal blocking over larger outer 2D affine
+  stencil loops was later added in
+  [lazy-temporal-blocking-design.md](lazy-temporal-blocking-design.md); general
+  polyhedral scheduling remains an optional backend.
 - **Fusing dependent array-op bodies in `syrk`/`local_maxima`** is not
   possible without their capture shapes (dynamic slices, `np.ndindex`/tuple
   ops); they stay on their existing unrolled/fallback paths with no regression.

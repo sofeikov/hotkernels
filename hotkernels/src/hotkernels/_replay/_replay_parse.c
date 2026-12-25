@@ -1,5 +1,7 @@
 /* Errstate tracking, PyDict_Watch registry, tape teardown, and spec parsing. */
 #include "_replay_internal.h"
+#include "_fused_internal.h"
+#include <limits.h>
 
 static PyObject *cached_extobj = NULL;     /* last seen capsule from _extobj_contextvar */
 static unsigned int cached_err_mask = FP_INVALID | FP_DIVBYZERO | FP_OVERFLOW;
@@ -270,6 +272,24 @@ replay_tape_free(Tape *t)
     }
     free(t->fused_progs);
     free(t->rotates);
+    for (int i = 0; i < t->n_temporal_stencils; i++) {
+        TemporalStencilSpec *ts = &t->temporal_stencils[i];
+        Py_XDECREF(ts->exec_tile_cap);
+        Py_XDECREF(ts->get_threads_cap);
+        for (int s = 0; s < ts->n_steps; s++) {
+            TemporalStepSpec *st = &ts->steps[s];
+            Py_XDECREF(st->prog_cap);
+            free(st->operands);
+            free(st->scalar_kinds);
+            free(st->scalar_slots);
+            free(st->scalar_consts);
+            free(st->resolved_numbers);
+        }
+        free(ts->tile_workspace);
+        ts->tile_workspace = NULL;
+        ts->tile_workspace_bytes = 0;
+    }
+    free(t->temporal_stencils);
     for (int i = 0; i < t->n_ops; i++) {
         Py_XDECREF((PyObject *)t->ops[i].ufunc);
         Py_XDECREF(t->ops[i].const_bytes);
@@ -491,6 +511,54 @@ parse_scalar_value(PyObject *obj, int typenum, ScalarVal *out)
     default:
         return -1;
     }
+}
+
+static int
+parse_dict_int(PyObject *d, const char *key, int *out)
+{
+    PyObject *v = PyDict_GetItemString(d, key);
+    if (v == NULL) return -1;
+    long lv = PyLong_AsLong(v);
+    if ((lv == -1 && PyErr_Occurred()) || lv < INT_MIN || lv > INT_MAX) return -1;
+    *out = (int)lv;
+    return 0;
+}
+
+static int
+parse_temporal_operand(const TemporalStencilSpec *ts, PyObject *d,
+                       const char *k_kind, const char *k_idx,
+                       const char *k_dr, const char *k_dc,
+                       TemporalOperandSpec *out)
+{
+    if (parse_dict_int(d, k_kind, &out->kind) < 0 ||
+        parse_dict_int(d, k_idx, &out->idx) < 0 ||
+        parse_dict_int(d, k_dr, &out->dr) < 0 ||
+        parse_dict_int(d, k_dc, &out->dc) < 0) {
+        return -1;
+    }
+    if (out->kind == TOPERAND_STATE_CUR) {
+        int max_idx = (ts->rotate_len > 0) ? (ts->rotate_len - 1) : ts->n_states;
+        if (out->idx < 0 || out->idx >= max_idx) return -1;
+        if (out->dr < -ts->dy_minus || out->dr > ts->dy_plus) return -1;
+        if (out->dc < -ts->dx_minus || out->dc > ts->dx_plus) return -1;
+        if ((npy_intp)ts->int_r0 + (npy_intp)out->dr < 0 ||
+            (npy_intp)ts->int_r1 + (npy_intp)out->dr > (npy_intp)ts->height) return -1;
+        if ((npy_intp)ts->int_c0 + (npy_intp)out->dc < 0 ||
+            (npy_intp)ts->int_c1 + (npy_intp)out->dc > (npy_intp)ts->width) return -1;
+        return 0;
+    }
+    if (out->kind == TOPERAND_SCRATCH_2D) {
+        if (out->idx < 0 || out->idx >= ts->n_scratch_2d) return -1;
+        if (out->dr != 0 || out->dc != 0) return -1;
+        return 0;
+    }
+    if (out->kind == TOPERAND_CONST_2D) {
+        if (out->idx < 0 || out->idx >= ts->n_consts) return -1;
+        if (out->dr < -ts->height || out->dr > ts->height) return -1;
+        if (out->dc < -ts->width || out->dc > ts->width) return -1;
+        return 0;
+    }
+    return -1;
 }
 
 static int
@@ -922,6 +990,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         op->fused_prog_idx = -1;
         op->count_dyn_idx = -1;
         op->rotate_idx = -1;
+        op->temporal_idx = -1;
         op->in_typenums[0] = -1;
         op->in_typenums[1] = -1;
         op->in_typenums[2] = -1;
@@ -1795,6 +1864,532 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                 }
             }
             Py_DECREF(steps);
+            if (PyErr_Occurred()) goto fail;
+        } else if (op->opcode == OP_TEMPORAL_STENCIL) {
+            PyObject *tsd = PyDict_GetItemString(o, "temporal_stencil");
+            if (tsd == NULL || !PyDict_Check(tsd)) goto fail;
+            TemporalStencilSpec *grown = (TemporalStencilSpec *)realloc(
+                t->temporal_stencils,
+                (size_t)(t->n_temporal_stencils + 1) * sizeof(TemporalStencilSpec));
+            if (grown == NULL) goto oom;
+            t->temporal_stencils = grown;
+            TemporalStencilSpec *ts = &t->temporal_stencils[t->n_temporal_stencils];
+            memset(ts, 0, sizeof(*ts));
+            ts->count_dyn_idx = -1;
+            ts->rotate_ping_buf = -1;
+            op->temporal_idx = t->n_temporal_stencils;
+            t->n_temporal_stencils++;
+
+            PyObject *et_cap = PyDict_GetItemString(tsd, "exec_tile_cap");
+            PyObject *gt_cap = PyDict_GetItemString(tsd, "get_threads_cap");
+            if (et_cap == NULL || !PyCapsule_IsValid(et_cap, "hotkernels_fused_exec_tile")) goto fail;
+            if (gt_cap == NULL || !PyCapsule_IsValid(gt_cap, "hotkernels_fused_get_threads")) goto fail;
+            ts->exec_tile_fn = (fused_exec_tile_fn)(uintptr_t)PyCapsule_GetPointer(
+                et_cap, "hotkernels_fused_exec_tile");
+            ts->get_threads_fn = (fused_get_threads_fn)(uintptr_t)PyCapsule_GetPointer(
+                gt_cap, "hotkernels_fused_get_threads");
+            if (ts->exec_tile_fn == NULL || ts->get_threads_fn == NULL) goto fail;
+            ts->exec_tile_cap = Py_NewRef(et_cap);
+            ts->get_threads_cap = Py_NewRef(gt_cap);
+
+            PyObject *cdi = PyDict_GetItemString(tsd, "count_dyn_idx");
+            if (cdi != NULL && cdi != Py_None) {
+                ts->count_dyn_idx = (int)PyLong_AsLong(cdi);
+            } else {
+                ts->count_dyn_idx = op->count_dyn_idx;
+            }
+            if (PyErr_Occurred() || ts->count_dyn_idx < -1 || ts->count_dyn_idx >= t->n_dyn_ints) goto fail;
+            PyObject *n_obj = PyDict_GetItemString(tsd, "n");
+            ts->n = (n_obj != NULL && n_obj != Py_None) ? PyLong_AsSsize_t(n_obj) : op->n;
+            if (PyErr_Occurred() || ts->n < 0) goto fail;
+
+            if (parse_dict_int(tsd, "height", &ts->height) < 0 ||
+                parse_dict_int(tsd, "width", &ts->width) < 0 ||
+                parse_dict_int(tsd, "typenum", &ts->typenum) < 0 ||
+                parse_dict_int(tsd, "int_r0", &ts->int_r0) < 0 ||
+                parse_dict_int(tsd, "int_r1", &ts->int_r1) < 0 ||
+                parse_dict_int(tsd, "int_c0", &ts->int_c0) < 0 ||
+                parse_dict_int(tsd, "int_c1", &ts->int_c1) < 0 ||
+                parse_dict_int(tsd, "dy_minus", &ts->dy_minus) < 0 ||
+                parse_dict_int(tsd, "dy_plus", &ts->dy_plus) < 0 ||
+                parse_dict_int(tsd, "dx_minus", &ts->dx_minus) < 0 ||
+                parse_dict_int(tsd, "dx_plus", &ts->dx_plus) < 0 ||
+                parse_dict_int(tsd, "rotate_len", &ts->rotate_len) < 0 ||
+                parse_dict_int(tsd, "rotate_ping_buf", &ts->rotate_ping_buf) < 0 ||
+                parse_dict_int(tsd, "n_scratch_2d", &ts->n_scratch_2d) < 0) {
+                goto fail;
+            }
+            if (ts->height < 4 || ts->width < 4) goto fail;
+            if (ts->typenum != NPY_DOUBLE && ts->typenum != NPY_FLOAT) goto fail;
+            ts->elem_bytes = (ts->typenum == NPY_FLOAT) ? 4 : 8;
+            if (ts->int_r0 < 0 || ts->int_r0 >= ts->int_r1 || ts->int_r1 > ts->height) goto fail;
+            if (ts->int_c0 < 0 || ts->int_c0 >= ts->int_c1 || ts->int_c1 > ts->width) goto fail;
+            if (ts->dy_minus < 0 || ts->dy_minus > TS_MAX_HALO ||
+                ts->dy_plus < 0 || ts->dy_plus > TS_MAX_HALO ||
+                ts->dx_minus < 0 || ts->dx_minus > TS_MAX_HALO ||
+                ts->dx_plus < 0 || ts->dx_plus > TS_MAX_HALO) {
+                goto fail;
+            }
+            if (ts->dy_minus == 0 && ts->dy_plus == 0 && ts->dx_minus == 0 && ts->dx_plus == 0) goto fail;
+            if (ts->rotate_len != 0 && ts->rotate_len != 2 && ts->rotate_len != 3) goto fail;
+            if (ts->n_scratch_2d < 0 || ts->n_scratch_2d > TS_MAX_SCRATCH_2D) goto fail;
+
+            if (ts->rotate_len == 3) {
+                int rpb = ts->rotate_ping_buf;
+                if (rpb < 0 || rpb >= t->n_bufs) goto fail;
+                const BufSpec *pb = &t->bufs[rpb];
+                if ((pb->kind != BUF_OUTPUT && pb->kind != BUF_LARGE_SCRATCH) ||
+                    pb->typenum != ts->typenum || pb->ndim != 2 ||
+                    pb->dims[0] != ts->height || pb->dims[1] != ts->width ||
+                    !buf_is_c_contiguous(pb)) {
+                    goto fail;
+                }
+            } else if (ts->rotate_ping_buf != -1) {
+                goto fail;
+            }
+
+            PyObject *states_obj = PyDict_GetItemString(tsd, "states");
+            if (states_obj == NULL) goto fail;
+            PyObject *states_seq = PySequence_Fast(states_obj, "states must be a sequence");
+            if (states_seq == NULL) goto fail;
+            Py_ssize_t n_st = PySequence_Fast_GET_SIZE(states_seq);
+            if (n_st < 1 || n_st > TS_MAX_STATES ||
+                (ts->rotate_len > 0 && n_st != ts->rotate_len)) {
+                Py_DECREF(states_seq);
+                goto fail;
+            }
+            ts->n_states = (int)n_st;
+            int seen_bufs[2 * TS_MAX_STATES + 1];
+            int n_seen_bufs = 0;
+            if (ts->rotate_len == 3) {
+                seen_bufs[n_seen_bufs++] = ts->rotate_ping_buf;
+            }
+            for (Py_ssize_t si = 0; si < n_st; si++) {
+                PyObject *sd = PySequence_Fast_GET_ITEM(states_seq, si);
+                if (!PyDict_Check(sd)) {
+                    Py_DECREF(states_seq);
+                    goto fail;
+                }
+                TemporalStateSpec *ss = &ts->states[si];
+                if (parse_dict_int(sd, "buf_id", &ss->buf_id) < 0 ||
+                    parse_dict_int(sd, "ping_buf_id", &ss->ping_buf_id) < 0 ||
+                    parse_dict_int(sd, "seed_borders", &ss->seed_borders) < 0) {
+                    Py_DECREF(states_seq);
+                    goto fail;
+                }
+                ss->seed_borders = ss->seed_borders ? 1 : 0;
+                if (ss->buf_id < 0 || ss->buf_id >= t->n_bufs) {
+                    Py_DECREF(states_seq);
+                    goto fail;
+                }
+                const BufSpec *sb = &t->bufs[ss->buf_id];
+                if (sb->typenum != ts->typenum || sb->ndim != 2 ||
+                    sb->dims[0] != ts->height || sb->dims[1] != ts->width ||
+                    !buf_is_c_contiguous(sb)) {
+                    Py_DECREF(states_seq);
+                    goto fail;
+                }
+                if (ts->rotate_len > 0) {
+                    if ((sb->kind != BUF_OUTPUT && sb->kind != BUF_LARGE_SCRATCH) ||
+                        ss->ping_buf_id != -1) {
+                        Py_DECREF(states_seq);
+                        goto fail;
+                    }
+                } else {
+                    if (sb->kind == BUF_VIEW || sb->kind == BUF_UNUSED || sb->kind == BUF_BITMASK) {
+                        Py_DECREF(states_seq);
+                        goto fail;
+                    }
+                    if (sb->kind == BUF_INPUT && !sb->mutated) {
+                        Py_DECREF(states_seq);
+                        goto fail;
+                    }
+                    if (ss->ping_buf_id < 0 || ss->ping_buf_id >= t->n_bufs) {
+                        Py_DECREF(states_seq);
+                        goto fail;
+                    }
+                    const BufSpec *pbs = &t->bufs[ss->ping_buf_id];
+                    if ((pbs->kind != BUF_LARGE_SCRATCH && pbs->kind != BUF_OUTPUT &&
+                         pbs->kind != BUF_SCRATCH) ||
+                        pbs->typenum != ts->typenum || pbs->ndim != 2 ||
+                        pbs->dims[0] != ts->height || pbs->dims[1] != ts->width ||
+                        !buf_is_c_contiguous(pbs)) {
+                        Py_DECREF(states_seq);
+                        goto fail;
+                    }
+                    for (int bi = 0; bi < n_seen_bufs; bi++) {
+                        if (seen_bufs[bi] == ss->ping_buf_id) {
+                            Py_DECREF(states_seq);
+                            goto fail;
+                        }
+                    }
+                    seen_bufs[n_seen_bufs++] = ss->ping_buf_id;
+                }
+                for (int bi = 0; bi < n_seen_bufs; bi++) {
+                    if (seen_bufs[bi] == ss->buf_id) {
+                        Py_DECREF(states_seq);
+                        goto fail;
+                    }
+                }
+                seen_bufs[n_seen_bufs++] = ss->buf_id;
+            }
+            Py_DECREF(states_seq);
+
+            PyObject *consts_obj = PyDict_GetItemString(tsd, "consts");
+            if (consts_obj == NULL) goto fail;
+            PyObject *consts_seq = PySequence_Fast(consts_obj, "consts must be a sequence");
+            if (consts_seq == NULL) goto fail;
+            Py_ssize_t n_co = PySequence_Fast_GET_SIZE(consts_seq);
+            if (n_co < 0 || n_co > TS_MAX_CONSTS) {
+                Py_DECREF(consts_seq);
+                goto fail;
+            }
+            ts->n_consts = (int)n_co;
+            for (Py_ssize_t ci = 0; ci < n_co; ci++) {
+                PyObject *cd = PySequence_Fast_GET_ITEM(consts_seq, ci);
+                if (!PyDict_Check(cd)) {
+                    Py_DECREF(consts_seq);
+                    goto fail;
+                }
+                TemporalConstSpec *cs = &ts->consts[ci];
+                if (parse_dict_int(cd, "buf_id", &cs->buf_id) < 0 ||
+                    parse_dict_int(cd, "r_off", &cs->r_off) < 0 ||
+                    parse_dict_int(cd, "c_off", &cs->c_off) < 0) {
+                    Py_DECREF(consts_seq);
+                    goto fail;
+                }
+                if (cs->buf_id < 0 || cs->buf_id >= t->n_bufs) {
+                    Py_DECREF(consts_seq);
+                    goto fail;
+                }
+                const BufSpec *cb = &t->bufs[cs->buf_id];
+                if (cb->kind == BUF_UNUSED || cb->kind == BUF_BITMASK ||
+                    cb->typenum != ts->typenum || cb->ndim != 2 ||
+                    cb->strides[1] != (npy_intp)ts->elem_bytes ||
+                    cb->strides[0] < cb->dims[1] * (npy_intp)ts->elem_bytes) {
+                    Py_DECREF(consts_seq);
+                    goto fail;
+                }
+                if (cs->r_off < 0 || cs->c_off < 0 || cb->dims[0] <= 0 || cb->dims[1] <= 0 ||
+                    cs->r_off + cb->dims[0] > ts->height ||
+                    cs->c_off + cb->dims[1] > ts->width) {
+                    Py_DECREF(consts_seq);
+                    goto fail;
+                }
+            }
+            Py_DECREF(consts_seq);
+
+            PyObject *steps_obj = PyDict_GetItemString(tsd, "steps");
+            if (steps_obj == NULL) goto fail;
+            PyObject *steps_seq = PySequence_Fast(steps_obj, "steps must be a sequence");
+            if (steps_seq == NULL) goto fail;
+            Py_ssize_t n_sp = PySequence_Fast_GET_SIZE(steps_seq);
+            if (n_sp < 1 || n_sp > TS_MAX_STEPS) {
+                Py_DECREF(steps_seq);
+                goto fail;
+            }
+            uint8_t state_written[TS_MAX_STATES] = {0};
+            for (Py_ssize_t si = 0; si < n_sp; si++) {
+                PyObject *sd = PySequence_Fast_GET_ITEM(steps_seq, si);
+                if (!PyDict_Check(sd)) {
+                    Py_DECREF(steps_seq);
+                    goto fail;
+                }
+                TemporalStepSpec *st = &ts->steps[ts->n_steps];
+                memset(st, 0, sizeof(*st));
+                ts->n_steps++;
+                if (parse_dict_int(sd, "kind", &st->kind) < 0 ||
+                    parse_dict_int(sd, "out_target_kind", &st->out_target_kind) < 0 ||
+                    parse_dict_int(sd, "out_target_idx", &st->out_target_idx) < 0) {
+                    Py_DECREF(steps_seq);
+                    goto fail;
+                }
+                if (st->out_target_kind == TOUT_STATE) {
+                    if (st->out_target_idx < 0 || st->out_target_idx >= ts->n_states) {
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    if (ts->rotate_len > 0 && st->out_target_idx != ts->rotate_len - 1) {
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    state_written[st->out_target_idx] = 1;
+                } else if (st->out_target_kind == TOUT_SCRATCH_2D) {
+                    if (st->out_target_idx < 0 || st->out_target_idx >= ts->n_scratch_2d) {
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                } else {
+                    Py_DECREF(steps_seq);
+                    goto fail;
+                }
+
+                if (st->kind == TSTEP_FUSED) {
+                    PyObject *pcap = PyDict_GetItemString(sd, "prog_cap");
+                    if (pcap == NULL || !PyCapsule_IsValid(pcap, "hotkernels_fused_program")) {
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    void *cp_ptr = PyCapsule_GetPointer(pcap, "hotkernels_fused_program");
+                    if (cp_ptr == NULL) {
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    const compiled_program *cp = (const compiled_program *)cp_ptr;
+                    if (cp->is_f32 != (ts->typenum == NPY_FLOAT) ||
+                        cp->arrays < 0 || cp->arrays > TS_MAX_OPERANDS ||
+                        cp->numbers_given < 0 || cp->numbers_given > TS_MAX_OPERANDS ||
+                        cp->buffers < 0 || cp->buffers > MOST_BUFFERS) {
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    st->prog_cap = Py_NewRef(pcap);
+                    st->cp_ptr = cp_ptr;
+                    st->cp_buffers = cp->buffers;
+                    if (cp->buffers > ts->max_cp_buffers) {
+                        ts->max_cp_buffers = cp->buffers;
+                    }
+
+                    PyObject *ops_obj = PyDict_GetItemString(sd, "operands");
+                    PyObject *sk_obj = PyDict_GetItemString(sd, "scalar_kinds");
+                    PyObject *ss_obj = PyDict_GetItemString(sd, "scalar_slots");
+                    PyObject *sc_obj = PyDict_GetItemString(sd, "scalar_consts");
+                    if (ops_obj == NULL || sk_obj == NULL || ss_obj == NULL || sc_obj == NULL) {
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    PyObject *opd_seq = PySequence_Fast(ops_obj, "operands must be a sequence");
+                    PyObject *sk_seq = PySequence_Fast(sk_obj, "scalar_kinds must be a sequence");
+                    PyObject *ss_seq = PySequence_Fast(ss_obj, "scalar_slots must be a sequence");
+                    PyObject *sc_seq = PySequence_Fast(sc_obj, "scalar_consts must be a sequence");
+                    if (opd_seq == NULL || sk_seq == NULL || ss_seq == NULL || sc_seq == NULL) {
+                        Py_XDECREF(opd_seq); Py_XDECREF(sk_seq);
+                        Py_XDECREF(ss_seq); Py_XDECREF(sc_seq);
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    Py_ssize_t na = PySequence_Fast_GET_SIZE(opd_seq);
+                    Py_ssize_t ns = PySequence_Fast_GET_SIZE(sk_seq);
+                    if (na != cp->arrays || ns != cp->numbers_given ||
+                        PySequence_Fast_GET_SIZE(ss_seq) != ns ||
+                        PySequence_Fast_GET_SIZE(sc_seq) != ns) {
+                        Py_DECREF(opd_seq); Py_DECREF(sk_seq);
+                        Py_DECREF(ss_seq); Py_DECREF(sc_seq);
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    st->n_operands = (int)na;
+                    st->n_scalars = (int)ns;
+                    st->operands = (TemporalOperandSpec *)calloc(
+                        (size_t)(na ? na : 1), sizeof(TemporalOperandSpec));
+                    st->scalar_kinds = (int *)calloc((size_t)(ns ? ns : 1), sizeof(int));
+                    st->scalar_slots = (int *)calloc((size_t)(ns ? ns : 1), sizeof(int));
+                    st->scalar_consts = (double *)calloc((size_t)(ns ? ns : 1), sizeof(double));
+                    st->resolved_numbers = (double *)calloc((size_t)(ns ? ns : 1), sizeof(double));
+                    if (!st->operands || !st->scalar_kinds || !st->scalar_slots ||
+                        !st->scalar_consts || !st->resolved_numbers) {
+                        Py_DECREF(opd_seq); Py_DECREF(sk_seq);
+                        Py_DECREF(ss_seq); Py_DECREF(sc_seq);
+                        Py_DECREF(steps_seq);
+                        goto oom;
+                    }
+                    for (Py_ssize_t oi = 0; oi < na; oi++) {
+                        PyObject *od = PySequence_Fast_GET_ITEM(opd_seq, oi);
+                        if (!PyDict_Check(od) ||
+                            parse_temporal_operand(ts, od, "kind", "idx", "dr", "dc",
+                                                   &st->operands[oi]) < 0) {
+                            Py_DECREF(opd_seq); Py_DECREF(sk_seq);
+                            Py_DECREF(ss_seq); Py_DECREF(sc_seq);
+                            Py_DECREF(steps_seq);
+                            goto fail;
+                        }
+                        if (st->operands[oi].kind == TOPERAND_CONST_2D) {
+                            const TemporalConstSpec *cs = &ts->consts[st->operands[oi].idx];
+                            const BufSpec *cb = &t->bufs[cs->buf_id];
+                            npy_intp r0 = (npy_intp)ts->int_r0 + (npy_intp)st->operands[oi].dr - (npy_intp)cs->r_off;
+                            npy_intp r1 = (npy_intp)ts->int_r1 + (npy_intp)st->operands[oi].dr - (npy_intp)cs->r_off;
+                            npy_intp c0 = (npy_intp)ts->int_c0 + (npy_intp)st->operands[oi].dc - (npy_intp)cs->c_off;
+                            npy_intp c1 = (npy_intp)ts->int_c1 + (npy_intp)st->operands[oi].dc - (npy_intp)cs->c_off;
+                            if (r0 < 0 || r1 > cb->dims[0] || c0 < 0 || c1 > cb->dims[1]) {
+                                Py_DECREF(opd_seq); Py_DECREF(sk_seq);
+                                Py_DECREF(ss_seq); Py_DECREF(sc_seq);
+                                Py_DECREF(steps_seq);
+                                goto fail;
+                            }
+                        }
+                    }
+                    for (Py_ssize_t sci = 0; sci < ns; sci++) {
+                        int sk = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(sk_seq, sci));
+                        int ss_slot = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(ss_seq, sci));
+                        double sc_val = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(sc_seq, sci));
+                        if (PyErr_Occurred()) {
+                            Py_DECREF(opd_seq); Py_DECREF(sk_seq);
+                            Py_DECREF(ss_seq); Py_DECREF(sc_seq);
+                            Py_DECREF(steps_seq);
+                            goto fail;
+                        }
+                        if (sk == 0) {
+                            /* constant */
+                        } else if (sk == 1) {
+                            if (ss_slot < 0 || ss_slot >= t->n_scalars) {
+                                Py_DECREF(opd_seq); Py_DECREF(sk_seq);
+                                Py_DECREF(ss_seq); Py_DECREF(sc_seq);
+                                Py_DECREF(steps_seq);
+                                goto fail;
+                            }
+                        } else if (sk == 2) {
+                            if (ss_slot < 0 || ss_slot >= t->n_bufs ||
+                                t->bufs[ss_slot].kind == BUF_UNUSED ||
+                                t->bufs[ss_slot].kind == BUF_BITMASK ||
+                                t->bufs[ss_slot].nelems != 1) {
+                                Py_DECREF(opd_seq); Py_DECREF(sk_seq);
+                                Py_DECREF(ss_seq); Py_DECREF(sc_seq);
+                                Py_DECREF(steps_seq);
+                                goto fail;
+                            }
+                        } else {
+                            Py_DECREF(opd_seq); Py_DECREF(sk_seq);
+                            Py_DECREF(ss_seq); Py_DECREF(sc_seq);
+                            Py_DECREF(steps_seq);
+                            goto fail;
+                        }
+                        st->scalar_kinds[sci] = sk;
+                        st->scalar_slots[sci] = ss_slot;
+                        st->scalar_consts[sci] = sc_val;
+                    }
+                    Py_DECREF(opd_seq);
+                    Py_DECREF(sk_seq);
+                    Py_DECREF(ss_seq);
+                    Py_DECREF(sc_seq);
+                } else if (st->kind == TSTEP_COPY_2D) {
+                    if (parse_temporal_operand(ts, sd, "src_kind", "src_idx", "src_dr", "src_dc",
+                                               &st->copy_src) < 0) {
+                        Py_DECREF(steps_seq);
+                        goto fail;
+                    }
+                    if (st->copy_src.kind == TOPERAND_CONST_2D) {
+                        const TemporalConstSpec *cs = &ts->consts[st->copy_src.idx];
+                        const BufSpec *cb = &t->bufs[cs->buf_id];
+                        npy_intp r0 = (npy_intp)ts->int_r0 + (npy_intp)st->copy_src.dr - (npy_intp)cs->r_off;
+                        npy_intp r1 = (npy_intp)ts->int_r1 + (npy_intp)st->copy_src.dr - (npy_intp)cs->r_off;
+                        npy_intp c0 = (npy_intp)ts->int_c0 + (npy_intp)st->copy_src.dc - (npy_intp)cs->c_off;
+                        npy_intp c1 = (npy_intp)ts->int_c1 + (npy_intp)st->copy_src.dc - (npy_intp)cs->c_off;
+                        if (r0 < 0 || r1 > cb->dims[0] || c0 < 0 || c1 > cb->dims[1]) {
+                            Py_DECREF(steps_seq);
+                            goto fail;
+                        }
+                    }
+                } else {
+                    Py_DECREF(steps_seq);
+                    goto fail;
+                }
+            }
+            Py_DECREF(steps_seq);
+            if (ts->rotate_len == 0) {
+                for (int s = 0; s < ts->n_states; s++) {
+                    if (!state_written[s]) goto fail;
+                }
+            } else {
+                if (!state_written[ts->rotate_len - 1]) goto fail;
+            }
+
+            PyObject *bounds_obj = PyDict_GetItemString(tsd, "boundaries");
+            if (bounds_obj == NULL) goto fail;
+            PyObject *bounds_seq = PySequence_Fast(bounds_obj, "boundaries must be a sequence");
+            if (bounds_seq == NULL) goto fail;
+            Py_ssize_t n_bd = PySequence_Fast_GET_SIZE(bounds_seq);
+            if (n_bd < 0 || n_bd > TS_MAX_BOUNDARIES) {
+                Py_DECREF(bounds_seq);
+                goto fail;
+            }
+            ts->n_boundaries = (int)n_bd;
+            for (Py_ssize_t bi = 0; bi < n_bd; bi++) {
+                PyObject *bd = PySequence_Fast_GET_ITEM(bounds_seq, bi);
+                if (!PyDict_Check(bd)) {
+                    Py_DECREF(bounds_seq);
+                    goto fail;
+                }
+                TemporalBoundarySpec *bs = &ts->boundaries[bi];
+                memset(bs, 0, sizeof(*bs));
+                bs->in_scalar0 = -1;
+                if (parse_dict_int(bd, "kind", &bs->kind) < 0 ||
+                    parse_dict_int(bd, "state_idx", &bs->state_idx) < 0 ||
+                    parse_dict_int(bd, "axis", &bs->axis) < 0 ||
+                    parse_dict_int(bd, "lo", &bs->lo) < 0 ||
+                    parse_dict_int(bd, "hi", &bs->hi) < 0) {
+                    Py_DECREF(bounds_seq);
+                    goto fail;
+                }
+                if (bs->state_idx < 0 || bs->state_idx >= ts->n_states) {
+                    Py_DECREF(bounds_seq);
+                    goto fail;
+                }
+                if (ts->rotate_len > 0 && bs->state_idx != ts->rotate_len - 1) {
+                    Py_DECREF(bounds_seq);
+                    goto fail;
+                }
+                int axis_len = (bs->axis == 0) ? ts->height : (bs->axis == 1 ? ts->width : -1);
+                if (axis_len < 0 || bs->lo < 0 || bs->lo >= bs->hi || bs->hi > axis_len) {
+                    Py_DECREF(bounds_seq);
+                    goto fail;
+                }
+                if (bs->kind == TBOUND_FILL) {
+                    PyObject *is0 = PyDict_GetItemString(bd, "in_scalar0");
+                    if (is0 == NULL) {
+                        Py_DECREF(bounds_seq);
+                        goto fail;
+                    }
+                    bs->in_scalar0 = (int)PyLong_AsLong(is0);
+                    if (PyErr_Occurred() || bs->in_scalar0 < -1 || bs->in_scalar0 >= t->n_scalars) {
+                        Py_DECREF(bounds_seq);
+                        goto fail;
+                    }
+                    if (bs->in_scalar0 < 0) {
+                        PyObject *tn_obj = PyDict_GetItemString(bd, "c0_typenum");
+                        if (tn_obj != NULL && tn_obj != Py_None) {
+                            int tn = (int)PyLong_AsLong(tn_obj);
+                            if (PyErr_Occurred() ||
+                                parse_scalar_value(PyDict_GetItemString(bd, "c0v"), tn, &bs->c0v) < 0) {
+                                Py_DECREF(bounds_seq);
+                                goto fail;
+                            }
+                        } else {
+                            PyObject *c0_obj = PyDict_GetItemString(bd, "c0");
+                            if (c0_obj == NULL) {
+                                Py_DECREF(bounds_seq);
+                                goto fail;
+                            }
+                            double dv = PyFloat_AsDouble(c0_obj);
+                            if (PyErr_Occurred()) {
+                                Py_DECREF(bounds_seq);
+                                goto fail;
+                            }
+                            scalar_set_double(&bs->c0v, dv);
+                        }
+                    }
+                } else if (bs->kind == TBOUND_COPY) {
+                    if (parse_dict_int(bd, "src_offset", &bs->src_offset) < 0) {
+                        Py_DECREF(bounds_seq);
+                        goto fail;
+                    }
+                    if (bs->src_offset < 0 || bs->src_offset >= axis_len ||
+                        (bs->src_offset >= bs->lo && bs->src_offset < bs->hi)) {
+                        Py_DECREF(bounds_seq);
+                        goto fail;
+                    }
+                    int dist = (bs->src_offset < bs->lo)
+                        ? (bs->lo - bs->src_offset)
+                        : (bs->src_offset - (bs->hi - 1));
+                    if (dist > 3) {
+                        Py_DECREF(bounds_seq);
+                        goto fail;
+                    }
+                } else {
+                    Py_DECREF(bounds_seq);
+                    goto fail;
+                }
+            }
+            Py_DECREF(bounds_seq);
             if (PyErr_Occurred()) goto fail;
         }
     }
