@@ -521,8 +521,8 @@ BP_INL void bp_prefix_rows(const uint8_t *restrict rows, size_t n, unsigned T, u
         const uint8_t *p = rows + i * (T / 8);
         uint32x4_t a, b;
         if (T == 32) {
-            a = vld1q_u32((const uint32_t *)(const void *)p);
-            b = vld1q_u32((const uint32_t *)(const void *)(p + 16));
+            a = U32(vld1q_u8(p));
+            b = U32(vld1q_u8(p + 16));
         } else {
             uint16x8_t h = T == 8 ? vmovl_u8(vld1_u8(p)) : U16(vld1q_u8(p));
             a = vmovl_u16(vget_low_u16(h));

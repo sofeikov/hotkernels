@@ -95,23 +95,27 @@ bp256_field(const uint8_t *g, unsigned T, unsigned w, unsigned i)
     return (lo >> s | hi << 1 << (T - 1 - s)) & bp256_mask(w);
 }
 
-/* Do `op` on `groups` groups of w-bit residuals, 1 <= w <= 64. */
+/* Do `op` on `groups` groups of w-bit residuals, 1 <= w <= 64. The SIMD fast path runs on up to
+ * one block (4 groups) at a time; larger calls are processed in chunks of 4 groups. */
 void bp256_run(const uint8_t *src, unsigned w, size_t groups, bp_ctx *c, int op);
 
 /* GT or EQ over 64-bit values that are not packed, 256 for each group. */
 void bp256_run_u64(const uint64_t *values, size_t groups, bp_ctx *c, int op);
 
-/* Pack `count` residuals below 2^w into bp256_block_bytes(count, w) bytes. */
+/* Pack `count` residuals below 2^w into bp256_block_bytes(count, w) bytes. The SIMD fast path
+ * runs on up to one block (4 groups) at a time; larger calls are processed in chunks of 4 groups. */
 void bp256_pack(const uint64_t *residuals, size_t count, unsigned w, uint8_t *dst);
 
 /* Unpack a block to rows of its lane type, for the two functions below. `rows` has room for
  * BP256_ROWS_BYTES. Accepts w = 0. */
 void bp256_unpack(const uint8_t *src, unsigned w, size_t groups, uint8_t *rows);
 
-/* With N = 256 * groups: the sum of (N - k) * r_k, and in *plain the sum of r_k, modulo 2^64. */
+/* With N = 256 * groups: the sum of (N - k) * r_k, and in *plain the sum of r_k, modulo 2^64.
+ * The SIMD fast path handles up to one block (4 groups); larger calls fall back to scalar. */
 uint64_t bp256_weighted_sum(const uint8_t *rows, unsigned w, size_t groups, uint64_t *plain);
 
-/* out[k] = base + step * k + (r_0 + ... + r_k), modulo 2^64, for 256 * groups values. */
+/* out[k] = base + step * k + (r_0 + ... + r_k), modulo 2^64, for 256 * groups values.
+ * The SIMD fast path handles up to one block (4 groups) with w <= 22; larger calls fall back to scalar. */
 void bp256_prefix(const uint8_t *rows, unsigned w, size_t groups, uint64_t base, uint64_t step, int64_t *out);
 
 /* Whether the AVX2 or NEON code runs. */

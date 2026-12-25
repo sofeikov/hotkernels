@@ -5036,7 +5036,7 @@ def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
         side_right = 1 if side == "right" else 0
         raw_needles = vals[1]
         is_scalar = False
-        if isinstance(raw_needles, (int, np.integer)) and not isinstance(raw_needles, bool):
+        if isinstance(raw_needles, (int, np.integer)) and not isinstance(raw_needles, (bool, np.uint64)):
             iv = int(raw_needles)
             if not (_BM_I64_MIN <= iv <= _BM_I64_MAX):
                 return False

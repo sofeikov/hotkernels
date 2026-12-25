@@ -105,7 +105,7 @@ static BP_TGT void wide_run(const uint8_t *s, unsigned w, size_t g, bp_ctx *c, i
     }
 }
 
-static void simd_run(const uint8_t *s, unsigned w, size_t g, bp_ctx *c, int op)
+static void simd_run_block(const uint8_t *s, unsigned w, size_t g, bp_ctx *c, int op)
 {
     if (w > 32) { wide_run(s, w, g, c, op); return; }
     switch (op) {
@@ -122,6 +122,24 @@ static void simd_run(const uint8_t *s, unsigned w, size_t g, bp_ctx *c, int op)
     }
     if (op == BP_EQ) (w <= 8 ? eq_r8 : w <= 16 ? eq_r16 : eq_r32)(s, g, c);
     else (w <= 8 ? dec_r8 : w <= 16 ? dec_r16 : dec_r32)(s, g, c);
+}
+
+static void simd_run(const uint8_t *s, unsigned w, size_t g, bp_ctx *c, int op)
+{
+    if (g <= 4) { simd_run_block(s, w, g, c, op); return; }
+    unsigned T = bp256_lane_bits(w);
+    bp_ctx part = *c;
+    uint64_t total = 0;
+    for (size_t done = 0; done < g; ) {
+        size_t take = g - done < 4 ? g - done : 4;
+        simd_run_block(s + done * 32 * (size_t)w, w, take, &part, op);
+        total += part.result;
+        if (op == BP_GT || op == BP_EQ) part.words += take * 4;
+        if (op == BP_DEC64) part.out += take * BP256_GROUP;
+        if (op == BP_UNPACK) part.raw += take * 32 * (size_t)T;
+        done += take;
+    }
+    c->result = total;
 }
 
 /* Packing takes the width at run time: one loop per lane type is fast enough, because encoding
@@ -215,7 +233,11 @@ void bp256_pack(const uint64_t *residuals, size_t count, unsigned w, uint8_t *ds
 {
     size_t whole = count / BP256_GROUP;
     if (w == 0) return;
-    if (whole) pack_groups_of(residuals, whole, w, dst);
+    for (size_t done = 0; done < whole; ) {
+        size_t take = whole - done < 4 ? whole - done : 4;
+        pack_groups_of(residuals + done * BP256_GROUP, take, w, dst + done * 32 * (size_t)w);
+        done += take;
+    }
     if (count % BP256_GROUP) {
         uint64_t t[BP256_GROUP] = { 0 };
         memcpy(t, residuals + whole * BP256_GROUP, count % BP256_GROUP * 8);
@@ -233,7 +255,7 @@ void bp256_unpack(const uint8_t *src, unsigned w, size_t groups, uint8_t *rows)
 uint64_t bp256_weighted_sum(const uint8_t *rows, unsigned w, size_t groups, uint64_t *plain)
 {
 #if BP_HAVE_SIMD
-    if (bp256_have_simd()) return simd_weighted(rows, w, groups, plain);
+    if (groups <= 4 && bp256_have_simd()) return simd_weighted(rows, w, groups, plain);
 #endif
     unsigned T = bp256_lane_bits(w);
     size_t n = groups * BP256_GROUP;
@@ -251,7 +273,7 @@ void bp256_prefix(const uint8_t *rows, unsigned w, size_t groups, uint64_t base,
 {
 #if BP_HAVE_SIMD
     /* 1,024 residuals of 22 bits add up to less than 2^32. */
-    if (w <= 22 && bp256_have_simd()) { simd_prefix(rows, w, groups, base, step, out); return; }
+    if (groups <= 4 && w <= 22 && bp256_have_simd()) { simd_prefix(rows, w, groups, base, step, out); return; }
 #endif
     unsigned T = bp256_lane_bits(w);
     uint64_t at = base;

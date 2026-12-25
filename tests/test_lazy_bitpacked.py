@@ -263,6 +263,26 @@ def test_buffers_are_checked() -> None:
                 fuse._fused.bitpacked_sum_i64(*good[:position], bad, *good[position + 1:])
     with pytest.raises(TypeError):
         fuse._fused.bitpacked_sum_i64(*good[:-1])
+    with pytest.raises(ValueError, match="bit-packed column"):
+        fuse._fused.bitpacked_sum_i64(*good[:1], good[1].astype(">i8"), *good[2:])
+    bad_offsets = good[7].copy()
+    bad_offsets[-1] = np.uint64(1 << 63)
+    with pytest.raises(ValueError, match="bit-packed column"):
+        fuse._fused.bitpacked_sum_i64(*good[:7], bad_offsets, *good[8:])
+    for bad_op in (-1, 6):
+        with pytest.raises(ValueError, match="bit-packed column"):
+            fuse._fused.bitpacked_cmp_bitmask_i64(*good, bad_op, 0)
+    with pytest.raises(ValueError, match="bit-packed column"):
+        fuse._fused.bitpacked_clip_i64(*good, 10, 5)
+
+
+def test_searchsorted_uint64_scalar_matches_numpy() -> None:
+    """`searchsorted` with a `uint64` scalar needle falls back to NumPy's float64 promotion."""
+    arr = np.array([2**53, 2**53 + 1], dtype=np.int64)
+    bp = encode_bitpacked_int(arr, mode="for", max_bit_width=64)
+    needle = np.uint64(2**53)
+    for side in ("left", "right"):
+        assert int(_g(get_lazy().searchsorted(bp, needle, side=side))) == int(np.searchsorted(arr, needle, side=side))
 
 
 def test_high_bit_width_fallback() -> None:

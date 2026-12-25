@@ -9208,10 +9208,11 @@ py_prefix_probe_rle(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
 /* The data of a 1-D C-contiguous array of one type and at least `len` elements, or NULL with an
  * exception set. */
 static void *
-bp_buffer(PyObject *obj, int type, npy_intp len, const char *name)
+bp_buffer(PyObject *obj, int type, size_t len, const char *name)
 {
     if (!PyArray_Check(obj) || PyArray_TYPE((PyArrayObject *)obj) != type
-        || !PyArray_IS_C_CONTIGUOUS((PyArrayObject *)obj) || PyArray_SIZE((PyArrayObject *)obj) < len) {
+        || !PyArray_IS_C_CONTIGUOUS((PyArrayObject *)obj) || !PyArray_ISBEHAVED_RO((PyArrayObject *)obj)
+        || (size_t)PyArray_SIZE((PyArrayObject *)obj) < len) {
         PyErr_Format(PyExc_ValueError, "bit-packed column: bad `%s` buffer", name);
         return NULL;
     }
@@ -9231,7 +9232,7 @@ bp_parse_column(PyObject *const *args, Py_ssize_t nargs, Py_ssize_t extra, bp_co
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "bit-packed column: negative size");
         return 0;
     }
-    npy_intp nblocks = (n + BP_BLOCK_SIZE - 1) / BP_BLOCK_SIZE;
+    size_t nblocks = ((size_t)n + BP_BLOCK_SIZE - 1) / BP_BLOCK_SIZE;
     c->n = (size_t)n;
     if (!(c->bases = bp_buffer(args[1], NPY_INT64, nblocks, "bases"))
         || !(c->steps = bp_buffer(args[2], NPY_INT64, nblocks, "steps"))
@@ -9240,7 +9241,7 @@ bp_parse_column(PyObject *const *args, Py_ssize_t nargs, Py_ssize_t extra, bp_co
         || !(c->widths = bp_buffer(args[5], NPY_UINT8, nblocks, "widths"))
         || !(c->modes = bp_buffer(args[6], NPY_UINT8, nblocks, "modes"))
         || !(c->offsets = bp_buffer(args[7], NPY_UINT64, nblocks + 1, "offsets"))
-        || !(c->payload = bp_buffer(args[0], NPY_UINT8, (npy_intp)c->offsets[nblocks], "payload"))) {
+        || !(c->payload = bp_buffer(args[0], NPY_UINT8, c->offsets[nblocks], "payload"))) {
         return 0;
     }
     return 1;
@@ -9332,6 +9333,10 @@ py_bitpacked_cmp_bitmask_i64(PyObject *module, PyObject *const *args, Py_ssize_t
     int op = (int)PyLong_AsLong(args[BP_COLUMN_ARGS]);
     long long scalar = PyLong_AsLongLong(args[BP_COLUMN_ARGS + 1]);
     if (PyErr_Occurred()) return NULL;
+    if (op < 0 || op > 5) {
+        PyErr_SetString(PyExc_ValueError, "bit-packed column: bad comparison op");
+        return NULL;
+    }
     npy_intp nwords = (npy_intp)((c.n + 63) / 64);
     PyArrayObject *words = (PyArrayObject *)PyArray_SimpleNew(1, &nwords, NPY_UINT64);
     if (words == NULL) return NULL;
@@ -9349,6 +9354,10 @@ py_bitpacked_clip_i64(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
     long long lo = PyLong_AsLongLong(args[BP_COLUMN_ARGS]);
     long long hi = PyLong_AsLongLong(args[BP_COLUMN_ARGS + 1]);
     if (PyErr_Occurred()) return NULL;
+    if (lo > hi) {
+        PyErr_SetString(PyExc_ValueError, "bit-packed column: lo > hi");
+        return NULL;
+    }
     npy_intp n = (npy_intp)c.n;
     PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &n, NPY_INT64);
     if (out == NULL) return NULL;
@@ -9366,7 +9375,8 @@ py_bitpacked_searchsorted_i64(PyObject *module, PyObject *const *args, Py_ssize_
     PyArrayObject *needles = (PyArrayObject *)args[BP_COLUMN_ARGS];
     int side_right = (int)PyLong_AsLong(args[BP_COLUMN_ARGS + 1]);
     if (PyErr_Occurred()) return NULL;
-    if (!PyArray_Check(needles) || PyArray_TYPE(needles) != NPY_INT64 || !PyArray_IS_C_CONTIGUOUS(needles)) {
+    if (!PyArray_Check(needles) || PyArray_TYPE(needles) != NPY_INT64
+        || !PyArray_IS_C_CONTIGUOUS(needles) || !PyArray_ISBEHAVED_RO(needles)) {
         Py_RETURN_NONE;
     }
     PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(PyArray_NDIM(needles), PyArray_DIMS(needles), NPY_INT64);
