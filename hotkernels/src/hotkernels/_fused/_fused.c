@@ -9969,7 +9969,9 @@ PyMODINIT_FUNC
 PyInit__fused(void)
 {
     import_array();
+#ifdef HK_HAS_FUSED_DISPATCH
     hk_fused_init_dispatch();
+#endif
 #if !defined(_WIN32)
     long page = sysconf(_SC_PAGESIZE);
     if (page > 0) {

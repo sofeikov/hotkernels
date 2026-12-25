@@ -27,6 +27,7 @@ static{% if not avx512_updates %} const{% endif %} fused_kernel KERNELS[] = {
 };
 
 #define KERNEL_COUNT {{ kernels|length }}
+#define HK_HAS_FUSED_DISPATCH 1
 
 static inline void
 hk_fused_init_dispatch(void)
