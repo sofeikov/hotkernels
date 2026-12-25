@@ -452,12 +452,60 @@ jobs:
           uv run --no-sync python - <<'PY'
           import json
           import os
+          import re
           import subprocess
           import tempfile
           from pathlib import Path
 
           from judge.check import build_all
           from judge.cli import FIXTURES, KERNELS
+
+          V4_FEATURES = ("avx512f", "avx512cd", "avx512bw", "avx512dq", "avx512vl")
+
+
+          def qemu_supports_v4() -> tuple[bool, str]:
+              """Check whether `qemu-x86_64 -cpu max` exposes and executes `x86-64-v4`."""
+              info = subprocess.run(
+                  ["qemu-x86_64", "-cpu", "max", ".venv/bin/python", "-c", "pass"],
+                  capture_output=True, text=True, check=False,
+              )
+              if info.returncode != 0:
+                  return False, f"qemu probe failed (rc={info.returncode}): {info.stderr.strip()}"
+              missing = sorted({
+                  feat for line in info.stderr.splitlines()
+                  if "TCG doesn't support requested feature:" in line
+                  for feat in V4_FEATURES
+                  if re.search(rf"\.{feat}\b", line)
+              })
+              if missing:
+                  return False, f"TCG lacks x86-64-v4 feature(s): {', '.join(missing)}"
+              with tempfile.TemporaryDirectory() as tmp:
+                  src = Path(tmp) / "probe.s"
+                  exe = Path(tmp) / "probe"
+                  src.write_text(
+                      ".intel_syntax noprefix\n"
+                      ".text\n"
+                      ".globl main\n"
+                      "main:\n"
+                      "    vpternlogd zmm0, zmm0, zmm0, 0xFF\n"
+                      "    vzeroupper\n"
+                      "    xor eax, eax\n"
+                      "    ret\n"
+                      '.section .note.GNU-stack,"",@progbits\n'
+                  )
+                  build = subprocess.run(["clang", str(src), "-o", str(exe)], capture_output=True, text=True, check=False)
+                  if build.returncode != 0:
+                      return False, f"probe build failed: {build.stderr.strip()}"
+                  run = subprocess.run(["qemu-x86_64", "-cpu", "max", str(exe)], capture_output=True, text=True, check=False)
+                  if run.returncode != 0:
+                      return False, f"probe crashed/exited with rc={run.returncode}"
+              return True, "ok"
+
+
+          supported, reason = qemu_supports_v4()
+          if not supported:
+              print(f"SKIP QEMU AVX-512 kernel runtime checks: {reason} (covered on native AVX-512 hardware)")
+              raise SystemExit(0)
 
           targets = [FIXTURES / "argmax_f32"]
           for asm in sorted(KERNELS.glob("*/x86_64_avx512/kernel.s")):
