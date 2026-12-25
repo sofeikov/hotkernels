@@ -701,6 +701,46 @@ def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int | N
     return wrap_compressed(bp, "encode_bitpacked_int", strict=strict, exposed=False)
 
 
+def encode_decimal(arr: Any, *, max_bit_width: float | None = None,
+                   probe_size: int = 16_384, strict: bool = False) -> "LazyArray":
+    """Pack a decimal `float64` array in blocks of 1,024 values for comparisons without decoding.
+
+    Values are stored as scaled integers and a power of ten, using `_bp256` bit
+    packing. Values that do not round-trip bit-for-bit (`-0.0`, NaNs with
+    payloads, infinities, subnormals, non-decimals) and outliers are kept apart
+    with their exact IEEE-754 bits. A sample of blocks spread over the array is
+    tried first. Returns a dense `LazyArray` when the dtype is not native
+    `float64`, the array is empty or 0-D, the C encoder is unavailable, or the
+    encoded representation is not smaller than dense or exceeds `max_bit_width`.
+
+    Args:
+        arr: Input array-like `float64` data.
+        max_bit_width: Maximum estimated bits per value (exceptions included)
+            for which the array is packed. None uses `compressed.DEC_MAX_BITS`.
+        probe_size: Number of values in the sample.
+        strict: Forwarded to the returned `LazyArray`.
+
+    Returns:
+        A `LazyArray` backed by `DecimalFloat`, or a dense `LazyArray` on fallback.
+    """
+    dense = np.require(arr, requirements=("C_CONTIGUOUS", "ALIGNED", "ENSUREARRAY"))
+    if (dense.dtype != compressed._F64_DTYPE or dense.size == 0 or dense.ndim == 0
+            or compressed._dec_encode_fn is None or compressed._dec_probe_fn is None):
+        return wrap(dense, "encode_decimal", strict=strict, owned=False)
+    flat = dense.ravel()
+    limit = compressed.DEC_MAX_BITS if max_bit_width is None else float(max_bit_width)
+    samples = -(-min(int(probe_size), flat.size) // compressed.DEC_BLOCK_SIZE)
+    if samples > 0 and limit < 64.0:
+        bits = compressed._dec_probe_fn(flat, samples)
+        if bits is not None and bits > limit:
+            return wrap(dense, "encode_decimal", strict=strict, owned=False)
+    buffers = compressed._dec_encode_fn(flat, max(samples, 1))
+    dec = compressed.DecimalFloat(*buffers, dense.shape, dense.size)
+    if dec.physical_nbytes >= dense.nbytes:
+        return wrap(dense, "encode_decimal", strict=strict, owned=False)
+    return wrap_compressed(dec, "encode_decimal", strict=strict, exposed=False)
+
+
 def gather(*arrays: Any) -> tuple:
     """Compute several lazy arrays in one walk of the graph.
 

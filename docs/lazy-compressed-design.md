@@ -398,7 +398,9 @@ All four datasets round-trip bit-exactly (`roundtrip_bit_exact=True`), including
 | `sensor_3dec_0exc` | 2.06x | 192.7 | 0.16x / 0.07x / 0.03x | 0.54x / 0.36x / 0.11x | 139.1 | 0.32x / 0.20x / 0.08x | 0.70x / 0.47x / 0.21x |
 | `sensor_3dec_2exc` | 1.97x | 208.3 | 0.16x / 0.07x / 0.03x | 0.54x / 0.23x / 0.14x | 140.5 | 0.32x / 0.20x / 0.07x | 0.70x / 0.47x / 0.21x |
 
-**ALP verdict: No-Go.** The spike misses the Go/No-Go threshold (`>= 1.5x` single-core and `>= 1.3x` at `threads=4` over dense `hotkernels` on both ARM64 and x86-64 with bit-exact output) on every operation and dataset. Single-core `sum` peaks at **0.44x** on M1 Pro and **0.46x** on i5-14600KF; 4-thread `sum` reaches at most **1.48x** on M1 Pro and **1.04x** on i5-14600KF; encoding takes **135–208 ms** for ~2x compression; and pairwise `sum` is not bit-exact. `ALP_FLOAT` stays spike-only in `_alp_spike.{h,c}` and is not wired into lazy dispatch.
+**ALP decode/sum verdict: No-Go.** The spike misses the Go/No-Go threshold (`>= 1.5x` single-core and `>= 1.3x` at `threads=4` over dense `hotkernels` on both ARM64 and x86-64 with bit-exact output) on every operation and dataset. Single-core `sum` peaks at **0.44x** on M1 Pro and **0.46x** on i5-14600KF; 4-thread `sum` reaches at most **1.48x** on M1 Pro and **1.04x** on i5-14600KF; encoding takes **135–208 ms** for ~2x compression; and pairwise `sum` is not bit-exact. `_alp_spike.{h,c}` stays spike-only.
+
+**Comparisons without decoding (issue 662):** `RepKind.ALP_FLOAT` is now wired through `encode_decimal` and `_decimal.{h,c}` for scalar comparisons, fused range comparisons, and unary floating-point predicates (`isnan`, `isinf`, `isfinite`) directly on `_bp256` packed integers without decoding. See [compression-models-design.md](compression-models-design.md#decimal-floats) for the design, native timings, and break-even counts.
 
 ### What changed in the building (bitpacked integers and ALP spike)
 

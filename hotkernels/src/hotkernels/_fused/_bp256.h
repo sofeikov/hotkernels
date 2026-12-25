@@ -35,15 +35,15 @@
 #define BP256_ROWS_BYTES (BP256_BLOCK * 8)
 
 /* The operations `bp256_run` can do on a packed block. */
-enum { BP_SUM, BP_GT, BP_EQ, BP_DEC64, BP_UNPACK };
+enum { BP_SUM, BP_GT, BP_EQ, BP_DEC64, BP_UNPACK, BP_RANGE };
 
 /* What an operation reads and what it hands back. One type for all of them, so that one table of
  * functions serves them all. */
 typedef struct {
-    uint64_t base;    /* DEC64: added to every residual, modulo 2^64 */
-    uint64_t thr;     /* GT, EQ: the residual to compare with */
-    uint64_t inv;     /* GT, EQ: 0, or all ones to emit the complement (LE, NE) */
-    uint64_t *words;  /* GT, EQ: four mask words per group */
+    uint64_t base;    /* DEC64: added to every residual, modulo 2^64; RANGE: inclusive lower residual */
+    uint64_t thr;     /* GT, EQ: the residual to compare with; RANGE: span - 1 (inclusive diff max) */
+    uint64_t inv;     /* GT, EQ, RANGE: 0, or all ones to emit the complement (LE, NE, outside) */
+    uint64_t *words;  /* GT, EQ, RANGE: four mask words per group */
     int64_t *out;     /* DEC64: 256 values per group */
     uint8_t *raw;     /* UNPACK: T rows of 32 bytes per group */
     uint64_t result;  /* SUM: sum of the residuals, modulo 2^64 */
@@ -99,7 +99,7 @@ bp256_field(const uint8_t *g, unsigned T, unsigned w, unsigned i)
  * one block (4 groups) at a time; larger calls are processed in chunks of 4 groups. */
 void bp256_run(const uint8_t *src, unsigned w, size_t groups, bp_ctx *c, int op);
 
-/* GT or EQ over 64-bit values that are not packed, 256 for each group. */
+/* GT, EQ or RANGE over 64-bit values that are not packed, 256 for each group. */
 void bp256_run_u64(const uint64_t *values, size_t groups, bp_ctx *c, int op);
 
 /* Pack `count` residuals below 2^w into bp256_block_bytes(count, w) bytes. The SIMD fast path

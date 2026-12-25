@@ -913,9 +913,176 @@ def _bp_unpack_for_python(raw: np.ndarray, count: int, width: int) -> np.ndarray
     return out
 
 
+# Optional C/SIMD decimal float64 encode, decode, and probe hooks registered by `fuse.enable()`.
+_dec_encode_fn: Callable[[np.ndarray, int], tuple[np.ndarray, ...]] | None = None
+_dec_decode_fn: Callable[..., np.ndarray] | None = None
+_dec_probe_fn: Callable[[np.ndarray, int], float | None] | None = None
+
+
+def set_decimal_kernels(
+    encode: Callable[[np.ndarray, int], tuple[np.ndarray, ...]] | None,
+    decode: Callable[..., np.ndarray] | None,
+    probe: Callable[[np.ndarray, int], float | None] | None,
+) -> None:
+    """Register or clear C/SIMD decimal float64 encode, decode, and probe hooks.
+
+    Args:
+        encode: Callable mapping `(f64_arr, samples)` to the 10 buffers in
+            `DecimalFloat.buffers` order, or None.
+        decode: Callable mapping those 10 buffers and the element count to a 1D
+            `float64` `ndarray`, or None.
+        probe: Callable mapping `(f64_arr, samples)` to estimated bits per value,
+            or None.
+    """
+    global _dec_encode_fn, _dec_decode_fn, _dec_probe_fn
+    _dec_encode_fn = encode
+    _dec_decode_fn = decode
+    _dec_probe_fn = probe
+
+
+# Block size, decoder mode tags, and default probe cutoff matching `_decimal.h`.
+DEC_BLOCK_SIZE = 1024
+DEC_MODE_DIV = 0
+DEC_MODE_MUL = 1
+DEC_MODE_INT = 2
+DEC_MODE_RAW = 3
+# Default cutoff in bits per value (exceptions included) for packing decimal float64 arrays.
+# At 16 bits, comparisons beat dense lazy by 2.4x-3.2x on both CPUs; at 20.9 bits (19b + 2% exc),
+# M1 Pro falls behind dense lazy.
+DEC_MAX_BITS = 20.0
+_F64_DTYPE = np.dtype(np.float64)
+_U64_DTYPE = np.dtype(np.uint64)
+_DEC_F10: tuple[float, ...] = tuple(10.0**k for k in range(19))
+_DEC_IF10: tuple[float, ...] = (
+    1.0, 0.1, 0.01, 0.001, 0.0001, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9,
+    1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 1e-18,
+)
+
+
+class DecimalFloat:
+    """Immutable decimal `float64` array packed in blocks of 1,024 values.
+
+    Each block stores either raw IEEE-754 doubles (`DEC_MODE_RAW`) or scaled
+    integers `q` packed with `_bp256.h` above `bases[b]`, with non-decimal,
+    special (`-0.0`, NaN, inf, subnormal), and outlier elements kept as exact
+    64-bit IEEE-754 patterns in `(exc_pos, exc_bits)`.
+
+    Scalar and range comparisons execute directly on the packed integer
+    residuals without decoding packed values.
+    """
+
+    BLOCK_SIZE = DEC_BLOCK_SIZE
+    MODE_DIV = DEC_MODE_DIV
+    MODE_MUL = DEC_MODE_MUL
+    MODE_INT = DEC_MODE_INT
+    MODE_RAW = DEC_MODE_RAW
+
+    __slots__ = ("payload", "bases", "q_maxs", "bit_widths", "modes", "scales",
+                 "offsets", "exc_ends", "exc_pos", "exc_bits", "shape", "size", "dtype")
+
+    # Physical representation tag matching `RepKind.ALP_FLOAT`.
+    rep: int = int(RepKind.ALP_FLOAT)
+
+    def __init__(self, payload: np.ndarray, bases: np.ndarray, q_maxs: np.ndarray,
+                 bit_widths: np.ndarray, modes: np.ndarray, scales: np.ndarray,
+                 offsets: np.ndarray, exc_ends: np.ndarray, exc_pos: np.ndarray,
+                 exc_bits: np.ndarray, shape: tuple[int, ...], size: int | None = None) -> None:
+        """Create a packed decimal `float64` payload from encoded block buffers.
+
+        Args:
+            payload: 1D C-contiguous `uint8` packed bytes buffer.
+            bases: `int64` minimum packed integer `q` of each block.
+            q_maxs: `int64` maximum packed integer `q` of each block.
+            bit_widths: `uint8` bits per residual in each block (`0..64`).
+            modes: `uint8` decoder mode (`DEC_MODE_*`) of each block.
+            scales: `uint8` decimal power of ten (`0..18`) of each block.
+            offsets: `uint64` byte offset of each block, and total length after the last.
+            exc_ends: `uint64` exceptions before each block, and total after the last.
+            exc_pos: `uint16` position of each exception inside its block, rising.
+            exc_bits: `uint64` exact IEEE-754 bit pattern of each exception.
+            shape: Logical array shape.
+            size: Optional cached total element count matching `prod(shape)`.
+        """
+        self.payload = payload
+        self.bases = bases
+        self.q_maxs = q_maxs
+        self.bit_widths = bit_widths
+        self.modes = modes
+        self.scales = scales
+        self.offsets = offsets
+        self.exc_ends = exc_ends
+        self.exc_pos = exc_pos
+        self.exc_bits = exc_bits
+        self.shape = tuple(int(dim) for dim in shape)
+        self.size = _shape_size(self.shape) if size is None else int(size)
+        self.dtype = _F64_DTYPE
+
+    @property
+    def buffers(self) -> tuple[np.ndarray, ...]:
+        """Return the arrays in the order the C kernels take them (`dec_col`)."""
+        return (self.payload, self.bases, self.q_maxs, self.bit_widths, self.modes, self.scales,
+                self.offsets, self.exc_ends, self.exc_pos, self.exc_bits)
+
+    @property
+    def num_blocks(self) -> int:
+        """Return number of encoded 1,024-element blocks."""
+        return int(self.bases.size)
+
+    @property
+    def physical_nbytes(self) -> int:
+        """Return total backing bytes for payload, exceptions, and block metadata."""
+        return int(sum(buffer.nbytes for buffer in self.buffers))
+
+    def _unpack_python(self) -> np.ndarray:
+        """Decode all blocks into a 1D `float64` array without the C kernels."""
+        out = np.empty(self.size, dtype=_F64_DTYPE)
+        out_bits = out.view(_U64_DTYPE)
+        for blk in range(self.bases.size):
+            start = blk * self.BLOCK_SIZE
+            count = min(self.BLOCK_SIZE, self.size - start)
+            raw = self.payload[int(self.offsets[blk]):int(self.offsets[blk + 1])]
+            mode = int(self.modes[blk])
+            if mode == self.MODE_RAW:
+                out_bits[start:start + count] = raw[:count * 8].view(_U64_DTYPE)
+                continue
+            scale = int(self.scales[blk])
+            residuals = _bp_unpack_for_python(raw, count, int(self.bit_widths[blk]))
+            q = (int(self.bases[blk]) + residuals.astype(np.int64)).astype(_F64_DTYPE)
+            if mode == self.MODE_DIV:
+                vals = q / _DEC_F10[scale]
+            elif mode == self.MODE_MUL:
+                vals = q * _DEC_IF10[scale]
+            else:
+                vals = q if scale == 0 else q * _DEC_F10[scale]
+            out[start:start + count] = vals
+            excs = slice(int(self.exc_ends[blk]), int(self.exc_ends[blk + 1]))
+            pos = self.exc_pos[excs]
+            out_bits[start + pos] = self.exc_bits[excs]
+        return out
+
+    def materialize(self) -> np.ndarray:
+        """Decode into a fresh, owned, C-contiguous dense `float64` `ndarray`.
+
+        Returns:
+            Dense `float64` array of shape `self.shape` with exact IEEE-754 bits.
+        """
+        if self.size == 0:
+            return np.empty(self.shape, dtype=_F64_DTYPE)
+        if _dec_decode_fn is None:
+            flat = self._unpack_python()
+        else:
+            flat = _dec_decode_fn(*self.buffers, self.size)
+        return flat.reshape(self.shape) if flat.shape != self.shape else flat
+
+    def __repr__(self) -> str:
+        """Return a short diagnostic summary without decoding."""
+        return (f"DecimalFloat(shape={self.shape}, blocks={self.num_blocks}, "
+                f"exceptions={self.exc_pos.size}, physical_nbytes={self.physical_nbytes})")
+
+
 # Tuple of all immutable compressed payload classes for fast exact type checks.
 _COMPRESSED_TYPES: tuple[type, ...] = (
-    Bitmask, Constant, Arange, Broadcast, Repeat, Dictionary, RLE, RLELinear, BitpackedInt,
+    Bitmask, Constant, Arange, Broadcast, Repeat, Dictionary, RLE, RLELinear, BitpackedInt, DecimalFloat,
 )
 
 

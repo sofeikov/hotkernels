@@ -60,6 +60,8 @@ DICT_RLE_SOURCE, DICT_RLE_HEADER = C_DIR / "_dict_rle.c", C_DIR / "_dict_rle.h"
 # Pure C11/SIMD bit-packed integer columns linked into `_fused`, and the block layout under them.
 BITPACKED_SOURCE, BITPACKED_HEADER = C_DIR / "_bitpacked.c", C_DIR / "_bitpacked.h"
 BP256_SOURCE, BP256_HEADERS = C_DIR / "_bp256.c", (C_DIR / "_bp256.h", C_DIR / "_bp256_simd.h")
+# Pure C11/SIMD decimal float64 comparison columns linked into `_fused` (compiled with `-ffp-contract=off`).
+DECIMAL_SOURCE, DECIMAL_HEADER = C_DIR / "_decimal.c", C_DIR / "_decimal.h"
 # Time-boxed ALP lossless float64 spike kernels linked into `_fused` (compiled with `-ffp-contract=off`).
 ALP_SOURCE, ALP_HEADER = C_DIR / "_alp_spike.c", C_DIR / "_alp_spike.h"
 # Where the generated table and the kernels' objects go. Not committed: the name is in `.gitignore`.
@@ -261,6 +263,7 @@ def build(force: bool = False) -> Path:
                BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
                DICT_RLE_SOURCE, DICT_RLE_HEADER, BITPACKED_SOURCE, BITPACKED_HEADER,
                BP256_SOURCE, *BP256_HEADERS,
+               DECIMAL_SOURCE, DECIMAL_HEADER,
                ALP_SOURCE, ALP_HEADER,
                Path(__file__), TEMPLATES / TABLE_TEMPLATE,
                *(kernel.source for kernel in fused),
@@ -310,6 +313,9 @@ def build(force: bool = False) -> Path:
             bp_obj = BUILD / f"{bp_source.stem}.o"
             subprocess.run([CC, "-c", *bm_flags, str(bp_source), "-o", str(bp_obj)], check=True, capture_output=True, text=True)
             objects.append(str(bp_obj))
+        decimal_obj = BUILD / "_decimal.o"
+        subprocess.run([CC, "-c", *sym_flags, str(DECIMAL_SOURCE), "-o", str(decimal_obj)], check=True, capture_output=True, text=True)
+        objects.append(str(decimal_obj))
         alp_obj = BUILD / "_alp_spike.o"
         subprocess.run([CC, "-c", *sym_flags, str(ALP_SOURCE), "-o", str(alp_obj)], check=True, capture_output=True, text=True)
         objects.append(str(alp_obj))

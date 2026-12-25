@@ -945,6 +945,13 @@ LAWS: tuple[Law, ...] = (
         programs=(
             Program("bitpacked scan ops", lambda a: (np.sum(a), np.argmin(a), np.argmax(a)), 1, 0, (), True),
         )),
+    Law(name="decimal-cmp-bitpacked", kind=Kind.COMPRESSED,
+        statement="scalar and range comparisons and unary FP predicates on decimal float64 run directly on bit-packed integers",
+        condition="native float64 data with opt-in encode_decimal; exceptions are patched with IEEE-754 comparisons",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("decimal cmp", lambda a: (a > 10.0, np.isnan(a)), 1, 0, (), True),
+        )),
     Law(name="alp-sum-direct", kind=Kind.REJECTED,
         statement="sum(alp(x)) = sum(scaled_int_mantissas) / 10**e",
         condition="decimal float64 scaling is not exact under binary float64 addition; direct scaled integer sum differs from NumPy pairwise sum",

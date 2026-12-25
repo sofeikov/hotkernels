@@ -74,7 +74,7 @@ python -m hotkernels --replay --report script.py
 
 Shipping replay adds two C extension modules alongside `_binding`:
 
-1. **`hotkernels._fused`**: the fused-kernel runner (`_fused.c`, `_bitmask.c`, `_symbolic.c`, `_bitpacked.c`, `_bp256.c`, `_dict_rle.c`, `_alp_spike.c`, and all 125 fused kernels for the target architecture). It exports the `exec_program_raw` capsule that `_replay` calls for `OP_FUSED_ELEM` and `OP_FUSED_PROGRAM`.
+1. **`hotkernels._fused`**: the fused-kernel runner (`_fused.c`, `_bitmask.c`, `_symbolic.c`, `_bitpacked.c`, `_bp256.c`, `_dict_rle.c`, `_decimal.c`, `_alp_spike.c`, and all 125 fused kernels for the target architecture). It exports the `exec_program_raw` capsule that `_replay` calls for `OP_FUSED_ELEM` and `OP_FUSED_PROGRAM`.
 2. **`hotkernels._replay`**: the PEP 523 frame hook, tape cache, parser, kernel dispatcher, and tape VM (`_replay.c`, `_replay_parse.c`, `_replay_cache.c`, `_replay_kernels.c`, `_replay_exec.c`, `_replay_internal.h`).
 
 ### Precomputed `fused-kernel-set/<arch>/`
@@ -112,7 +112,7 @@ Inside `if kernel_arch != ''`:
 
 The canonical C sources move once from `prototypes/lazy/` into `hotkernels/src/hotkernels/`:
 
-- `hotkernels/src/hotkernels/_fused/`: `_fused.c`, `_bitmask.{c,h}`, `_symbolic.{c,h}`, `_bitpacked.{c,h}`, `_bp256.{c,h}`, `_bp256_simd.h`, `_dict_rle.{c,h}`, `_alp_spike.{c,h}`.
+- `hotkernels/src/hotkernels/_fused/`: `_fused.c`, `_bitmask.{c,h}`, `_symbolic.{c,h}`, `_bitpacked.{c,h}`, `_bp256.{c,h}`, `_bp256_simd.h`, `_dict_rle.{c,h}`, `_decimal.{c,h}`, `_alp_spike.{c,h}`.
 - `hotkernels/src/hotkernels/_replay/`: `_replay.c`, `_replay_parse.c`, `_replay_cache.c`, `_replay_kernels.c`, `_replay_exec.c`, `_replay_internal.h`.
 
 The Python replay runtime (`replay.py`, loop IR, tracer, optimizer, dependence analysis, loop transforms, and an internal fusion planner that reads `fused_kernels.json`) ships inside `hotkernels/src/hotkernels/`. The planner replaces the single `shaperules.normalize_axes` call with a small standard-library helper, so `hotkernels/pyproject.toml` adds zero new runtime dependencies (staying on `jinja2>=3.1.6` and `numpy>=2.3`).

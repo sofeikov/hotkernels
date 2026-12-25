@@ -33,11 +33,12 @@ The modules, in the order to read them:
     _fused.c      the call into a fused kernel, in C; optional, built by build_fused.py from kernels/
 """
 from hotkernels.lazy import (
-    Graph, LazyArray, NotGathered, Recording, encode_bitpacked_int, encode_dictionary, encode_rle,
+    Graph, LazyArray, NotGathered, Recording, encode_bitpacked_int, encode_decimal, encode_dictionary, encode_rle,
     from_arrow, from_dictionary, from_rle, gather, get_lazy, lazy_report, record_graphs,
 )
 
 __all__ = [
     "get_lazy", "gather", "record_graphs", "lazy_report", "LazyArray", "NotGathered", "Graph", "Recording",
     "from_dictionary", "from_rle", "from_arrow", "encode_dictionary", "encode_rle", "encode_bitpacked_int",
+    "encode_decimal",
 ]

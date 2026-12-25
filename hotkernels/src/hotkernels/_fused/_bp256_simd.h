@@ -58,6 +58,11 @@ BP_INL bv bv_add(unsigned T, bv a, bv b)
     return T == 8 ? _mm256_add_epi8(a, b) : T == 16 ? _mm256_add_epi16(a, b)
          : T == 32 ? _mm256_add_epi32(a, b) : _mm256_add_epi64(a, b);
 }
+BP_INL bv bv_sub(unsigned T, bv a, bv b)
+{
+    return T == 8 ? _mm256_sub_epi8(a, b) : T == 16 ? _mm256_sub_epi16(a, b)
+         : T == 32 ? _mm256_sub_epi32(a, b) : _mm256_sub_epi64(a, b);
+}
 /* Sum of lanes into wider accumulators: 8 -> 64, 16 -> 32, 32 -> 64. */
 BP_INL bv bv_addw(unsigned T, bv acc, bv v)
 {
@@ -202,6 +207,14 @@ BP_INL bv bv_add(unsigned T, bv x, bv y)
 #define A32(h) F32(vaddq_u32(U32(x.h), U32(y.h)))
 #define A64(h) F64(vaddq_u64(U64(x.h), U64(y.h)))
     return BP_Q2(T, A8, A16, A32, A64);
+}
+BP_INL bv bv_sub(unsigned T, bv x, bv y)
+{
+#define S8(h) vsubq_u8(x.h, y.h)
+#define S16(h) F16(vsubq_u16(U16(x.h), U16(y.h)))
+#define S32(h) F32(vsubq_u32(U32(x.h), U32(y.h)))
+#define S64(h) F64(vsubq_u64(U64(x.h), U64(y.h)))
+    return BP_Q2(T, S8, S16, S32, S64);
 }
 BP_INL bv bv_addw(unsigned T, bv acc, bv v)
 {
@@ -356,6 +369,13 @@ BP_INL void bp_sink(bp_state *st, const bp_ctx *c, bv v, unsigned T, unsigned w,
     } else if (op == BP_GT || op == BP_EQ) {
         st->pend[r % R] = op == BP_GT ? bv_gt(T, w, v, k) : bv_eq(T, v, k);
         if (r % R == R - 1) words[r / R] = bv_mask64(T, st->pend) ^ c->inv;
+    } else if (op == BP_RANGE) {
+        /* Unsigned (v - lo) > (hi - lo - 1) is TRUE outside [lo, hi); XOR with ~inv flips it to
+         * inside when inv == 0 and leaves outside when inv == ~0ULL. Pass T so wrapping uses the
+         * unsigned bias on AVX2. */
+        bv diff = bv_sub(T, v, bv_set1(T, c->base));
+        st->pend[r % R] = bv_gt(T, T, diff, k);
+        if (r % R == R - 1) words[r / R] = bv_mask64(T, st->pend) ^ ~c->inv;
     } else if (op == BP_DEC64) {
         bv_dec64(T, v, k, out + (size_t)r * L);
     } else {
@@ -385,7 +405,7 @@ BP_INL void bp_kernel(const uint8_t *restrict src, size_t groups, bp_ctx *c, uns
         for (unsigned r = 0; r < T; r++)
             bp_sink(&st, c, bp_field(src, T, w, r), T, w, op, k, words, out, raw, r);
         src += 32 * (size_t)w;
-        if (op == BP_GT || op == BP_EQ) words += 4;
+        if (op == BP_GT || op == BP_EQ || op == BP_RANGE) words += 4;
         if (op == BP_DEC64) out += 256;
         if (op == BP_UNPACK) raw += 32 * (size_t)T;
     }
@@ -399,6 +419,7 @@ BP_INL void bp_kernel_var(const uint8_t *restrict src, size_t groups, bp_ctx *c,
     st.acc[0] = st.acc[1] = st.part = bv_zero();
     unsigned R = T / 4;
     bv k = bp_operand(c, T, op), wmask = bv_set1(T, w == 64 ? ~UINT64_C(0) : (UINT64_C(1) << w) - 1);
+    bv vlo = bv_set1(T, c->base);
     uint64_t *words = c->words; int64_t *out = c->out; uint8_t *raw = c->raw;
     for (size_t g = 0; g < groups; g++) {
         for (unsigned r0 = 0; r0 < T; r0 += R)
@@ -409,12 +430,15 @@ BP_INL void bp_kernel_var(const uint8_t *restrict src, size_t groups, bp_ctx *c,
                 if (op == BP_GT || op == BP_EQ) {
                     st.pend[j] = op == BP_GT ? bv_gt(T, T, v, k) : bv_eq(T, v, k);
                     if (j == R - 1) words[r0 / R] = bv_mask64(T, st.pend) ^ c->inv;
+                } else if (op == BP_RANGE) {
+                    st.pend[j] = bv_gt(T, T, bv_sub(T, v, vlo), k);
+                    if (j == R - 1) words[r0 / R] = bv_mask64(T, st.pend) ^ ~c->inv;
                 } else {
                     bp_sink(&st, c, v, T, T, op, k, words, out, raw, r0 + j);
                 }
             }
         src += 32 * (size_t)w;
-        if (op == BP_GT || op == BP_EQ) words += 4;
+        if (op == BP_GT || op == BP_EQ || op == BP_RANGE) words += 4;
         if (op == BP_DEC64) out += 256;
         if (op == BP_UNPACK) raw += 32 * (size_t)T;
     }
@@ -433,7 +457,7 @@ BP_INL void bp_kernel_rows(const uint8_t *restrict rows, size_t groups, bp_ctx *
         for (unsigned r = 0; r < T; r++)
             bp_sink(&st, c, bv_load(rows + 32 * (size_t)r), T, w, op, k, words, out, NULL, r);
         rows += 32 * (size_t)T;
-        if (op == BP_GT || op == BP_EQ) words += 4;
+        if (op == BP_GT || op == BP_EQ || op == BP_RANGE) words += 4;
         if (op == BP_DEC64) out += 256;
     }
     c->result = bp_finish(&st, T, op);

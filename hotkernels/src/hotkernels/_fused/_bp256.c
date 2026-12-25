@@ -29,19 +29,20 @@ static inline void lane_put(uint8_t *p, unsigned T, uint64_t x)
 static void scalar_run(const uint8_t *src, unsigned w, size_t groups, bp_ctx *c, int op)
 {
     unsigned T = bp256_lane_bits(w);
-    uint64_t acc = 0;
-    if (op == BP_GT || op == BP_EQ) memset(c->words, 0, groups * 32);
+    uint64_t acc = 0, tmask = bp256_mask(T);
+    if (op == BP_GT || op == BP_EQ || op == BP_RANGE) memset(c->words, 0, groups * 32);
     for (size_t i = 0; i < groups * 256; i++) {
         uint64_t v = bp256_field(src + i / 256 * 32 * w, T, w, (unsigned)(i % 256));
         switch (op) {
         case BP_SUM: acc += v; break;
         case BP_GT: c->words[i / 64] |= (uint64_t)(v > c->thr) << (i % 64); break;
         case BP_EQ: c->words[i / 64] |= (uint64_t)(v == c->thr) << (i % 64); break;
+        case BP_RANGE: c->words[i / 64] |= (uint64_t)(((v - c->base) & tmask) <= c->thr) << (i % 64); break;
         case BP_DEC64: c->out[i] = (int64_t)(c->base + v); break;
         default: lane_put(c->raw + i * (T / 8), T, v); break;
         }
     }
-    if (op == BP_GT || op == BP_EQ) for (size_t i = 0; i < groups * 4; i++) c->words[i] ^= c->inv;
+    if (op == BP_GT || op == BP_EQ || op == BP_RANGE) for (size_t i = 0; i < groups * 4; i++) c->words[i] ^= c->inv;
     c->result = acc;
 }
 
@@ -76,13 +77,16 @@ int bp256_have_simd(void)
 #define FUSED(T, w, op, nm) static BP_TGT void nm##_##w(const uint8_t *s, size_t g, bp_ctx *c) { bp_kernel(s, g, c, T, w, op); }
 #define D_SUM(T, w) FUSED(T, w, BP_SUM, sum)
 #define D_GT(T, w) FUSED(T, w, BP_GT, gt)
+#define D_RANGE(T, w) FUSED(T, w, BP_RANGE, range)
 #define D_UNPACK(T, w) FUSED(T, w, BP_UNPACK, unpack)
-BP_EACH_W32(D_SUM) BP_EACH_W32(D_GT) BP_EACH_W32(D_UNPACK)
+BP_EACH_W32(D_SUM) BP_EACH_W32(D_GT) BP_EACH_W32(D_RANGE) BP_EACH_W32(D_UNPACK)
 #define N_SUM(T, w) sum_##w,
 #define N_GT(T, w) gt_##w,
+#define N_RANGE(T, w) range_##w,
 #define N_UNPACK(T, w) unpack_##w,
 static const bp_fn SUM_W[33] = { 0, BP_EACH_W32(N_SUM) };
 static const bp_fn GT_W[33] = { 0, BP_EACH_W32(N_GT) };
+static const bp_fn RANGE_W[33] = { 0, BP_EACH_W32(N_RANGE) };
 static const bp_fn UNPACK_W[33] = { 0, BP_EACH_W32(N_UNPACK) };
 
 /* One function per lane type for the operations that work on an unpacked block. The widening
@@ -100,6 +104,7 @@ static BP_TGT void wide_run(const uint8_t *s, unsigned w, size_t g, bp_ctx *c, i
     case BP_SUM: bp_kernel_var(s, g, c, 64, w, BP_SUM); break;
     case BP_GT: bp_kernel_var(s, g, c, 64, w, BP_GT); break;
     case BP_EQ: bp_kernel_var(s, g, c, 64, w, BP_EQ); break;
+    case BP_RANGE: bp_kernel_var(s, g, c, 64, w, BP_RANGE); break;
     case BP_DEC64: bp_kernel_var(s, g, c, 64, w, BP_DEC64); break;
     default: bp_kernel_var(s, g, c, 64, w, BP_UNPACK); break;
     }
@@ -111,6 +116,7 @@ static void simd_run_block(const uint8_t *s, unsigned w, size_t g, bp_ctx *c, in
     switch (op) {
     case BP_SUM: SUM_W[w](s, g, c); return;
     case BP_GT: GT_W[w](s, g, c); return;
+    case BP_RANGE: RANGE_W[w](s, g, c); return;
     case BP_UNPACK: UNPACK_W[w](s, g, c); return;
     default: break;
     }
@@ -134,7 +140,7 @@ static void simd_run(const uint8_t *s, unsigned w, size_t g, bp_ctx *c, int op)
         size_t take = g - done < 4 ? g - done : 4;
         simd_run_block(s + done * 32 * (size_t)w, w, take, &part, op);
         total += part.result;
-        if (op == BP_GT || op == BP_EQ) part.words += take * 4;
+        if (op == BP_GT || op == BP_EQ || op == BP_RANGE) part.words += take * 4;
         if (op == BP_DEC64) part.out += take * BP256_GROUP;
         if (op == BP_UNPACK) part.raw += take * 32 * (size_t)T;
         done += take;
@@ -182,7 +188,9 @@ static BP_TGT void simd_pack(const uint64_t *restrict r, size_t groups, unsigned
 
 static BP_TGT void wide_rows(const uint8_t *v, size_t g, bp_ctx *c, int op)
 {
-    if (op == BP_GT) bp_kernel_rows(v, g, c, 64, 64, BP_GT); else bp_kernel_rows(v, g, c, 64, 64, BP_EQ);
+    if (op == BP_GT) bp_kernel_rows(v, g, c, 64, 64, BP_GT);
+    else if (op == BP_RANGE) bp_kernel_rows(v, g, c, 64, 64, BP_RANGE);
+    else bp_kernel_rows(v, g, c, 64, 64, BP_EQ);
 }
 
 static BP_TGT uint64_t simd_weighted(const uint8_t *rows, unsigned w, size_t g, uint64_t *plain)

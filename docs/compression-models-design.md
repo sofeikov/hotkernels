@@ -20,7 +20,7 @@ Candidates were built as stand-alone C programs and timed on an Apple M1 Pro (AR
 | Linear model (issue 657) | Discard | No real column chose it, and its search does not beat `np.searchsorted` on both machines |
 | `int32` and `uint32` (issue 658) | **Build**, narrow widths | The dense array is half as large, so the width at which packing stops paying is lower |
 | `float32` decimals (issue 658) | Discard | Half the ratio of `float64`, and slower than dense on ARM64 from 18 bits |
-| `float64` decimals, comparisons only | Park | Passes the old gate, but needs about ten repeated scans to repay the encoding |
+| `float64` decimals, comparisons only | **Build**, opt-in | `encode_decimal` compares without decoding; 1.8x to 3.4x faster per scan than dense lazy on `lognormal_sales` and prices up to 500, and pays for itself end-to-end when scanned repeatedly |
 | `float64` decimals, sum and decode | Discard | 2.3 to 2.8 times slower than dense on ARM64 |
 | Bit-packed dictionary codes, packed run ends (issue 659) | Discard | Slower than the new kernels on plain codes on ARM64, and a small gain on x86-64 |
 | Cross-column residuals (issue 659) | Discard | Reading one column then costs reading two |
@@ -281,18 +281,43 @@ What a later attempt would need is a workload that reads single elements of even
 
 ### Decimal floats
 
-ALP [[8]](#ref-8) stores a decimal `float64` as an integer and a power of ten. [lazy-compressed-design.md](lazy-compressed-design.md) rejected it, because the prototype turned every value back into a `float64` before using it.
+ALP [[8]](#ref-8) stores a decimal `float64` as an integer and a power of ten. [lazy-compressed-design.md](lazy-compressed-design.md) rejected it, because the earlier prototype turned every value back into a `float64` before using it.
 
-Comparisons do not need that. Decoding never decreases as the integer grows, so `x > c` is the same as `q >= t` for one integer `t`, found by searching with the decoder itself. The comparison then runs on packed integers.
+Comparisons do not need that. Decoding never decreases as the integer grows, so `x > c` is the same as `q >= t` for one integer `t`, found by binary search with the decoder itself. The comparison then runs on packed `_bp256` integers (`_decimal.c`, `DecimalFloat`, `RepKind.ALP_FLOAT`), exposed through opt-in `encode_decimal(arr, max_bit_width=20.0)`:
 
-| 16,000,000 `float64`, one thread | ARM64 | x86-64 |
-|---|---:|---:|
-| `x > c`, prices up to 500 (16 bits) | 3.8 times dense | 3.8 times |
-| `x > c`, prices up to 5,000 (19 bits) | 1.7 times | 2.9 times |
-| the same with 2% exceptions | 1.3 times | 2.5 times |
-| sum | 0.4 times | 1.5 times |
+- **Three exact decoders:** `DEC_MODE_DIV` (`q / 10^s`, zero exceptions on `np.round`), `DEC_MODE_MUL` (`q * 10^-s`, zero exceptions on `ints * 0.01`), and `DEC_MODE_INT` (`q * 10^s`). Non-decimals, `-0.0`, NaNs with payloads (including signalling NaNs), infinities, and subnormals are kept as raw 64-bit IEEE-754 exceptions and patched byte-by-byte after the packed scan.
+- **Outlier promotion (PFOR):** skewed blocks such as lognormal sales prices promote outlier values into the exception list when doing so saves at least 5% of block bytes.
+- **Fused range comparisons:** `(x >= lo) & (x < hi)` and similar pairs compile to a single `BP_RANGE` pass over packed residuals.
+- **Probe rejection:** non-decimal `float64` arrays fail a 64-element filter across 16 sampled blocks and stay dense in 0.005–0.006 ms.
+- **Compile flags:** `_decimal.c` uses `#pragma STDC FP_CONTRACT OFF` and `-ffp-contract=off`, and normalizes `isinf(v) != 0` because glibc returns `-1` for `-inf`.
 
-This passes the gate the prototype failed. It is still not built here, because encoding takes 17 to 33 ms and a comparison saves 1 to 3 ms. It pays only for a column that is compared about ten times. The work is described in [issue 662](https://github.com/sofeikov/hotkernels/issues/662). `float32` is discarded: from 18 bits it is slower than dense on ARM64. So is `sum`, which has to restore every value to return NumPy's bits.
+Native timings through the lazy layer (`prototypes/lazy/programs/decimal_bench.py --rounds 5`, 16,000,000 `float64`, one thread, best of 5; `np` = plain NumPy, `hk` = eager `hotkernels`, `lz` = dense lazy with fused bitmasks, `dec` = `DecimalFloat`):
+
+| 16,000,000 `float64`, ms | Ratio | ARM64 enc | ARM64 `lz` / `dec` (cmp) | ARM64 `lz` / `dec` (range) | ARM64 be (`lz`) | x86-64 enc | x86-64 `lz` / `dec` (cmp) | x86-64 `lz` / `dec` (range) | x86-64 be (`lz`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `price_500_2dec` (16 bits) | 3.93x | 19.49 | 2.47 / **1.03** | 2.32 / **0.90** | 14 | 30.19 | 4.90 / **1.53** | 5.18 / **1.31** | 8–9 |
+| `price_5000_2dec` (19 bits) | 3.32x | 24.64 | 2.92 / **2.11** | 2.36 / **2.18** | 31 / 144 | 20.26 | 4.89 / **1.87** | 5.97 / **1.81** | 5–7 |
+| `price_5000_2dec_2exc` (opt-in) | 3.07x | 39.00 | 2.76 / 2.79 | 2.33 / 2.96 | — | 32.23 | 5.93 / **2.35** | 6.54 / **2.50** | 8–10 |
+| `lognormal_sales_2dec` | 4.12x | 43.61 | 2.30 / **1.31** | 2.52 / **1.43** | 40–44 | 36.08 | 5.96 / **1.78** | 6.16 / **1.92** | 9 |
+| `sensor_3dec` | 4.12x | 43.09 | 3.05 / **1.42** | 2.37 / **1.32** | 27–41 | 35.66 | 6.14 / **1.89** | 5.40 / **1.48** | 9–10 |
+
+End-to-end multi-comparison programs with `encode_decimal` **included** in `dec` (ms):
+
+| Program (encoding included) | Scans | ARM64 `np` / `hk` / `lz` / `dec` | ARM64 vs `lz` | x86-64 `np` / `hk` / `lz` / `dec` | x86-64 vs `lz` |
+|---|---:|---:|---:|---:|---:|
+| `lognormal_sales` bands + thresholds | 30 | 320.06 / 167.83 / **78.37** / 84.16 | 0.93x (1.99x `hk`) | 319.84 / 310.30 / 142.51 / **76.02** | **1.87x** (4.08x `hk`) |
+| `price_500_2dec` threshold sweep | 10 | 62.05 / 29.30 / **23.76** / 29.79 | 0.80x | 56.64 / 57.35 / 48.58 / **28.82** | **1.69x** |
+| `price_500_2dec` threshold sweep | 20 | 125.82 / 61.71 / 48.43 / **39.45** | **1.23x** | 113.30 / 112.77 / 89.83 / **38.93** | **2.31x** |
+| `price_500_2dec` threshold sweep | 32 | 202.74 / 103.47 / 78.48 / **54.72** | **1.43x** | 190.65 / 190.90 / 148.79 / **51.46** | **2.89x** |
+| `price_500_2dec` threshold sweep | 50 | 315.51 / 162.26 / 131.75 / **75.87** | **1.74x** | 292.51 / 288.28 / 227.03 / **72.44** | **3.13x** |
+| `price_5000_2dec_2exc` sweep (opt-in) | 50 | 314.62 / 160.70 / **127.78** / 178.54 | 0.72x | 311.46 / 285.70 / 225.80 / **131.26** | **1.72x** |
+
+What a user must know:
+
+- **Default cutoff is 20 bits per value** (`DEC_MAX_BITS = 20.0`). `price_5000_2dec_2exc` (20.9 bits) stays dense by default because it is slower than dense lazy on M1 Pro; callers on x86-64 or trading speed for memory can pass `max_bit_width=24` or `64`.
+- **Decode is slower than a copy** on ARM64 (0.29x to 0.48x), and on x86-64 `dec` decode (13.8–15.4 ms) is comparable to NumPy `copy` (15.0–18.0 ms) but slower than dense lazy's pooled `copy` (6.2–7.4 ms).
+- **Repeated scans pay back encoding:** roughly 5 to 10 scans on x86-64 and 14 to 44 scans on M1 Pro against dense lazy (fewer against eager NumPy/`hotkernels`). On `lognormal_sales`, PFOR raises M1 Pro encoding to 43.6 ms, keeping the 30-scan program at 0.93x vs dense lazy there (1.99x vs eager `hotkernels`, 3.80x vs NumPy) while reaching 1.87x vs dense lazy on x86-64.
+- **`float32` decimals and `sum` stay discarded.** `float32` is slower than dense on ARM64 from 18 bits, and `sum` must decode every value to match NumPy's bits.
 
 ### Cascades and cross-column residuals
 

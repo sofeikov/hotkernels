@@ -198,7 +198,8 @@ if kernel_arch != ''
   )
   py.extension_module('_fused',
     [fused_dir / '_fused.c', fused_dir / '_symbolic.c',
-     fused_dir / '_dict_rle.c', fused_dir / '_bitpacked.c', fused_dir / '_bp256.c', fused_dir / '_alp_spike.c'] + fused_asm_sources,
+     fused_dir / '_dict_rle.c', fused_dir / '_bitpacked.c', fused_dir / '_bp256.c',
+     fused_dir / '_decimal.c', fused_dir / '_alp_spike.c'] + fused_asm_sources,
     include_directories: include_directories(numpy_include, is_system: true),
     c_args: ['-O3', '-ffp-contract=off', '-I' + fused_kernel_set, fused_include, pool_include],
     override_options: ['c_std=c11', 'warning_level=1'],
