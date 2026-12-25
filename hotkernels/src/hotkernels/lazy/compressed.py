@@ -927,7 +927,10 @@ DEC_MODE_DIV = 0
 DEC_MODE_MUL = 1
 DEC_MODE_INT = 2
 DEC_MODE_RAW = 3
-DEC_MAX_BITS = 24.0
+# Default cutoff in bits per value (exceptions included) for packing decimal float64 arrays.
+# At 16 bits, comparisons beat dense lazy by 2.4x-3.2x on both CPUs; at 20.9 bits (19b + 2% exc),
+# M1 Pro falls behind dense lazy.
+DEC_MAX_BITS = 20.0
 _F64_DTYPE = np.dtype(np.float64)
 _U64_DTYPE = np.dtype(np.uint64)
 _DEC_F10: tuple[float, ...] = tuple(10.0**k for k in range(19))

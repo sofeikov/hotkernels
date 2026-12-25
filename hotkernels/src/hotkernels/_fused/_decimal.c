@@ -511,7 +511,6 @@ dec_select_cands(const double *x, size_t n, size_t samples, dec_cand out[2], dou
 
     dec_cand all[DEC_NUM_CANDS];
     int ncands = dec_list_cands(all);
-    int hits[DEC_NUM_CANDS];
     int64_t qtmp;
     int top_idx[DEC_TOP_CANDS];
     int top_hits[DEC_TOP_CANDS];
@@ -520,7 +519,6 @@ dec_select_cands(const double *x, size_t n, size_t samples, dec_cand out[2], dou
     for (int c = 0; c < ncands; c++) {
         int h = 0;
         for (size_t i = 0; i < nf; i++) h += dec_encode_one(fsample[i], all[c].mode, all[c].scale, &qtmp);
-        hits[c] = h;
         for (int t = 0; t < DEC_TOP_CANDS; t++) {
             if (h > top_hits[t]) {
                 for (int u = DEC_TOP_CANDS - 1; u > t; u--) {
@@ -1410,8 +1408,8 @@ dec_unary_pred_f64(const dec_col *c, int pred, uint64_t *words)
             uint16_t at = c->exc_pos[p];
             if (at >= count) continue;
             double v = bits_to_f64(c->exc_bits[p]);
-            unsigned bit = pred == BM_PRED_ISFINITE ? (unsigned)isfinite(v)
-                         : pred == BM_PRED_ISNAN ? (unsigned)isnan(v) : (unsigned)isinf(v);
+            unsigned bit = pred == BM_PRED_ISFINITE ? (unsigned)(isfinite(v) != 0)
+                         : pred == BM_PRED_ISNAN ? (unsigned)(isnan(v) != 0) : (unsigned)(isinf(v) != 0);
             bytes[at >> 3] = (uint8_t)((bytes[at >> 3] & ~(1u << (at & 7))) | (bit << (at & 7)));
         }
         mask_tail(out, count);
