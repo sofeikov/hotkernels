@@ -171,7 +171,31 @@ Issue #631 extends `hook_random.c` with three additional paths sharing the same 
 
 `standard_normal` on `float32` has a newer loop, with its figures in [Results of the exponential draws](#results-of-the-exponential-draws).
 
-Measured under load (load average 12.54 for `standard_normal`, 18.74 for `normal`, 29.88 for `random`). The dedicated x86-64 machine was unreachable over SSH during this run; x86-64 correctness, sanitizer, guard-page, and NumPy suite checks run on GitHub Actions CI.
+Measured under load (load average 12.54 for `standard_normal`, 18.74 for `normal`, 29.88 for `random`).
+
+### Native x86-64 `delivery time` results (Intel Core i5-14600KF, Python 3.14.10, NumPy 2.5.5)
+
+Measured with `uv run delivery time --only <operation>` (load averages 9.35 for `standard_normal`, 6.77 for `normal`, 6.30 for `random`):
+
+| Call | Elements | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|---:|
+| `rng.standard_normal(n)` | 4,096 | 28.8 µs | 6.98 µs | **4.12x** |
+| `rng.standard_normal(n)` | 1,048,576 | 7.16 ms | 1.72 ms | **4.16x** |
+| `rng.standard_normal((n // 4, 4))` | 4,096 | 28.6 µs | 6.97 µs | **4.11x** |
+| `rng.standard_normal((n // 4, 4))` | 1,048,576 | 7.14 ms | 1.72 ms | **4.16x** |
+| `rng.normal(1.5, 2.5, size=n)` | 4,096 | 30.8 µs | 7.13 µs | **4.31x** |
+| `rng.normal(1.5, 2.5, size=n)` | 1,048,576 | 7.74 ms | 1.75 ms | **4.42x** |
+| `rng.normal(1.5, 2.5, size=(n // 4, 4))` | 4,096 | 30.8 µs | 7.13 µs | **4.31x** |
+| `rng.normal(1.5, 2.5, size=(n // 4, 4))` | 1,048,576 | 7.72 ms | 1.76 ms | **4.40x** |
+| `rng.random(n)` | 4,096 | 5.53 µs | 3.89 µs | **1.42x** |
+| `rng.random(n)` | 1,048,576 | 1.31 ms | 911 µs | **1.43x** |
+| `rng.random((n // 4, 4))` | 4,096 | 5.53 µs | 3.92 µs | **1.41x** |
+| `rng.random((n // 4, 4))` | 1,048,576 | 1.30 ms | 915 µs | **1.43x** |
+| `rng.standard_normal(n)` (declined) | 16 | 427 ns | 447 ns | +4.7% |
+| `rng.normal(1.5, 2.5, size=n)` (declined) | 16 | 512 ns | 540 ns | +5.5% |
+| `rng.random(n)` (declined) | 16 | 338 ns | 373 ns | +10.2% |
+
+`standard_normal` on `float32` has its x86-64 figures in [Results of the exponential draws](#results-of-the-exponential-draws). x86-64 correctness, sanitizer, guard-page, and NumPy suite checks also run on GitHub Actions CI.
 
 ## `uniform`, and `random` on `float32`
 
@@ -240,7 +264,24 @@ Each method had a copy of the same thirty lines: check the generator, make the o
 
 `rng.random` on `float64`, whose loop is now the same function as `uniform`'s with the affine step compiled out, was timed in the same run: 5.58x at 1,048,576 elements, against 5.51x before.
 
-There are no x86-64 timings: the native machine could not be reached. The x86-64 loops were compiled, and the assembly holds no fused multiply-add.
+### Results on x86-64
+
+`uv run delivery time --only uniform` and `--only random` on an Intel Core i5-14600KF (Python 3.14.10, NumPy 2.5.5), at load averages of 5.57 and 6.30. The compiled x86-64 loops hold no fused multiply-add.
+
+| Call | Elements | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|---:|
+| `rng.uniform(-1.5, 2.5, size=n)` | 4,096 | 10.3 µs | 3.92 µs | **2.61x** |
+| `rng.uniform(-1.5, 2.5, size=n)` | 1,048,576 | 2.38 ms | 943 µs | **2.52x** |
+| `rng.uniform(-1.5, 2.5, size=(n // 4, 4))` | 4,096 | 10.3 µs | 3.93 µs | **2.62x** |
+| `rng.uniform(-1.5, 2.5, size=(n // 4, 4))` | 1,048,576 | 2.38 ms | 943 µs | **2.52x** |
+| `rng.random(n, dtype=float32)` | 4,096 | 6.33 µs | 2.01 µs | **3.15x** |
+| `rng.random(n, dtype=float32)` | 1,048,576 | 1.42 ms | 444 µs | **3.19x** |
+| `rng.random((n // 4, 4), dtype=float32)` | 4,096 | 6.40 µs | 2.02 µs | **3.18x** |
+| `rng.random((n // 4, 4), dtype=float32)` | 1,048,576 | 1.40 ms | 445 µs | **3.15x** |
+| `rng.uniform(-1.5, 2.5, size=n)` (declined) | 16 | 906 ns | 940 ns | +3.8% |
+| `rng.random(n, dtype=float32)` (declined) | 16 | 399 ns | 450 ns | +12.8% |
+
+All thresholds stay at 256 elements to match the other hooks on floating-point draws.
 
 **The affine step costs nothing.** As native functions on 65,536 elements the `float64` fill runs at 0.78 ns per element with and without it, and the `float32` fill at 0.38 ns, half as much for half the words. That is what making the words alone takes (`pcg4` in [the prototype table](#prototype-comparison-and-native-benchmarks), 0.77 ns): the 128-bit multiplications of the four lanes are the whole cost.
 
@@ -259,7 +300,7 @@ At one element the gain is NumPy's own call path, which for `uniform` makes two 
 
 - **Through NumPy.** `delivery check --only uniform` and `--only random` compare the result, the state after it, and the draws that follow it. `tests/test_random_hooks.py` adds draws of 10,000,000 elements, every length from 254 to 273, chains that mix all the hooked draws, and each form of argument that goes to NumPy, with its result or its error and the state it leaves; the `float32` and `uniform` calls are made both with and without a cached half word.
 - **As C functions.** The loops were compiled on their own and compared with NumPy's expressions, one element at a time, on 40,000 draws of 0 to 20,000 elements (61 million in all) from random states, with AddressSanitizer and UndefinedBehaviorSanitizer as well. Each draw was also made in two pieces, the second from the state jumped ahead to a random word, and gave the same bytes and the same final state as in one.
-- **The x86-64 path, by emulation only.** The machine used runs no x86-64 code, so the same comparison was made with the AVX2 intrinsics replaced by scalar functions that do what Intel's guide says of each. This checks the logic of the loops. That compiled AVX2 code gives NumPy's bits on x86-64 is for the Linux jobs of CI to show.
+- **On x86-64.** The same comparison was initially run on ARM64 with the AVX2 intrinsics replaced by scalar functions to check loop logic. Native Linux jobs of CI then verified `delivery check` on compiled AVX2 code, and the native Intel Core i5-14600KF timings above confirm the speedups.
 
 ### Considered and left out
 
@@ -385,14 +426,38 @@ Native functions on an Apple M1 Pro, in nanoseconds per element, best of 300 rou
 
 `standard_normal` on `float32` was 2.33x to 2.42x faster than NumPy with the loop before this one. The exponential draw on `float32` gains the least of these, and at 2.4x it is still worth its loop.
 
-There are no x86-64 timings, because the native machine could not be reached. The threshold is 256 elements, as for every other hook on floating-point draws (`STANDARD_EXPONENTIAL_MIN_N`, `EXPONENTIAL_MIN_N`), for the reason given for [`uniform`](#results-on-arm64).
+**On x86-64** (`uv run delivery time` on an Intel Core i5-14600KF, Python 3.14.10, NumPy 2.5.5, load averages 5.57 for `standard_exponential`, 4.87 for `exponential`, and 9.35 for `standard_normal`):
+
+| Call | Elements | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|---:|
+| `rng.standard_exponential(n)` | 4,096 | 10.7 µs | 6.39 µs | **1.67x** |
+| `rng.standard_exponential(n)` | 1,048,576 | 2.45 ms | 1.57 ms | **1.56x** |
+| `rng.standard_exponential((n // 4, 4))` | 4,096 | 10.7 µs | 6.38 µs | **1.68x** |
+| `rng.standard_exponential((n // 4, 4))` | 1,048,576 | 2.45 ms | 1.57 ms | **1.56x** |
+| `rng.standard_exponential(n, dtype=float32)` | 4,096 | 11.4 µs | 4.57 µs | **2.48x** |
+| `rng.standard_exponential(n, dtype=float32)` | 1,048,576 | 2.70 ms | 1.09 ms | **2.48x** |
+| `rng.standard_exponential((n // 4, 4), dtype=float32)` | 4,096 | 11.4 µs | 4.57 µs | **2.48x** |
+| `rng.standard_exponential((n // 4, 4), dtype=float32)` | 1,048,576 | 2.69 ms | 1.09 ms | **2.47x** |
+| `rng.exponential(2.5, size=n)` | 4,096 | 13.0 µs | 6.42 µs | **2.02x** |
+| `rng.exponential(2.5, size=n)` | 1,048,576 | 3.22 ms | 1.57 ms | **2.05x** |
+| `rng.exponential(2.5, size=(n // 4, 4))` | 4,096 | 13.0 µs | 6.42 µs | **2.02x** |
+| `rng.exponential(2.5, size=(n // 4, 4))` | 1,048,576 | 3.22 ms | 1.57 ms | **2.05x** |
+| `rng.standard_normal(n, dtype=float32)` | 4,096 | 26.3 µs | 3.97 µs | **6.61x** |
+| `rng.standard_normal(n, dtype=float32)` | 1,048,576 | 6.58 ms | 936 µs | **7.03x** |
+| `rng.standard_normal((n // 4, 4), dtype=float32)` | 4,096 | 26.3 µs | 4.00 µs | **6.57x** |
+| `rng.standard_normal((n // 4, 4), dtype=float32)` | 1,048,576 | 6.59 ms | 936 µs | **7.04x** |
+| `rng.standard_exponential(n)` (declined) | 16 | 355 ns | 374 ns | +5.2% |
+| `rng.standard_exponential(n, dtype=float32)` (declined) | 16 | 428 ns | 456 ns | +6.6% |
+| `rng.exponential(2.5, size=n)` (declined) | 16 | 366 ns | 387 ns | +5.9% |
+
+On the commit before the new `float32` normal loop (`c446d76c`, load average 9.99), the old loop ran `rng.standard_normal(n, dtype=float32)` in 5.51 µs (4.78x) at 4,096 elements and 1.33 ms (4.98x) at 1,048,576. The new loop is **1.39x** faster at 4,096 and **1.42x** faster at 1,048,576 on x86-64 as well. The threshold stays at 256 elements (`STANDARD_EXPONENTIAL_MIN_N`, `EXPONENTIAL_MIN_N`), for the reason given for [`uniform`](#results-on-arm64).
 
 ### How the exponential draws were checked
 
 - **Against NumPy's compiled functions.** The loops were linked in a harness with `libnpyrandom.a` itself, so that `random_standard_exponential_fill`, `random_standard_exponential_fill_f`, `random_exponential` and `random_standard_normal_fill_f` drew from the same states: 40,000 draws of 0 to 30,000 elements (84 million in all), from random states with and without a cached half word. The bytes and every field of the state agree. A build with AddressSanitizer and UndefinedBehaviorSanitizer passes the same comparison on 20,000 draws, and so does the portable C that stands in where neither NEON nor AVX2 is available.
 - **Through NumPy.** `delivery check --only standard_exponential` and `--only exponential` compare the result, the state after it and the draws that follow. `tests/test_random_hooks.py` adds draws of 10,000,000 elements, which reach the tail thousands of times, every length from 254 to 273, 1,600 short chained draws of each kind, `out=` in both orders, and each form of argument that goes to NumPy.
 - **The tables.** A test reads every table from `ziggurat_tables.h`, checks its digest, and finds its bytes in the `libnpyrandom.a` of the NumPy that is installed.
-- **On x86-64.** The machine used runs no x86-64 code. The AVX2 branches were run there with scalar functions in place of the intrinsics, and the compiled assembly holds no fused multiply-add. The compiled AVX2 code itself runs in the Linux jobs of CI, which make the comparisons through NumPy.
+- **On x86-64.** The compiled AVX2 code runs in the Linux jobs of CI, which make the comparisons through NumPy, and holds no fused multiply-add. Native timings on the Intel Core i5-14600KF are recorded above.
 
 ## `integers`, and what `choice` gets from it
 
@@ -536,14 +601,32 @@ NumPy's time depends on how often it rejects, since each rejection is a branch t
 
 **Choosing how to pack before the loop starts is worth it both ways.** With the test for "no rejection" always made, 10^9 values take 1.43 ns per element instead of 0.61, and ten `uint8` values 0.43 instead of 0.17. With step 3 always done, ten `int64` values take 0.56 ns instead of 0.41.
 
-There are no x86-64 timings, because the native machine could not be reached.
+**On x86-64** (`uv run delivery time --only integers` on an Intel Core i5-14600KF, Python 3.14.10, NumPy 2.5.5, load average 4.56):
+
+| Call | 16 elements | 4,096 elements | 1,048,576 elements | At 1,048,576 |
+|---|---:|---:|---:|---:|
+| `rng.integers(0, 10, size=n)` | 8.48x | 3.69x | **3.34x** | 1.89 ms → 565 µs |
+| `rng.integers(0, 10**9, size=n)` | 8.02x | 6.56x | **6.54x** | 4.10 ms → 627 µs |
+| `rng.integers(0, 10**12, size=n)` | 8.12x | 1.50x | **1.17x** | 1.46 ms → 1.25 ms |
+| `rng.integers(2**64, size=n, dtype=uint64)` | 7.75x | 1.93x | **1.41x** | 1.26 ms → 895 µs |
+| `rng.integers(0, 10, size=n, dtype=int32)` | 7.24x | 3.94x | **3.19x** | 1.77 ms → 555 µs |
+| `rng.integers(2**32, size=n, dtype=uint32)` | 8.54x | 3.85x | **3.11x** | 1.40 ms → 450 µs |
+| `rng.integers(0, 1000, size=n, dtype=int16)` | 7.43x | 5.17x | **4.83x** | 1.41 ms → 293 µs |
+| `rng.integers(0, 1000, size=n, dtype=uint16)` | 8.23x | 5.33x | **4.83x** | 1.41 ms → 292 µs |
+| `rng.integers(-5, 5, size=n, dtype=int8)` | 7.66x | 8.03x | **8.51x** | 1.59 ms → 187 µs |
+| `rng.integers(0, 256, size=n, dtype=uint8)` | 8.59x | 6.12x | **4.92x** | 523 µs → 106 µs |
+| `rng.integers(0, 2, size=n, dtype=bool)` | 9.14x | 11.76x | **19.20x** | 526 µs → 27.4 µs |
+| `rng.choice(1000, size=n)` | 2.02x | 2.71x | **3.25x** | 1.85 ms → 568 µs |
+| `rng.choice(items, size=n)`, 1,000 `float64` items | 2.04x | 2.50x | **1.42x** | 4.56 ms → 3.22 ms |
+
+The scalar call `rng.integers(10)` takes 114 ns instead of 613 ns (**5.36x**). An array of bounds, `rng.integers(0, highs)`, goes to NumPy and costs 1.5% more at 16 elements, 0.3% at 4,096, and 0.1% at 1,048,576. Every timed row beats NumPy at every size, and `10**9` gains 6.54x against 3.34x for `10`, so `INTEGERS_MIN_N = 1`, the scalar path, and `HK_INT_PACK_ONE_IN = 32` hold on x86-64 as well.
 
 ### How the integers were checked
 
 - **As C functions.** The loops were compiled on their own and compared with calls of the installed NumPy, values and state: 147,476 calls and 254 million elements, with ranges that reject from never to nearly half of the units, and both states of the cached half word. NumPy 2.3.0 and 2.4.6 gave the same on 36,173 calls each. Builds with AddressSanitizer and UndefinedBehaviorSanitizer passed on 66,000 fills of exactly sized buffers. The portable C, which stands in where neither NEON nor AVX2 is available, gave NumPy's values and state on 36,173 calls.
 - **Through NumPy.** `delivery check --only integers` compares the result, the state after it and the draws that follow. `tests/test_random_hooks.py` adds draws of 10,000,001 elements for 21 ranges, every length from 1 to 99 and around 256 and 512, chains that mix all the hooked draws, and each form of argument that goes to NumPy, with its result or error.
 - **`choice`.** The tests name the kernel that serves each spelling, or that none does, and compare the elements and the state.
-- **On x86-64.** The machine used runs no x86-64 code. The AVX2 steps were run there with scalar functions in place of the intrinsics, and the compiled assembly holds no fused multiply-add. The compiled AVX2 code itself runs in the Linux jobs of CI, which make the comparisons through NumPy.
+- **On x86-64.** The compiled AVX2 code runs in the Linux jobs of CI, which make the comparisons through NumPy, and holds no fused multiply-add. Native timings on the Intel Core i5-14600KF are recorded above.
 
 ### What was left out of `integers`
 
@@ -649,7 +732,30 @@ On four threads, `rng.random(1_048_576)` is 18 times as fast as NumPy. One threa
 
 Waking the workers costs tens of microseconds in the median call. So the best call gains early, but the median one loses up to 65,536 elements. At 131,072 it gains 1.2x to 1.3x, for up to eight cores of work. At 262,144 it gains 1.6x to 2.0x, and that is the first size where the gain is worth the cores.
 
-There are no x86-64 timings, because the native machine could not be reached. The minimum and the block size rest on ARM64.
+**On x86-64** (Intel Core i5-14600KF, 14 cores / 20 threads, Linux, Python 3.14.10, NumPy 2.5.5, workers asleep before each call, unpinned). Milliseconds, best of 8 to 60 calls, with the median in brackets:
+
+| Call | Elements | NumPy | 1 thread | 2 threads | 4 threads | 8 threads | 4 threads against 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `rng.random(n)` | 131,072 | 0.166 (0.17) | 0.125 (0.16) | 0.112 (0.12) | 0.112 (0.12) | 0.112 (0.15) | not split |
+| `rng.random(n)` | 262,144 | 0.329 (0.33) | 0.245 (0.31) | 0.160 (0.19) | 0.096 (0.11) | 0.092 (0.10) | **2.55x** (med 2.86x) |
+| `rng.random(n)` | 524,288 | 0.650 (0.66) | 0.493 (0.62) | 0.321 (0.37) | 0.163 (0.21) | 0.096 (0.11) | **3.02x** (med 2.91x) |
+| `rng.random(n)` | 1,048,576 | 1.30 (1.32) | 1.01 (1.24) | 0.585 (0.68) | 0.318 (0.39) | 0.185 (0.21) | **3.18x** (med 3.19x) |
+| `rng.random(n)` | 4,194,304 | 7.56 (7.82) | 6.94 (7.25) | 4.17 (4.52) | 2.77 (3.12) | 2.19 (2.52) | **2.51x** (med 2.33x) |
+| `rng.random(n)` | 16,777,216 | 30.2 (30.3) | 27.2 (27.8) | 16.6 (16.8) | 10.8 (11.0) | 7.80 (7.86) | **2.52x** (med 2.53x) |
+| `rng.random(out=x)` | 262,144 | 0.324 (0.33) | 0.225 (0.30) | 0.197 (0.22) | 0.065 (0.07) | 0.061 (0.07) | **3.43x** (med 4.14x) |
+| `rng.random(out=x)` | 1,048,576 | 1.29 (1.33) | 0.957 (1.23) | 0.516 (0.67) | 0.268 (0.35) | 0.147 (0.18) | **3.58x** (med 3.54x) |
+| `rng.random(out=x)` | 4,194,304 | 5.34 (5.40) | 4.40 (4.91) | 2.62 (2.91) | 1.48 (1.63) | 0.795 (0.87) | **2.97x** (med 3.01x) |
+| `rng.random(out=x)` | 16,777,216 | 21.5 (21.6) | 19.1 (19.5) | 11.2 (11.5) | 6.34 (6.52) | 4.57 (4.62) | **3.01x** (med 2.99x) |
+| `rng.uniform(-1.5, 2.5, n)` | 262,144 | 0.509 (0.52) | 0.251 (0.26) | 0.167 (0.20) | 0.099 (0.12) | 0.082 (0.10) | **2.52x** (med 2.16x) |
+| `rng.uniform(-1.5, 2.5, n)` | 1,048,576 | 2.01 (2.02) | 1.01 (1.03) | 0.648 (0.69) | 0.367 (0.40) | 0.193 (0.22) | **2.76x** (med 2.60x) |
+| `rng.uniform(-1.5, 2.5, n)` | 4,194,304 | 10.7 (19.3) | 6.49 (11.2) | 4.93 (6.39) | 3.27 (4.06) | 2.69 (3.64) | **1.99x** (med 2.75x) |
+| `rng.uniform(-1.5, 2.5, n)` | 16,777,216 | 41.7 (42.4) | 24.8 (26.1) | 19.0 (19.6) | 12.2 (14.1) | 11.9 (13.1) | **2.03x** (med 1.86x) |
+| `rng.random(n, dtype=float32)` | 262,144 | 0.353 (0.37) | 0.121 (0.13) | 0.110 (0.11) | 0.111 (0.11) | 0.109 (0.11) | not split |
+| `rng.random(n, dtype=float32)` | 524,288 | 0.701 (0.71) | 0.235 (0.25) | 0.144 (0.19) | 0.083 (0.11) | 0.067 (0.09) | **2.82x** (med 2.23x) |
+| `rng.random(n, dtype=float32)` | 1,048,576 | 1.39 (1.42) | 0.477 (0.50) | 0.280 (0.33) | 0.154 (0.19) | 0.090 (0.11) | **3.10x** (med 2.61x) |
+| `rng.random(n, dtype=float32)` | 16,777,216 | 41.8 (42.5) | 20.1 (20.5) | 9.34 (11.9) | 6.58 (7.44) | 6.54 (6.97) | **3.05x** (med 2.76x) |
+
+The verdict is **go** on x86-64 as well, with `HK_PAR_MIN_RANDOM = 262,144` words. At that threshold, four threads beat one by 2.52x to 3.43x best (2.16x to 4.14x median). At 4,194,304 to 16,777,216 elements, four threads still beat one by 1.99x to 3.05x best (1.86x to 3.01x median), and eight threads reach about 29 GB/s on pre-faulted 128 MB `out=x` (4.57 ms against 19.06 ms on one thread). On Linux, `uv run delivery time` pins the process to a single CPU (`cores.claim()`), so multi-core speed must be timed unpinned rather than through `HOTKERNELS_THREADS=4 uv run delivery time`.
 
 ### How the split was checked
 
@@ -770,6 +876,36 @@ The best time for each size, in ns per element, with NumPy and hotkernels timed 
 | 65,536 | 3.34 | 0.90 | 3.70x | 14.89 | 4.23 | 3.52x |
 
 A call that is left to NumPy pays for the checks of its arguments: 4 ns on 154 ns for `rand()`, and 10 to 30 ns on about 420 ns and 600 ns for 16 elements of `rand` and `randn`.
+
+**On x86-64** (`uv run delivery time --only legacy_random_sample` and `--only legacy_standard_normal` on an Intel Core i5-14600KF, Python 3.14.10, NumPy 2.5.5, load averages 3.34 and 3.55):
+
+| Call | Elements | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|---:|
+| `np.random.rand(n)` | 4,096 | 11.1 µs | 2.42 µs | **4.59x** |
+| `np.random.rand(n)` | 1,048,576 | 2.74 ms | 548 µs | **5.00x** |
+| `np.random.random((n // 4, 4))` | 4,096 | 11.1 µs | 2.39 µs | **4.63x** |
+| `np.random.random((n // 4, 4))` | 1,048,576 | 2.74 ms | 548 µs | **5.00x** |
+| `np.random.randn(n)` | 4,096 | 38.1 µs | 12.8 µs | **2.99x** |
+| `np.random.randn(n)` | 1,048,576 | 9.69 ms | 3.18 ms | **3.04x** |
+| `np.random.standard_normal((n // 4, 4))` | 4,096 | 38.1 µs | 12.7 µs | **3.00x** |
+| `np.random.standard_normal((n // 4, 4))` | 1,048,576 | 9.70 ms | 3.19 ms | **3.04x** |
+| `np.random.rand(n)` (declined) | 16 | 310 ns | 334 ns | +7.8% |
+| `np.random.random((n // 4, 4))` (declined) | 16 | 296 ns | 319 ns | +8.1% |
+| `np.random.randn(n)` (declined) | 16 | 420 ns | 442 ns | +5.3% |
+| `np.random.standard_normal((n // 4, 4))` (declined) | 16 | 392 ns | 409 ns | +4.5% |
+
+The best time for each size on the same Intel Core i5-14600KF, in ns per element, with NumPy and hotkernels timed in turn in one process:
+
+| Elements | `rand`, NumPy | `rand`, hotkernels | | `randn`, NumPy | `randn`, hotkernels | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 3.61 | 1.48 | 2.43x | 8.91 | 3.89 | 2.29x |
+| 512 | 3.20 | 1.04 | 3.08x | 8.76 | 3.45 | 2.54x |
+| 1,024 | 2.94 | 0.80 | 3.67x | 8.77 | 3.27 | 2.68x |
+| 4,096 | 2.70 | 0.60 | 4.53x | 8.83 | 3.05 | 2.89x |
+| 65,536 | 2.61 | 0.52 | 4.96x | 9.11 | 3.00 | 3.04x |
+| 1,048,576 | 2.61 | 0.52 | 5.00x | 9.21 | 3.01 | 3.06x |
+
+The verdict is **go** for both on x86-64 as well: they clear the 1.5x bar and stay well above NumPy at the 256-element minimum.
 
 ### What was tried for the loop of `randn`
 
