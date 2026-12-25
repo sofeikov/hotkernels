@@ -337,3 +337,170 @@ def test_dict_kernels_reject_non_native_byte_order(comp_on):
     codes_u8 = numpy.zeros(10, dtype=numpy.uint8)
     assert fuse._fused.dict_sum_i64_small(codes_u8, numpy.array([0, 1], dtype=">i8")) is None
     assert fuse._fused.dict_cmp_bitmask(numpy.zeros(10, dtype=">u2"), numpy.array([True, False])) is None
+
+
+def test_zero_d_array_comparison_and_promotion(comp_on):
+    """0-d array operands preserve their NumPy scalar dtype in Dictionary and RLE binary ufuncs."""
+    # Dictionary: alternating float32 0.1 and 0.2.
+    x_dict = numpy.where(numpy.arange(N) % 2 == 0, numpy.float32(0.1), numpy.float32(0.2))
+    d = encode_dictionary(x_dict)
+    assert type(d._node.value) is Dictionary
+
+    # RLE: two long runs of float32 0.1 and 0.2.
+    x_rle = numpy.where(numpy.arange(N) < N // 2, numpy.float32(0.1), numpy.float32(0.2))
+    r = encode_rle(x_rle)
+    assert type(r._node.value) is RLE
+
+    scalars = [numpy.array(0.1), numpy.array(0.1, dtype=numpy.float32), 0.1]
+    for dense, enc in ((x_dict, d), (x_rle, r)):
+        for scalar in scalars:
+            assert same_bits(numpy.equal(dense, scalar), comp_on.equal(enc, scalar).gather())
+            assert same_bits(numpy.equal(scalar, dense), comp_on.equal(scalar, enc).gather())
+        # Float64 0-d array never equals float32(0.1).
+        assert numpy.count_nonzero(comp_on.equal(enc, numpy.array(0.1)).gather()) == 0
+        # Arithmetic promotes to float64 with a float64 0-d array, matching NumPy.
+        assert same_bits(dense + numpy.array(0.1), (enc + numpy.array(0.1)).gather())
+        assert same_bits(numpy.array(0.1) + dense, (numpy.array(0.1) + enc).gather())
+
+
+def test_swapped_endian_datetime_and_special_descriptors(comp_on):
+    """Dictionary and RLE materialization preserves byteorder, datetime units, and object descriptors."""
+    codes_u8 = numpy.zeros(N, dtype=numpy.uint8)
+    codes_u16 = numpy.zeros(N, dtype=numpy.uint16)
+    run_ends = numpy.array([N // 2, N], dtype=numpy.int64)
+    palettes = [
+        numpy.array([3, 4], dtype=">i8"),
+        numpy.array([1.5, 2.5], dtype=">f8"),
+        numpy.array([7, 9], dtype=">i4"),
+        numpy.array(["2020-01-01", "2020-01-02"], dtype="M8[D]"),
+        numpy.array([10, 20], dtype="m8[ns]"),
+        numpy.array([b"abcdefgh", b"12345678"], dtype="S8"),
+        numpy.array(["alpha", "beta"], dtype=object),
+    ]
+    for pal in palettes:
+        for codes in (codes_u8, codes_u16):
+            out = from_dictionary(codes, pal).gather()
+            exp = pal[codes]
+            assert out.dtype == exp.dtype
+            assert same_bits(exp, out)
+        rle_out = from_rle(pal, run_ends).gather()
+        rle_exp = numpy.repeat(pal, [N // 2, N - N // 2])
+        assert rle_out.dtype == rle_exp.dtype
+        assert same_bits(rle_exp, rle_out)
+
+    # Check reductions preserve descriptor dtype on M8[D] and >i8.
+    dates = numpy.array(["2020-01-01", "2020-01-02"], dtype="M8[D]")
+    d_dates = from_dictionary(codes_u8, dates)
+    assert same_bits(numpy.min(dates[codes_u8]), comp_on.min(d_dates).gather())
+    be_i8 = numpy.array([3, 4], dtype=">i8")
+    d_be = from_dictionary(codes_u8, be_i8)
+    assert same_bits(numpy.min(be_i8[codes_u8]), comp_on.min(d_be).gather())
+
+    # Byte-swapped codes must return None from C helpers instead of misinterpreting bytes.
+    assert fuse._fused.dict_materialize(numpy.zeros(10, dtype=">u2"), numpy.array([1, 2], dtype=numpy.int64)) is None
+    assert fuse._fused.dict_bincount(numpy.zeros(10, dtype=">u2"), 2) is None
+    assert fuse._fused.rle_materialize(numpy.array([1, 2], dtype=numpy.int64), numpy.array([5, 10], dtype=">i8"), 10) is None
+
+
+def test_encode_dictionary_preserves_signed_zero_and_nan_bits(comp_on):
+    """`encode_dictionary` distinguishes `-0.0` from `+0.0` and distinct NaN payloads."""
+    idx = numpy.arange(N)
+    for dtype, utype in ((numpy.float64, numpy.uint64), (numpy.float32, numpy.uint32)):
+        zeros = numpy.where(idx % 2 == 0, dtype(0.0), dtype(-0.0))
+        dz = encode_dictionary(zeros)
+        assert type(dz._node.value) is Dictionary
+        assert dz._node.value.sorted_palette is False
+        assert same_bits(zeros, dz.gather())
+
+        bits1 = utype(0x7FF8000000000001) if dtype is numpy.float64 else utype(0x7FC00001)
+        bits2 = utype(0xFFF8000000000002) if dtype is numpy.float64 else utype(0xFFC00002)
+        nan1 = numpy.frombuffer(bits1.tobytes(), dtype=dtype)[0]
+        nan2 = numpy.frombuffer(bits2.tobytes(), dtype=dtype)[0]
+        mixed = numpy.where(idx % 4 == 0, nan1, numpy.where(idx % 4 == 1, nan2, numpy.where(idx % 4 == 2, dtype(-1.5), dtype(1.5))))
+        dm = encode_dictionary(mixed)
+        assert type(dm._node.value) is Dictionary
+        assert dm._node.value.sorted_palette is False
+        assert same_bits(mixed, dm.gather())
+
+        # `np.unique` on an unsorted float palette falls back to NumPy and matches NumPy.
+        u_got = comp_on.unique(dm)
+        u_got_arr = u_got.gather() if hasattr(u_got, "gather") else u_got
+        numpy.testing.assert_array_equal(u_got_arr, numpy.unique(mixed))
+        u_cnt_got, cnt_got = comp_on.unique(dm, return_counts=True)
+        u_cnt_exp, cnt_exp = numpy.unique(mixed, return_counts=True)
+        numpy.testing.assert_array_equal(u_cnt_got.gather() if hasattr(u_cnt_got, "gather") else u_cnt_got, u_cnt_exp)
+        assert same_bits(cnt_exp, cnt_got.gather() if hasattr(cnt_got, "gather") else cnt_got)
+
+
+def test_dictionary_unused_slot_errstate_raise_and_call(comp_on):
+    """Unused palette entries must not raise or invoke errstate callbacks; used ones must."""
+    codes = numpy.zeros(N, dtype=numpy.uint8)
+    pal_div = numpy.array([1.0, 2.0, 0.0], dtype=numpy.float64)
+    pal_log = numpy.array([1.0, 2.0, -1.0], dtype=numpy.float64)
+    pal_int = numpy.array([1, 2, 0], dtype=numpy.int64)
+
+    with numpy.errstate(all="raise"):
+        d_div = from_dictionary(codes, pal_div)
+        inv = comp_on.divide(1.0, d_div)
+        assert same_bits(numpy.divide(1.0, pal_div[codes]), inv.gather())
+        assert same_bits(
+            (1.0 / pal_div[codes]) - (1.0 / pal_div[codes]),
+            (inv - comp_on.divide(1.0, d_div)).gather(),
+        )
+
+        d_log = from_dictionary(codes, pal_log)
+        assert same_bits(numpy.log(pal_log[codes]), comp_on.log(d_log).gather())
+
+        d_int = from_dictionary(codes, pal_int)
+        assert same_bits(numpy.floor_divide(1, pal_int[codes]), comp_on.floor_divide(1, d_int).gather())
+
+        # Empty codes with a bad palette entry must also succeed.
+        d_empty = from_dictionary(numpy.empty(0, dtype=numpy.uint8), numpy.array([0.0], dtype=numpy.float64))
+        out_empty = comp_on.divide(1.0, d_empty)
+        assert same_bits(numpy.empty(0, dtype=numpy.float64), out_empty.gather() if hasattr(out_empty, "gather") else out_empty)
+
+        # When slot 2 (0.0) is actually referenced, FloatingPointError must raise.
+        used_codes = numpy.zeros(N, dtype=numpy.uint8)
+        used_codes[-1] = 2
+        with pytest.raises(FloatingPointError):
+            comp_on.divide(1.0, from_dictionary(used_codes, pal_div)).gather()
+
+    # Side-effecting errstate ("call") must not fire for unused entries, and must fire for used ones.
+    events: list[tuple[str, int]] = []
+
+    def _record(err: str, flag: int) -> None:
+        """Record floating-point error callbacks triggered by NumPy."""
+        events.append((err, flag))
+
+    with numpy.errstate(all="call", call=_record):
+        out_unused = comp_on.divide(1.0, from_dictionary(codes, pal_div)).gather()
+    assert not events
+    assert same_bits(numpy.divide(1.0, pal_div[codes]), out_unused)
+
+    used_codes = numpy.zeros(N, dtype=numpy.uint8)
+    used_codes[-1] = 2
+    with numpy.errstate(all="call", call=_record):
+        _ = comp_on.divide(1.0, from_dictionary(used_codes, pal_div)).gather()
+    assert events
+
+
+def test_dictionary_rejects_out_of_bounds_codes(comp_on):
+    """`from_dictionary` raises `IndexError` when any code exceeds `palette.size - 1`."""
+    with pytest.raises(IndexError):
+        from_dictionary(numpy.full(N, 200, dtype=numpy.uint8), numpy.array([5, 7]))
+    with pytest.raises(IndexError):
+        from_dictionary(numpy.full(N, 1000, dtype=numpy.uint16), numpy.arange(300, dtype=numpy.int64))
+    with pytest.raises(IndexError):
+        from_dictionary(numpy.zeros(10, dtype=numpy.uint8), numpy.empty(0, dtype=numpy.int64))
+
+    # Valid boundary cases succeed.
+    pal_2 = numpy.array([5, 7], dtype=numpy.int64)
+    c_edge = numpy.full(N, 1, dtype=numpy.uint8)
+    assert same_bits(pal_2[c_edge], from_dictionary(c_edge, pal_2).gather())
+
+    pal_256 = numpy.arange(256, dtype=numpy.int64)
+    c_full = numpy.arange(N, dtype=numpy.int64).astype(numpy.uint8)
+    assert same_bits(pal_256[c_full], from_dictionary(c_full, pal_256).gather())
+
+    empty_d = from_dictionary(numpy.empty(0, dtype=numpy.uint8), numpy.empty(0, dtype=numpy.int64))
+    assert same_bits(numpy.empty(0, dtype=numpy.int64), empty_d.gather())

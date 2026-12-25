@@ -575,6 +575,10 @@ def from_arrow(arrow_array: Any, *, strict: bool = False) -> "LazyArray":
     return wrap(dense, "from_arrow", strict=strict, owned=False)
 
 
+# Byte widths of float dtypes that can be viewed as unsigned integer bit patterns.
+_FLOAT_BIT_ITEMSIZES = (2, 4, 8)
+
+
 def encode_dictionary(arr: Any, *, max_cardinality: int = 65_536, max_ratio: float = 0.05,
                       probe_size: int = 4_096, strict: bool = False) -> "LazyArray":
     """Opt-in dictionary encode a dense array after a fast prefix cardinality probe.
@@ -586,10 +590,14 @@ def encode_dictionary(arr: Any, *, max_cardinality: int = 65_536, max_ratio: flo
     n = dense.size
     if n < 32_768 or dense.dtype.kind not in ("f", "i", "u", "b"):
         return wrap(dense, "encode_dictionary", strict=strict, owned=False)
+    is_float = dense.dtype.kind == "f"
+    if is_float and dense.dtype.itemsize not in _FLOAT_BIT_ITEMSIZES:
+        return wrap(dense, "encode_dictionary", strict=strict, owned=False)
     cap = min(max_cardinality, int(n * max_ratio))
     if cap < 1:
         return wrap(dense, "encode_dictionary", strict=strict, owned=False)
     flat = dense.ravel()
+    raw = flat.view(f"u{flat.dtype.itemsize}") if is_float else flat
     pn = min(probe_size, n)
     # Reject immediately if the prefix itself exceeds `max_ratio` (e.g., 4096 distinct in 4096 samples = 1.00 > 0.05).
     # Allow a 4x margin for low-cardinality columns whose prefix sees nearly all categories.
@@ -599,17 +607,19 @@ def encode_dictionary(arr: Any, *, max_cardinality: int = 65_536, max_ratio: flo
         if probe_card is not None and probe_card > probe_cap:
             return wrap(dense, "encode_dictionary", strict=strict, owned=False)
     else:
-        probe_u = np.unique(flat[:pn])
+        probe_u = np.unique(raw[:pn])
         if probe_u.size > probe_cap:
             return wrap(dense, "encode_dictionary", strict=strict, owned=False)
-    palette, inv = np.unique(flat, return_inverse=True)
-    if palette.size > cap or palette.size > 65_536:
+    pal_raw, inv = np.unique(raw, return_inverse=True)
+    if pal_raw.size > cap or pal_raw.size > 65_536:
         return wrap(dense, "encode_dictionary", strict=strict, owned=False)
-    code_dtype = np.uint8 if palette.size <= 256 else np.uint16
+    code_dtype = np.uint8 if pal_raw.size <= 256 else np.uint16
     codes = np.ascontiguousarray(inv.astype(code_dtype, copy=False))
+    palette = pal_raw.view(flat.dtype) if is_float else pal_raw
     pal_c = np.ascontiguousarray(palette)
+    # Bit-ordered float palettes are not in numeric value order (negative floats come after positive floats).
     return from_dictionary(codes, pal_c, shape=dense.shape, palette_exact=True,
-                           sorted_palette=True, strict=strict, exposed=False)
+                           sorted_palette=not is_float, strict=strict, exposed=False)
 
 
 def encode_rle(arr: Any, *, max_ratio: float = 0.10, probe_size: int = 4_096,
