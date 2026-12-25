@@ -31,6 +31,49 @@
 # Runs vzeroupper before every ret. Uses only x86-64-v4 instructions.
 # No external calls, no writable data.
 
+# Fast single-quad (4-column) radix-4 butterfly using zmm24..zmm29 twiddles, zmm30 conj.
+# Optionally multiplies output by zmm31 (scale*conj).
+.macro COL_R4_QUAD off, r0, r1, r2, r3, t0, t1, t2, t3, scale=0
+    vmovupd \r0, [rdi + \off]
+    vmovupd \r1, [rsi + \off]
+    vmovupd \r2, [rdx + \off]
+    vmovupd \r3, [rcx + \off]
+
+    vpermilpd \t0, \r1, 0x55
+    vmulpd  \t0, \t0, zmm25
+    vfmaddsub231pd \t0, \r1, zmm24      # b
+
+    vpermilpd \t1, \r2, 0x55
+    vmulpd  \t1, \t1, zmm27
+    vfmaddsub231pd \t1, \r2, zmm26      # c
+
+    vpermilpd \t2, \r3, 0x55
+    vmulpd  \t2, \t2, zmm29
+    vfmaddsub231pd \t2, \r3, zmm28      # d
+
+    vaddpd  \r1, \r0, \t1               # t0
+    vsubpd  \r2, \r0, \t1               # t1
+    vaddpd  \r3, \t0, \t2               # t2
+    vsubpd  \t3, \t0, \t2               # t3
+
+    vaddpd  \r0, \r1, \r3               # y0
+    vsubpd  \r1, \r1, \r3               # y2
+    vpermilpd \t3, \t3, 0x55
+    vxorpd  \t3, \t3, zmm30             # -i * t3
+    vaddpd  \r3, \r2, \t3               # y1
+    vsubpd  \r2, \r2, \t3               # y3
+.if \scale
+    vmulpd  \r0, \r0, zmm31
+    vmulpd  \r3, \r3, zmm31
+    vmulpd  \r1, \r1, zmm31
+    vmulpd  \r2, \r2, zmm31
+.endif
+    vmovupd [rbp + \off], \r0
+    vmovupd [r13 + \off], \r3
+    vmovupd [r14 + \off], \r1
+    vmovupd [r15 + \off], \r2
+.endm
+
 .section .rodata
 .p2align 6
 .Lconst_abs_hi:
@@ -613,6 +656,13 @@ fft_cols_inexact_c128:
     lea     r8, [rax + r11]             # w2
     lea     r9, [r8 + r11]              # w3
 
+    cmp     QWORD PTR [rsp + 64], 8
+    je      .Lradix4_mid_b8
+    cmp     QWORD PTR [rsp + 64], 16
+    je      .Lradix4_mid_b16
+    cmp     QWORD PTR [rsp + 64], 4
+    je      .Lradix4_mid_b4
+
 .p2align 4
 .Lradix4_mid_j:
     vbroadcastsd zmm24, [rax]
@@ -772,6 +822,99 @@ fft_cols_inexact_c128:
     add     rbp, r9
     cmp     rdi, [rsp + 128]
     jb      .Lradix4_mid_k
+    jmp     .Lradix4_mid_done
+
+.p2align 4
+.Lradix4_mid_b4:
+    vbroadcastsd zmm24, [rax]
+    vbroadcastsd zmm25, [rax + 8]
+    vbroadcastsd zmm26, [r8]
+    vbroadcastsd zmm27, [r8 + 8]
+    vbroadcastsd zmm28, [r9]
+    vbroadcastsd zmm29, [r9 + 8]
+    COL_R4_QUAD 0, zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, 0
+    add     rax, 16
+    add     r8, 16
+    add     r9, 16
+    add     rdi, 64
+    add     rsi, 64
+    add     rdx, 64
+    add     rcx, 64
+    add     rbp, 64
+    add     r13, 64
+    add     r14, 64
+    add     r15, 64
+    dec     r10
+    jnz     .Lradix4_mid_b4
+    mov     r9, [rsp + 144]
+    lea     r9, [r9 + r9 * 2]
+    add     rbp, r9
+    cmp     rdi, [rsp + 128]
+    jb      .Lradix4_mid_k
+    jmp     .Lradix4_mid_done
+
+.p2align 4
+.Lradix4_mid_b8:
+    vbroadcastsd zmm24, [rax]
+    vbroadcastsd zmm25, [rax + 8]
+    vbroadcastsd zmm26, [r8]
+    vbroadcastsd zmm27, [r8 + 8]
+    vbroadcastsd zmm28, [r9]
+    vbroadcastsd zmm29, [r9 + 8]
+    COL_R4_QUAD 0,  zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, 0
+    COL_R4_QUAD 64, zmm8, zmm9, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, 0
+    add     rax, 16
+    add     r8, 16
+    add     r9, 16
+    add     rdi, 128
+    add     rsi, 128
+    add     rdx, 128
+    add     rcx, 128
+    add     rbp, 128
+    add     r13, 128
+    add     r14, 128
+    add     r15, 128
+    dec     r10
+    jnz     .Lradix4_mid_b8
+    mov     r9, [rsp + 144]
+    lea     r9, [r9 + r9 * 2]
+    add     rbp, r9
+    cmp     rdi, [rsp + 128]
+    jb      .Lradix4_mid_k
+    jmp     .Lradix4_mid_done
+
+.p2align 4
+.Lradix4_mid_b16:
+    vbroadcastsd zmm24, [rax]
+    vbroadcastsd zmm25, [rax + 8]
+    vbroadcastsd zmm26, [r8]
+    vbroadcastsd zmm27, [r8 + 8]
+    vbroadcastsd zmm28, [r9]
+    vbroadcastsd zmm29, [r9 + 8]
+    COL_R4_QUAD 0,   zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, 0
+    COL_R4_QUAD 64,  zmm8, zmm9, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, 0
+    COL_R4_QUAD 128, zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, 0
+    COL_R4_QUAD 192, zmm8, zmm9, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, 0
+    add     rax, 16
+    add     r8, 16
+    add     r9, 16
+    add     rdi, 256
+    add     rsi, 256
+    add     rdx, 256
+    add     rcx, 256
+    add     rbp, 256
+    add     r13, 256
+    add     r14, 256
+    add     r15, 256
+    dec     r10
+    jnz     .Lradix4_mid_b16
+    mov     r9, [rsp + 144]
+    lea     r9, [r9 + r9 * 2]
+    add     rbp, r9
+    cmp     rdi, [rsp + 128]
+    jb      .Lradix4_mid_k
+
+.Lradix4_mid_done:
 
     mov     r10, [rsp + 120]
     mov     r11, r10
@@ -822,6 +965,13 @@ fft_cols_inexact_c128:
     shl     r11, 4
     lea     r8, [rax + r11]             # w2
     lea     r9, [r8 + r11]              # w3
+
+    cmp     QWORD PTR [rsp + 64], 8
+    je      .Lradix4_final_b8_setup
+    cmp     QWORD PTR [rsp + 64], 16
+    je      .Lradix4_final_b16_setup
+    cmp     QWORD PTR [rsp + 64], 4
+    je      .Lradix4_final_b4_setup
 
 .p2align 4
 .Lradix4_final_j:
@@ -993,6 +1143,91 @@ fft_cols_inexact_c128:
     dec     r10
     jnz     .Lradix4_final_j
 
+    jmp     .Lstrip_next
+
+.Lradix4_final_b4_setup:
+    mov     r12, [rsp + 40]
+    shl     r12, 4                      # o_stride
+.p2align 4
+.Lradix4_final_b4:
+    vbroadcastsd zmm24, [rax]
+    vbroadcastsd zmm25, [rax + 8]
+    vbroadcastsd zmm26, [r8]
+    vbroadcastsd zmm27, [r8 + 8]
+    vbroadcastsd zmm28, [r9]
+    vbroadcastsd zmm29, [r9 + 8]
+    COL_R4_QUAD 0, zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, 1
+    add     rax, 16
+    add     r8, 16
+    add     r9, 16
+    add     rdi, 64
+    add     rsi, 64
+    add     rdx, 64
+    add     rcx, 64
+    add     rbp, r12
+    add     r13, r12
+    add     r14, r12
+    add     r15, r12
+    dec     r10
+    jnz     .Lradix4_final_b4
+    jmp     .Lstrip_next
+
+.Lradix4_final_b8_setup:
+    mov     r12, [rsp + 40]
+    shl     r12, 4                      # o_stride
+.p2align 4
+.Lradix4_final_b8:
+    vbroadcastsd zmm24, [rax]
+    vbroadcastsd zmm25, [rax + 8]
+    vbroadcastsd zmm26, [r8]
+    vbroadcastsd zmm27, [r8 + 8]
+    vbroadcastsd zmm28, [r9]
+    vbroadcastsd zmm29, [r9 + 8]
+    COL_R4_QUAD 0,  zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, 1
+    COL_R4_QUAD 64, zmm8, zmm9, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, 1
+    add     rax, 16
+    add     r8, 16
+    add     r9, 16
+    add     rdi, 128
+    add     rsi, 128
+    add     rdx, 128
+    add     rcx, 128
+    add     rbp, r12
+    add     r13, r12
+    add     r14, r12
+    add     r15, r12
+    dec     r10
+    jnz     .Lradix4_final_b8
+    jmp     .Lstrip_next
+
+.Lradix4_final_b16_setup:
+    mov     r12, [rsp + 40]
+    shl     r12, 4                      # o_stride
+.p2align 4
+.Lradix4_final_b16:
+    vbroadcastsd zmm24, [rax]
+    vbroadcastsd zmm25, [rax + 8]
+    vbroadcastsd zmm26, [r8]
+    vbroadcastsd zmm27, [r8 + 8]
+    vbroadcastsd zmm28, [r9]
+    vbroadcastsd zmm29, [r9 + 8]
+    COL_R4_QUAD 0,   zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, 1
+    COL_R4_QUAD 64,  zmm8, zmm9, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, 1
+    COL_R4_QUAD 128, zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, 1
+    COL_R4_QUAD 192, zmm8, zmm9, zmm10, zmm11, zmm12, zmm13, zmm14, zmm15, 1
+    add     rax, 16
+    add     r8, 16
+    add     r9, 16
+    add     rdi, 256
+    add     rsi, 256
+    add     rdx, 256
+    add     rcx, 256
+    add     rbp, r12
+    add     r13, r12
+    add     r14, r12
+    add     r15, r12
+    dec     r10
+    jnz     .Lradix4_final_b16
     jmp     .Lstrip_next
 
 # ---- Optional trailing radix-2 stage (m == rows / 2, write to `outs`) ---
