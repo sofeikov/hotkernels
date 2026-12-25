@@ -1,4 +1,7 @@
-/* Bit-packed int64 columns: what the residuals of `_bp256.h` mean, and the operations on them.
+/* Bit-packed integer columns: what the residuals of `_bp256.h` mean, and the operations on them.
+ *
+ * A column holds int64 values. An int32 or uint32 array is widened to int64 a block at a time when
+ * it is packed, and narrowed again when it is decoded. Nothing in between knows the difference.
  *
  * A column is cut into blocks of 1,024 values. Each block is stored in one of two forms, with all
  * arithmetic modulo 2^64, so that every int64 input decodes exactly:
@@ -30,6 +33,9 @@
 #define BP_MODE_FOR   0
 #define BP_MODE_DELTA 1
 
+/* Element types of a dense array that goes in or comes out. */
+enum { BP_INT64, BP_INT32, BP_UINT32 };
+
 /* A packed column of `n` values in ceil(n / 1024) blocks. */
 typedef struct {
     size_t n;
@@ -56,16 +62,16 @@ typedef struct {
 /* Choose the form of every block and fill `h`. The payload then needs h->offsets[nblocks] bytes,
  * and the two patch arrays h->patch_ends[nblocks] elements each.
  * `mode` is BP_MODE_AUTO, or the form every block must take. Returns 1 if `x` never falls. */
-int bp_plan_i64(const int64_t *x, size_t n, int mode, const bp_header *h);
+int bp_plan(const void *x, int type, size_t n, int mode, const bp_header *h);
 
-/* Write the payload and the patches `bp_plan_i64` planned. */
-void bp_pack_i64(const int64_t *x, const bp_col *c, uint8_t *payload, uint16_t *patch_at, uint64_t *patch_values);
+/* Write the payload and the patches `bp_plan` planned. */
+void bp_pack(const void *x, int type, const bp_col *c, uint8_t *payload, uint16_t *patch_at, uint64_t *patch_values);
 
 /* Bits for each value, patches included, over `samples` blocks spread evenly from the first to
  * the last: for deciding whether to encode at all. */
-double bp_probe_bits_i64(const int64_t *x, size_t n, int mode, size_t samples);
+double bp_probe_bits(const void *x, int type, size_t n, int mode, size_t samples);
 
-void bp_decode_i64(const bp_col *c, int64_t *out);
+void bp_decode(const bp_col *c, int type, void *out);   /* `type` can hold every value */
 int64_t bp_sum_i64(const bp_col *c);        /* wraps as int64 does */
 int64_t bp_argmin_i64(const bp_col *c);     /* first index of the extreme; n > 0 */
 int64_t bp_argmax_i64(const bp_col *c);
@@ -74,7 +80,8 @@ int64_t bp_argmax_i64(const bp_col *c);
  * significant bit first, with zeros above n. */
 void bp_cmp_bitmask_i64(const bp_col *c, int op, int64_t scalar, uint64_t *words);
 
-void bp_clip_i64(const bp_col *c, int64_t lo, int64_t hi, int64_t *out);   /* lo <= hi */
+/* lo <= hi, and `type` can hold both. */
+void bp_clip(const bp_col *c, int64_t lo, int64_t hi, int type, void *out);
 
 /* Insertion points of the needles in a column that never falls, as np.searchsorted. */
 void bp_searchsorted_i64(const bp_col *c, const int64_t *needles, size_t m, int side_right, int64_t *out);

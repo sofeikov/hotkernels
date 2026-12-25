@@ -1,4 +1,4 @@
-/* Operations on bit-packed int64 columns; the forms are described in `_bitpacked.h`, the layout
+/* Operations on bit-packed integer columns; the forms are described in `_bitpacked.h`, the layout
  * of a block's residuals in `_bp256.h`.
  *
  * Blocks are decoded, compared and summed by whole groups of 256 values. A last block that ends
@@ -52,6 +52,34 @@ static inline unsigned
 bit_length(uint64_t v)
 {
     return v ? 64 - (unsigned)__builtin_clzll(v) : 0;
+}
+
+/* ---- dense arrays of the three element types ---- */
+
+static inline size_t
+type_size(int type)
+{
+    return type == BP_INT64 ? sizeof(int64_t) : sizeof(int32_t);
+}
+
+DEF_VEC(void, widen, (const void *restrict x, size_t n, int type, int64_t *restrict out), {
+    const int32_t *s = x;
+    const uint32_t *u = x;
+    if (type == BP_INT32) for (size_t i = 0; i < n; i++) out[i] = s[i];
+    else for (size_t i = 0; i < n; i++) out[i] = u[i];
+})
+
+DEF_VEC(void, narrow, (const int64_t *restrict x, size_t n, uint32_t *restrict out), {
+    for (size_t i = 0; i < n; i++) out[i] = (uint32_t)x[i];
+})
+
+/* Copy block b of a dense array as int64. */
+static void
+load_block(const void *x, int type, size_t b, size_t count, int64_t *out)
+{
+    const void *at = (const char *)x + b * BP_BLOCK_SIZE * type_size(type);
+    if (type == BP_INT64) memcpy(out, at, count * sizeof(int64_t));
+    else PICK(widen)(at, count, type, out);
 }
 
 /* ---- encoding ---- */
@@ -238,7 +266,7 @@ choose(const int64_t *x, size_t count, const block_stats *s, int mode, int *chos
 }
 
 double
-bp_probe_bits_i64(const int64_t *x, size_t n, int mode, size_t samples)
+bp_probe_bits(const void *x, int type, size_t n, int mode, size_t samples)
 {
     size_t nblocks = blocks_of(n), bytes = 0, values = 0;
     if (samples > nblocks) samples = nblocks;
@@ -247,16 +275,18 @@ bp_probe_bits_i64(const int64_t *x, size_t n, int mode, size_t samples)
     size_t pool = nblocks > samples && block_len(n, nblocks - 1) < BP_BLOCK_SIZE ? nblocks - 1 : nblocks;
     for (size_t k = 0; k < samples; k++) {
         size_t b = samples > 1 ? k * (pool - 1) / (samples - 1) : 0, count = block_len(n, b);
-        block_stats s = PICK(block_scan)(x + b * BP_BLOCK_SIZE, count);
+        int64_t blk[BP_BLOCK_SIZE];
+        load_block(x, type, b, count, blk);
+        block_stats s = PICK(block_scan)(blk, count);
         int chosen;
-        bytes += choose(x + b * BP_BLOCK_SIZE, count, &s, mode, &chosen).bytes;
+        bytes += choose(blk, count, &s, mode, &chosen).bytes;
         values += count;
     }
     return values ? 8.0 * (double)bytes / (double)values : 0.0;
 }
 
 int
-bp_plan_i64(const int64_t *x, size_t n, int mode, const bp_header *h)
+bp_plan(const void *x, int type, size_t n, int mode, const bp_header *h)
 {
     int sorted = 1;
     int64_t blk[BP_BLOCK_SIZE], last = INT64_MIN;
@@ -264,7 +294,7 @@ bp_plan_i64(const int64_t *x, size_t n, int mode, const bp_header *h)
     for (size_t b = 0; b < blocks_of(n); b++) {
         size_t count = block_len(n, b);
         /* Another thread may write to x. All of a header must describe the same values. */
-        memcpy(blk, x + b * BP_BLOCK_SIZE, count * sizeof(int64_t));
+        load_block(x, type, b, count, blk);
         block_stats s = PICK(block_scan)(blk, count);
         int chosen;
         window w = choose(blk, count, &s, mode, &chosen);
@@ -292,13 +322,14 @@ DEF_VEC(void, residuals_delta, (const int64_t *restrict x, size_t n, uint64_t st
 })
 
 void
-bp_pack_i64(const int64_t *x, const bp_col *c, uint8_t *payload, uint16_t *patch_at, uint64_t *patch_values)
+bp_pack(const void *x, int type, const bp_col *c, uint8_t *payload, uint16_t *patch_at, uint64_t *patch_values)
 {
     uint64_t r[BP_BLOCK_SIZE];
+    int64_t blk[BP_BLOCK_SIZE];
     for (size_t b = 0; b < blocks_of(c->n); b++) {
         size_t count = block_len(c->n, b), p = c->patch_ends[b], end = c->patch_ends[b + 1];
-        const int64_t *blk = x + b * BP_BLOCK_SIZE;
         if (c->widths[b] == 0 && p == end) continue;
+        load_block(x, type, b, count, blk);
         if (c->modes[b] == BP_MODE_DELTA) PICK(residuals_delta)(blk, count, (uint64_t)c->steps[b], r);
         else PICK(residuals_for)(blk, count, (uint64_t)c->bases[b], r);
         uint64_t most = bp256_mask(c->widths[b]);
@@ -360,16 +391,32 @@ decode_block(const bp_col *c, size_t b, uint64_t shift, int64_t *out)
     for (; p < end; p++) out[c->patch_at[p]] = (int64_t)(base + c->patch_values[p]);
 }
 
-void
-bp_decode_i64(const bp_col *c, int64_t *out)
+/* Where block b of a dense result is decoded to: the result itself, or `buf` where the type is
+ * narrower or the block ends inside a group. */
+static int64_t *
+decode_target(void *out, int type, size_t b, size_t count, int64_t *buf)
 {
+    return type == BP_INT64 && count % BP256_GROUP == 0 ? (int64_t *)out + b * BP_BLOCK_SIZE : buf;
+}
+
+/* Move a block from `from` to its place in the result, unless it is there. */
+static void
+store_block(void *out, int type, size_t b, size_t count, const int64_t *from)
+{
+    void *to = (char *)out + b * BP_BLOCK_SIZE * type_size(type);
+    if (type != BP_INT64) PICK(narrow)(from, count, to);
+    else if (to != from) memcpy(to, from, count * sizeof(int64_t));
+}
+
+void
+bp_decode(const bp_col *c, int type, void *out)
+{
+    int64_t buf[BP_BLOCK_SIZE];
     for (size_t b = 0; b < blocks_of(c->n); b++) {
         size_t count = block_len(c->n, b);
-        int64_t *dst = out + b * BP_BLOCK_SIZE;
-        if (count % BP256_GROUP == 0) { decode_block(c, b, 0, dst); continue; }
-        int64_t tail[BP_BLOCK_SIZE];
-        decode_block(c, b, 0, tail);
-        memcpy(dst, tail, count * sizeof(int64_t));
+        int64_t *to = decode_target(out, type, b, count, buf);
+        decode_block(c, b, 0, to);
+        store_block(out, type, b, count, to);
     }
 }
 
@@ -509,29 +556,28 @@ bp_cmp_bitmask_i64(const bp_col *c, int op, int64_t scalar, uint64_t *words)
     }
 }
 
-DEF_VEC(void, clamp, (const int64_t *restrict x, size_t n, int64_t lo, int64_t hi, int64_t *restrict out), {
+DEF_VEC(void, clamp, (int64_t *x, size_t n, int64_t lo, int64_t hi), {
     for (size_t i = 0; i < n; i++) {
         int64_t v = x[i] < lo ? lo : x[i];
-        out[i] = v > hi ? hi : v;
+        x[i] = v > hi ? hi : v;
     }
 })
 
 void
-bp_clip_i64(const bp_col *c, int64_t lo, int64_t hi, int64_t *out)
+bp_clip(const bp_col *c, int64_t lo, int64_t hi, int type, void *out)
 {
     int64_t buf[BP_BLOCK_SIZE];
     for (size_t b = 0; b < blocks_of(c->n); b++) {
         size_t count = block_len(c->n, b);
-        int64_t *dst = out + b * BP_BLOCK_SIZE;
+        int64_t *to = decode_target(out, type, b, count, buf);
         if (c->maxs[b] <= lo || c->mins[b] >= hi) {
             int64_t fill = c->maxs[b] <= lo ? lo : hi;
-            for (size_t i = 0; i < count; i++) dst[i] = fill;
-        } else if (c->mins[b] >= lo && c->maxs[b] <= hi && count % BP256_GROUP == 0) {
-            decode_block(c, b, 0, dst);
+            for (size_t i = 0; i < count; i++) to[i] = fill;
         } else {
-            decode_block(c, b, 0, buf);
-            PICK(clamp)(buf, count, lo, hi, dst);
+            decode_block(c, b, 0, to);
+            if (c->mins[b] < lo || c->maxs[b] > hi) PICK(clamp)(to, count, lo, hi);
         }
+        store_block(out, type, b, count, to);
     }
 }
 

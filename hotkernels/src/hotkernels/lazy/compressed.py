@@ -687,7 +687,7 @@ def _wrap_i64(val: int) -> int:
 # Optional C/SIMD prefix probe hooks registered by `fuse.enable()`.
 _probe_dict_fn: Callable[[np.ndarray, int, int], int | None] | None = None
 _probe_rle_fn: Callable[[np.ndarray, int], int | None] | None = None
-# Optional C/SIMD bitpacked int64 hooks registered by `fuse.enable()`.
+# Optional C/SIMD bitpacked integer hooks registered by `fuse.enable()`.
 _bp_encode_fn: Callable[[np.ndarray, int], tuple[tuple[np.ndarray, ...], bool]] | None = None
 _bp_decode_fn: Callable[..., np.ndarray] | None = None
 _bp_probe_fn: Callable[[np.ndarray, int, int], float | None] | None = None
@@ -708,15 +708,15 @@ def set_bitpacked_kernels(
     decode: Callable[..., np.ndarray] | None,
     probe: Callable[[np.ndarray, int, int], float | None] | None,
 ) -> None:
-    """Register or clear C/SIMD bitpacked int64 encode, decode, and probe hooks.
+    """Register or clear C/SIMD bitpacked integer encode, decode, and probe hooks.
 
     Args:
-        encode: Callable mapping `(int64_arr, forced_mode)` to
+        encode: Callable mapping `(int_arr, forced_mode)` to
             `(buffers, sorted_blocks)`, with the buffers in the order of
             `BitpackedInt.buffers`, or None.
-        decode: Callable mapping those buffers and the element count to a 1D
-            `int64` `ndarray`, or None.
-        probe: Callable mapping `(int64_arr, forced_mode, blocks)` to the bits for each value
+        decode: Callable mapping those buffers, the element count and the tag of
+            the element type to a 1D `ndarray`, or None.
+        probe: Callable mapping `(int_arr, forced_mode, blocks)` to the bits for each value
             over that many blocks spread over the array, or None.
     """
     global _bp_encode_fn, _bp_decode_fn, _bp_probe_fn
@@ -730,10 +730,17 @@ BP_BLOCK_SIZE = 1024
 BP_MODE_FOR = 0
 BP_MODE_DELTA = 1
 _I64_DTYPE = np.dtype(np.int64)
+# Element types that are packed, and their tags in `_bitpacked.h`.
+BP_ELEMENT_TYPES = {_I64_DTYPE: 0, np.dtype(np.int32): 1, np.dtype(np.uint32): 2}
+# Most bits for each value, by the bytes of an element, for which packing pays by default.
+BP_MAX_BITS = {8: 24, 4: 16}
 
 
 class BitpackedInt:
-    """Immutable `int64` array packed in blocks of 1,024 values.
+    """Immutable `int64`, `int32` or `uint32` array packed in blocks of 1,024 values.
+
+    The 32-bit types are packed as the `int64` values they stand for, so only
+    `dtype` tells them apart.
 
     A block stores residuals of `bit_widths[b]` bits, in one of two forms, with
     all arithmetic modulo 2**64:
@@ -756,17 +763,16 @@ class BitpackedInt:
     MODE_DELTA = BP_MODE_DELTA
 
     __slots__ = ("payload", "bases", "steps", "mins", "maxs", "bit_widths", "modes", "offsets",
-                 "patch_ends", "patch_at", "patch_values", "shape", "size", "sorted_blocks")
+                 "patch_ends", "patch_at", "patch_values", "shape", "size", "sorted_blocks", "dtype")
 
     # Physical representation tag matching `RepKind.BITPACKED_INT`.
     rep: int = int(RepKind.BITPACKED_INT)
-    # Logical NumPy dtype of a materialized array.
-    dtype: np.dtype = _I64_DTYPE
 
     def __init__(self, payload: np.ndarray, bases: np.ndarray, steps: np.ndarray, mins: np.ndarray,
                  maxs: np.ndarray, bit_widths: np.ndarray, modes: np.ndarray, offsets: np.ndarray,
-                 patch_ends: np.ndarray, patch_at: np.ndarray, patch_values: np.ndarray, shape: tuple[int, ...], size: int | None = None, sorted_blocks: bool = False) -> None:
-        """Create a bit-packed `int64` payload from encoded block buffers.
+                 patch_ends: np.ndarray, patch_at: np.ndarray, patch_values: np.ndarray, shape: tuple[int, ...], size: int | None = None, sorted_blocks: bool = False,
+                 dtype: np.dtype = _I64_DTYPE) -> None:
+        """Create a bit-packed payload from encoded block buffers.
 
         Args:
             payload: 1D C-contiguous `uint8` packed bytes buffer.
@@ -783,6 +789,7 @@ class BitpackedInt:
             shape: Logical array shape.
             size: Optional cached total element count matching `prod(shape)`.
             sorted_blocks: True when the full array is globally non-decreasing.
+            dtype: Element type of the array, one of `BP_ELEMENT_TYPES`.
         """
         self.payload = payload
         self.bases = bases
@@ -798,6 +805,7 @@ class BitpackedInt:
         self.shape = tuple(int(dim) for dim in shape)
         self.size = _shape_size(self.shape) if size is None else int(size)
         self.sorted_blocks = bool(sorted_blocks)
+        self.dtype = np.dtype(dtype)
 
     @property
     def buffers(self) -> tuple[np.ndarray, ...]:
@@ -816,7 +824,7 @@ class BitpackedInt:
         return int(sum(buffer.nbytes for buffer in self.buffers))
 
     def _unpack_python(self) -> np.ndarray:
-        """Decode all blocks into a 1D `int64` array without the C kernels."""
+        """Decode all blocks into a 1D array without the C kernels."""
         out = np.empty(self.size, dtype=_I64_DTYPE)
         for blk in range(self.bases.size):
             start = blk * self.BLOCK_SIZE
@@ -830,22 +838,25 @@ class BitpackedInt:
                 values += np.arange(count, dtype=np.uint64) * self.steps[blk:blk + 1].view(np.uint64)
                 residuals = np.cumsum(residuals, dtype=np.uint64)
             out[start:start + count] = (values + residuals).view(_I64_DTYPE)
-        return out
+        return out.astype(self.dtype, copy=False)
 
     def materialize(self) -> np.ndarray:
-        """Decode into a fresh, owned, C-contiguous dense `int64` `ndarray`.
+        """Decode into a fresh, owned, C-contiguous dense `ndarray`.
 
         Returns:
-            Dense `int64` array of shape `self.shape`.
+            Dense array of shape `self.shape`.
         """
         if self.size == 0:
-            return np.empty(self.shape, dtype=_I64_DTYPE)
-        flat = _bp_decode_fn(*self.buffers, self.size) if _bp_decode_fn is not None else self._unpack_python()
+            return np.empty(self.shape, dtype=self.dtype)
+        if _bp_decode_fn is None:
+            flat = self._unpack_python()
+        else:
+            flat = _bp_decode_fn(*self.buffers, self.size, BP_ELEMENT_TYPES[self.dtype])
         return flat.reshape(self.shape) if flat.shape != self.shape else flat
 
     def __repr__(self) -> str:
         """Return a short diagnostic summary without decoding."""
-        return (f"BitpackedInt(shape={self.shape}, blocks={self.num_blocks}, "
+        return (f"BitpackedInt(shape={self.shape}, dtype={self.dtype}, blocks={self.num_blocks}, "
                 f"patches={self.patch_at.size}, sorted={self.sorted_blocks}, physical_nbytes={self.physical_nbytes})")
 
 
