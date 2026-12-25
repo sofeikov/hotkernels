@@ -271,6 +271,29 @@ Medium and L2/L3-resident sizes (`1,024` to `4,194,304`, except `3.9%` at `4,096
 | 5 | AVX-512 kernels in payoff order: masks -> bitpacked/bitmask -> inexact math -> Stockham FFTs | Each shipped kernel passes `judge check` and beats `x86_64` by `>= 1.02x` natively |
 | 6 | Update `docs/delivery-design.md`, `docs/kernel-findings.md`, `docs/release-design.md`, `docsite/`, and release checklist | `uv run delivery copies` and `uv run docsite build` pass; release workflow includes native AVX-512 check |
 
+## What changed in the building
+
+| Planned | Built | Why |
+|---|---|---|
+| Append `+avx512vbmi2` directly to GNU `as` `-march` | Map `avx512vbmi2` to `avx512_vbmi2` in `_GAS_AVX512_EXT_FLAGS` (`judge/build.py`) | GNU `as` spells the extension with an underscore (`avx512_vbmi2`); `spec.py` keeps the standard `"avx512vbmi2"` name |
+| Symbol renaming decision open between `generate.py` and `objcopy` | Rewrite the single exported symbol in Python (`rename_exported_symbol()` in `hotkernels/tools/generate.py`) | Keeps `meson dist` source distributions inspectable with no `objcopy` step. Wave 0 fixes (`a57b8dac`) also allowed optional spaces around `-` in `.size` expressions (`\.\s*-\s*<name>`) and skipped duplicate untyped `(void)` prototypes for symbols that already receive a typed backing declaration (such as `atan2_inexact_f64_avx512`) |
+| `HK_HAS_FUSED_DISPATCH` unguarded | Guard `hk_fused_init_dispatch()` with `HK_HAS_FUSED_DISPATCH` (`c5c0145c`) | Keeps the prototype `build_fused.py` build working without the package dispatch table |
+| Run QEMU user-mode AVX-512 correctness tests in `ubuntu-latest` CI | Probe `qemu_supports_v4()` in `ci.yml` (`6affdc19`, `f0ac266e`) | Both Ubuntu 24.04 QEMU `8.2.2` (Zen 5 VM) and Ubuntu 26.04 QEMU `10.2.1` (`ubuntu-latest` CI) emit `TCG doesn't support requested feature: CPUID.07H:EBX.avx512*` and crash with `SIGILL` on `argmax_f32/x86_64_avx512`. CI now requires `--static-only` and runs `pytest` natively with `HOTKERNELS_ISA=avx512` to verify AVX2 fallback when TCG lacks `x86-64-v4` |
+| Ubuntu 24.04 `clang 18.1.3` in `infra/gcp-avx512/startup.sh` | Install `clang-21` from `apt.llvm.org` (`cc7d1aad`) | Matches CI (`ubuntu-26.04` / `clang 21`); `frame_u8 (correct)` now passes `judge selftest` on `clang 21.1.8` |
+| Ship `where_f64` and `where_f32` AVX-512 variants | Dropped both in `801b9075` | Each measured `1.017x` over AVX2 uncontended on Zen 5 (`[1.010 – 1.024]` and `[1.007 – 1.028]`), below the `1.02x` keep margin. Seventeen AVX-512 assembly kernels ship |
+| Parallel test isolation in `test_avx512_dispatch.py` | Pass `exist_ok=True` in `test_write_fused_kernel_set_synthetic_avx512` (`97821dd2`) | Avoids collision when re-running against an existing temp directory |
+| `var.profile` used directly in GCP resource names | Replace underscores with hyphens (`name_suffix = replace(var.profile, "_", "-")`) in `infra/gcp-avx512/main.tf` (`6b5684d5`) | GCP rejects underscores in instance and firewall names, blocking `profile=intel_legacy` |
+
+### Cross-hardware verification results
+
+- **macOS ARM64:** `delivery copies` passed, `judge selftest --no-speed` passed (including 4 new AVX-512 checks), and `pytest` passed (`1610 passed` + `13 passed` in `test_avx512_dispatch.py`).
+- **Native AVX2-only (`100.68.165.35`, Intel Core i5-14600KF):** `judge selftest --no-speed` passed (static `x86_64_avx512` passed, `beyond_level` caught, runtime skipped cleanly), `delivery check` passed (`781,780` cases, `456,358` kernel took, `0` failed, zero `SIGILL`), `hotkernels.report()` reported `x86-64-v3 (AVX2)`, and `pytest` passed (`1610 passed`).
+- **Native Zen 5 (`c4d-standard-8`, AMD EPYC 9B45, `clang 21.1.8`):** `frame_u8 (correct)` and `judge selftest --no-speed` passed (runtime `argmax_f32/x86_64_avx512` passed 29,727 cases; `no_vzeroupper` caught). `delivery check` passed under both `HOTKERNELS_ISA=avx512` (`781,780` cases, `0` failed, `86 of 106 kernels, x86-64-v4 (AVX-512 + VBMI2)`) and `HOTKERNELS_ISA=avx2` (`781,780` cases, `0` failed). All 17 shipped assembly kernels beat AVX2 by `1.153x` to `2.422x`. Bitmask/bitpacked C paths reached `15.41x` (`bitmask_where_f64_1M`) and `6.83x` (`bitmask_compress_f32_1M`).
+- **Native Intel Emerald Rapids (`c4-standard-8`, `INTEL(R) XEON(R) PLATINUM 8581C`, family `6` model `207` / `0xCF`, 4 physical cores, `8 MiB` L2/core, `260 MiB` L3, `clang 21.1.8`):** `report()` selected `x86-64-v4 (AVX-512 + VBMI2)` under `auto`/`avx512` and `x86-64-v3 (AVX2)` under `avx2`. `delivery check` passed under both `HOTKERNELS_ISA=avx512` (`781,780` cases, `456,358` kernel took, `0` failed) and `HOTKERNELS_ISA=avx2` (`781,780` cases, `0` failed). All `17/17` shipped assembly kernels passed `judge check --arch x86_64_avx512`. On the 8 compared kernels, 7 beat AVX2 (`1.081x` to `1.904x`) and `fft_inexact_c128` regressed (`0.937x` `[0.913 – 0.962]` vs `1.214x` on Zen 5).
+- **Native Legacy Intel Cascade Lake (`n2-standard-4`, `Intel(R) Xeon(R) CPU @ 2.80GHz`, family `6` model `85` / `0x55`, 2 physical cores, `avx512f/dq/cd/bw/vl`, no `avx512vbmi2`, `clang 21.1.8`):** Under `HOTKERNELS_ISA=auto`, `report()` stayed on `x86-64-v3 (AVX2)` with `throttled_intel=True` and the note `Intel model on 512-bit throttling denylist; kept on x86-64-v3 (set HOTKERNELS_ISA=avx512 to override)`. Under `HOTKERNELS_ISA=avx512`, `report()` switched to `x86-64-v4 (AVX-512)` (without `VBMI2`, keeping `vbmi2` kernels on AVX2) with `forced_override=True`. `delivery check` passed under both `HOTKERNELS_ISA=auto` and `HOTKERNELS_ISA=avx512` (`781,780` cases, `456,358` kernel took, `0` failed).
+
+Full per-kernel Zen 5, Emerald Rapids, and Cascade Lake tables are in [kernel-findings.md](kernel-findings.md#runtime-avx-512-dispatch-x86-64-v4).
+
 ## Exit criterion
 
 - `docs/avx512-design.md` is merged in `docs/`.
