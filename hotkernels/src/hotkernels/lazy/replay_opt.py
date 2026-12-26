@@ -2128,7 +2128,10 @@ def _optimize_tape(
 
     # Pass 1: Local CSE for pure unary ufuncs inside straight-line segments (cleared at loop barriers).
     # The readers of the second result are given the first, wherever they stand, so both must hold one value.
-    unary_cache: dict[tuple[Any, int], int] = {}
+    unary_cache: dict[tuple[Any, ...], int] = {}
+    # The keys of `unary_cache` whose input or result lies in an array, by the root of that array, so
+    # that a write finds what it invalidates without a search through the whole cache.
+    keys_of_root: dict[int, list[tuple[Any, ...]]] = {}
     remap: dict[int, int] = {}
 
     for op in ops:
@@ -2137,8 +2140,9 @@ def _optimize_tape(
         if oc in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST, _replay.OP_ROTATE,
                   _replay.OP_LOOP_BREAK_IF_ZERO):
             unary_cache.clear()
+            keys_of_root.clear()
             continue
-        new_entry: tuple[tuple[Any, int], int] | None = None
+        new_entry: tuple[tuple[Any, ...], int] | None = None
         if oc == _replay.OP_UFUNC_UNARY:
             in_b = op["in_bufs"][0]
             out_b = op["out"]
@@ -2158,15 +2162,13 @@ def _optimize_tape(
                 new_entry = (key, out_b)
         for written in _op_writes(op):
             # Invalidate any cached unary results depending on `written` or its aliasing views.
-            written_root = _root_of(bufs, written)
-            stale = [
-                k for k, v in unary_cache.items()
-                if _root_of(bufs, k[1]) == written_root or _root_of(bufs, v) == written_root
-            ]
-            for k in stale:
-                del unary_cache[k]
+            for stale in keys_of_root.pop(_root_of(bufs, written), ()):
+                unary_cache.pop(stale, None)
         if new_entry is not None:
-            unary_cache[new_entry[0]] = new_entry[1]
+            entry_key, entry_buf = new_entry
+            unary_cache[entry_key] = entry_buf
+            for held in (entry_key[1], entry_buf):
+                keys_of_root.setdefault(_root_of(bufs, held), []).append(entry_key)
 
     ops = [op for op in ops if not op.get("_dead")]
 
