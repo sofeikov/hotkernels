@@ -113,12 +113,12 @@ The ARM64 kernels did this at first, with the interpreter lock held so that no o
 
 **Sparse masks need less.** When at most eight of the 64 are selected, the kernel takes the positions straight from the bits, one after another. It always does so eight times, so there is no loop to mispredict. When no bit is left, the store goes to a spare slot on the kernel's own stack. Real masks also have long stretches that are all False or all True. The kernel skips the first kind, and fills the second with whole vectors, 64 elements at a time.
 
-**What that costs.** The blend put two float64 or four float32 elements in one store. Against it, the new kernel runs at about 0.76x (float64) and 0.48x (float32) with half selected, and at 1.04x and 1.12x with one in twenty.
+**What that costs.** The blend put two float64 or four float32 elements in one store. Against it, the new kernel runs at about 0.74x (float64) and 0.46x (float32) with half selected, and at 1.04x and 1.13x with one in twenty.
 
-**What it achieves,** on float64 with half selected: 5.32x over naive C overall, and 15.5x at a million elements, where it is 17.4x faster than NumPy. These were taken on a busy machine and are rough.
+**What it achieves,** on float64 with half selected: 5.13x over naive C overall, and 15.5x at a million elements, where it is 17.4x faster than NumPy. These were taken at a load average of 4 to 6.
 
 ::: note Reading the jump at 65,536 elements
-The speedup over naive C leaps from about 2.5x to 13x between 4,096 and 65,536 elements. The kernel did not get faster there. Naive C got slower. From 4,096 elements up the judge repeats one input per size, and below about 16,384 elements the branch predictor *memorises* that input, so the branchy reference looks far better than it would on fresh data. The large-size figure is the honest one, and the small-size figures understate the kernel.
+The speedup over naive C leaps from about 2.4x to 13x between 4,096 and 65,536 elements. The kernel did not get faster there. Naive C got slower. From 4,096 elements up the judge repeats one input per size, and below about 16,384 elements the branch predictor *memorises* that input, so the branchy reference looks far better than it would on fresh data. The large-size figure is the honest one, and the small-size figures understate the kernel.
 :::
 
 ## `isin`: membership as a table lookup

@@ -113,14 +113,14 @@ End-to-end Python speedup at **1,048,576 elements** (Apple M1 Pro and Intel Core
 | `np.interp(x, xp, fp)` | float64 | 29.4x | 6.94x |
 | `np.digitize(x, bins)`, 1,000 bin edges | float64 | 26.5x | 25.0x |
 | `np.isin(x, eight_values)` | int64 | 19.0x | 20.7x |
-| `x[mask] = 0.0`, half selected | float64 | 17.2x | 18.2x |
+| `x[mask] = 0.0`, half selected | float64 | 17.4x | 18.2x |
 | `np.sum(x)` | uint8 | 13.2x | 52.0x |
 | `np.cumsum(x)` | int64 | 12.2x | 4.87x |
 | `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 9.42x | 8.73x |
 | `np.argmax(x)` | float32 | 8.96x | 1.37x |
 | `np.clip(x, -0.5, 0.5)` | float32 | 7.62x | 1.05x |
 
-The M1 Pro figure for `x[mask] = 0.0` is from a later run on a busy machine and is rough. On x86-64, NumPy already ships AVX2 loops for `argmax`, `clip`, and `astype`, so those operations gain less there than on Apple Silicon. See [docs/benchmarks.md](docs/benchmarks.md) for all 28 Python statements (16 and 1M elements), all 48 native kernel benchmarks against `clang -O3`, and full methodology caveats.
+The M1 Pro figure for `x[mask] = 0.0` is from a later run than the others, at a load average of about 5. On x86-64, NumPy already ships AVX2 loops for `argmax`, `clip`, and `astype`, so those operations gain less there than on Apple Silicon. See [docs/benchmarks.md](docs/benchmarks.md) for all 28 Python statements (16 and 1M elements), all 48 native kernel benchmarks against `clang -O3`, and full methodology caveats.
 
 ## What it covers
 

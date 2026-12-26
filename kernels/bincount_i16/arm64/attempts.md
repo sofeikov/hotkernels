@@ -130,4 +130,4 @@ What the naive C costs here (Apple clang, `-O3`): on codes uniform in [0, 64) 0.
 - **check:** pass (23,980 cases)
 - **compare:** significantly slower, 0.983x [0.982 – 0.984]: 0.97x for 1,000 counters on uniform codes, 0.98x to 0.99x for the rest.
 - **Kept:** yes, for correctness, although the exemption for a required change asks for "not significantly slower"; the maintainer decides on the pull request
-- **Notes:** the 1-minute load average was 58, so these figures are to be read as ratios. The sibling `bincount_i64` indexes with the registers it tested, and `bincount_u8` cannot leave its 256 counters, so neither needs the change.
+- **Notes:** the 1-minute load average was 58, so these figures are to be read as ratios. Compared again at 3 to 4: 0.984x [0.982 – 0.985], the same 0.97x for 1,000 counters on uniform codes. The sibling `bincount_i64` indexes with the registers it tested, and `bincount_u8` cannot leave its 256 counters, so neither needs the change.
