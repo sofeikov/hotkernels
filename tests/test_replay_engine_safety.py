@@ -918,6 +918,54 @@ def test_dictionary_array_survives_a_rebind_while_the_tape_runs() -> None:
     assert out.split() == ["wrong", "0", "replayed", "True"]
 
 
+@pytest.mark.parametrize("arguments", ["threads=4", "inexact=True", "inexact=True, threads=4"])
+def test_install_options_do_not_change_what_replay_gives(arguments: str) -> None:
+    """Kernels on several threads, and those that are not NumPy's bits, give under replay what they give without it."""
+    out = _run_script(f"""
+        import types
+        import numpy as np, hotkernels
+
+        CALLS = 6
+
+        def update(w, g):
+            w -= g * 0.1
+            w[::2] -= g[::2] * 0.3
+            w[1:] += w[:-1] * 0.5 + g[1:]
+            return (w,)
+
+        def chain(w, g):
+            return ((w * 2.0 + g) * w - g * 0.5,)
+
+        def columns(w, g):
+            t = w[: w.size // 9 * 9].reshape(-1, 9)
+            return np.exp(t[:, 1:8]), np.tanh(t[:, ::2]) * 2.0, np.exp(t).sum(axis=0)
+
+        def outcomes(**options):
+            hotkernels.uninstall()
+            hotkernels.install(**options)
+            seen, replayed = [], 0
+            for dtype in (np.float64, np.float32):
+                for size in (99, 4000 * 9, 250_000):
+                    rng = np.random.default_rng(size)
+                    w0, g = (rng.standard_normal(size).astype(dtype) for _ in range(2))
+                    for fn in (update, chain, columns):
+                        twin = types.FunctionType(fn.__code__.replace(), globals())
+                        hits = hotkernels.replay.stats()["hits"]
+                        w = w0.copy()
+                        for _ in range(CALLS):
+                            result = twin(w, g)
+                            seen.append((w.tobytes(), [part.tobytes() for part in result]))
+                        replayed += hotkernels.replay.stats()["hits"] > hits
+            return seen, replayed
+
+        want, _ = outcomes({arguments})
+        got, replayed = outcomes({arguments}, replay=True)
+        wrong = sum(one != other for one, other in zip(want, got, strict=True))
+        print("wrong", wrong, "replayed", replayed)
+    """)
+    assert out.split() == ["wrong", "0", "replayed", "18"]
+
+
 def test_tape_that_holds_the_last_reference_to_its_function() -> None:
     """Dropping such a tape frees the function's own list of tapes, while `clear()` walks that list."""
     out = _run_script("""
