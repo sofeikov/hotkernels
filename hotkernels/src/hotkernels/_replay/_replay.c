@@ -537,7 +537,27 @@ py_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
         "globals_rebinds", (unsigned long long)replay_g_stats.globals_rebinds);
 }
 
+/* judge_warning(judge, text): what the recorder's entry in `warnings.filters` calls as its `match`.
+ * Every thread that warns while a trace runs meets that entry. For any thread but the tracing one
+ * this answers False without running Python code, so the other thread keeps the interpreter lock and
+ * its walk over the list of filters is not disturbed. */
+static PyObject *
+py_judge_warning(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "judge_warning takes a function and a text");
+        return NULL;
+    }
+    if (replay_tracing_tstate == NULL || replay_tracing_tstate != PyThreadState_Get()) {
+        Py_RETURN_FALSE;
+    }
+    return PyObject_CallOneArg(args[0], args[1]);
+}
+
 static PyMethodDef replay_methods[] = {
+    {"judge_warning", (PyCFunction)(void (*)(void))py_judge_warning, METH_FASTCALL,
+     "judge_warning(judge, text) -> bool"},
     {"enable", py_enable, METH_VARARGS, "enable(replay_trace_callback, warmup=2) -> bool"},
     {"disable", py_disable, METH_NOARGS, "disable() -> None"},
     {"clear", py_clear, METH_NOARGS, "clear() -> None"},
@@ -656,6 +676,10 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "IN_DICT_FAST", IN_DICT_FAST) < 0 ||
         PyModule_AddIntConstant(m, "IN_MODULE", IN_MODULE) < 0 ||
         PyModule_AddIntConstant(m, "MAX_DIMS", MAX_DIMS) < 0 ||
+        PyModule_AddIntConstant(m, "FP_INVALID", FP_INVALID) < 0 ||
+        PyModule_AddIntConstant(m, "FP_DIVBYZERO", FP_DIVBYZERO) < 0 ||
+        PyModule_AddIntConstant(m, "FP_OVERFLOW", FP_OVERFLOW) < 0 ||
+        PyModule_AddIntConstant(m, "FP_UNDERFLOW", FP_UNDERFLOW) < 0 ||
         PyModule_AddIntConstant(m, "IN_NP_FLOAT64", IN_NP_FLOAT64) < 0 ||
         PyModule_AddIntConstant(m, "IN_LAZY_ARRAY", IN_LAZY_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "IN_SCALAR_BOOL", IN_SCALAR_BOOL) < 0 ||

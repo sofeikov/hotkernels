@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import builtins
 import dis
+import inspect
+import sys
 import types
 import weakref
 from dataclasses import dataclass
@@ -66,8 +68,64 @@ ALLOWED_STORED_ATTRS = frozenset({"shape"})
 IDENTITY_CONSTANTS = (None, True, False, Ellipsis)
 # Loads of one local variable, as opposed to the instructions that combine two.
 SINGLE_LOCAL_LOADS = frozenset({"LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK"})
+# Instructions that make a container of the program's values, add to one or search one.
+CONTAINER_INSTRUCTIONS = frozenset({
+    "BUILD_LIST", "BUILD_MAP", "BUILD_CONST_KEY_MAP", "BUILD_SET", "BUILD_TUPLE", "CALL_FUNCTION_EX", "CONTAINS_OP",
+    "DICT_MERGE", "DICT_UPDATE", "LIST_APPEND", "LIST_EXTEND", "MAP_ADD", "SET_ADD", "SET_UPDATE",
+})
+# Loads of an attribute or a method: the second is an instruction of its own in some versions of Python.
+ATTRIBUTE_LOADS = frozenset({"LOAD_ATTR", "LOAD_METHOD"})
+# Methods that search a list or a tuple.
+SEARCHING_METHODS = frozenset({"count", "index", "remove"})
+# Builtins that make a container or search one.
+CONTAINER_BUILTINS = frozenset({"dict", "enumerate", "filter", "frozenset", "list", "map", "reversed", "set",
+                                "sorted", "tuple", "zip"})
 # Loads of a constant that may be the start of a `range`.
 CONST_LOADS = frozenset({"LOAD_CONST", "LOAD_SMALL_INT"})
+
+# Modules in which NumPy defines the functions that `numpy` exports. A function that was replaced in
+# `numpy` before this module was imported is still the original there.
+_NUMPY_HOMES = (
+    "numpy._core", "numpy.lib._function_base_impl", "numpy.lib._index_tricks_impl", "numpy.lib._twodim_base_impl",
+    "numpy.lib._type_check_impl",
+)
+# Names of `numpy` that a program may replace while others trace: the recorder uses none of them.
+_NUMPY_UNUSED = frozenset({
+    "fromfile", "fromregex", "genfromtxt", "load", "loadtxt", "save", "savetxt", "savez", "savez_compressed",
+    "set_printoptions", "get_printoptions", "printoptions", "show_config", "show_runtime", "test",
+})
+# Names that old programs assign to, as in `np.bool = bool`. The recorder uses none of them, and a function that
+# reads one is checked where it does.
+_NUMPY_OLD_ALIASES = frozenset({"bool", "long", "ulong"})
+
+
+def _genuine_numpy() -> dict[str, Any]:
+    """List what `numpy` exports, without what a program has put there.
+
+    Returns:
+        Object by name.
+    """
+    homes = [vars(sys.modules[name]) for name in _NUMPY_HOMES if name in sys.modules]
+    return {
+        name: value for name, value in dict(vars(np)).items()
+        if not name.startswith("__") and type(value) is not types.ModuleType and name not in _NUMPY_UNUSED
+        and all(home.get(name, value) is value for home in homes)
+    }
+
+
+# NumPy's own objects by the name `numpy` exports them under. A test such as `value is np.sum` would
+# compare with whatever a program has put in the place of `np.sum`.
+GENUINE_NUMPY: dict[str, Any] = _genuine_numpy()
+# One name for each of NumPy's functions, by the function's identity.
+_NUMPY_FUNCTION_NAMES: dict[int, str] = {
+    id(value): name for name, value in GENUINE_NUMPY.items()
+    if callable(value) and not isinstance(value, (type, np.ufunc))
+}
+# Identities of the ufuncs that NumPy itself defines. Any other ufunc may run Python code, as those of
+# `np.frompyfunc` do.
+_NUMPY_UFUNCS = frozenset(
+    id(value) for value in vars(sys.modules["numpy._core.umath"]).values() if type(value) is np.ufunc
+)
 
 # Builtins used as they are: each depends on its arguments alone and keeps nothing.
 PURE_BUILTINS = frozenset({
@@ -89,6 +147,9 @@ class CodeFacts:
     global_names: frozenset[str]
     # Offsets of the calls of `range` whose result a `for` statement iterates over directly.
     loop_sites: frozenset[int]
+    # Whether the code can put a number into a container or look for one in it. Python then compares by identity
+    # first, which only a NaN shows.
+    uses_containers: bool
 
 
 # Facts of the code objects seen so far.
@@ -142,7 +203,8 @@ def _instruction_refusal(
     if name == "LOAD_ATTR" and str(ins.argval).startswith("_"):
         return f"use of the attribute {ins.argval}"
     if name == "IS_OP":
-        if (previous is None or previous.opname != "LOAD_CONST"
+        # Another path may jump here with its own object, as in `x is (y if flag else None)`.
+        if (previous is None or previous.opname != "LOAD_CONST" or ins.is_jump_target
                 or not any(previous.argval is const for const in IDENTITY_CONSTANTS)):
             return "a test of identity between two objects"
     return None
@@ -227,19 +289,24 @@ def code_facts(code: types.CodeType) -> CodeFacts:
     instrs = _instructions(code)
     names: set[str] = set()
     refusal: str | None = None
+    uses_containers = code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS) != 0
     previous: dis.Instruction | None = None
     for ins in instrs:
         refusal = refusal or _instruction_refusal(ins, previous, code)
         if ins.opname == "LOAD_GLOBAL":
             names.add(ins.argval)
+        uses_containers = (uses_containers or ins.opname in CONTAINER_INSTRUCTIONS
+                           or ins.opname in ATTRIBUTE_LOADS and ins.argval in SEARCHING_METHODS)
         previous = ins
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
             inner = code_facts(const)
             refusal = refusal or inner.refusal
             names |= inner.global_names
+            uses_containers = uses_containers or inner.uses_containers
     sites = _find_loop_sites(code, instrs) if refusal is None else frozenset()
-    facts = CodeFacts(refusal, frozenset(names), sites)
+    uses_containers = uses_containers or not names.isdisjoint(CONTAINER_BUILTINS)
+    facts = CodeFacts(refusal, frozenset(names), sites, uses_containers)
     _FACTS[code] = facts
     return facts
 
@@ -432,13 +499,16 @@ def is_immutable_value(value: Any) -> bool:
         return True
     if type(value) in (bool, int, float, complex, str, bytes):
         return True
-    if isinstance(value, np.dtype):
-        return value.names is None
-    if isinstance(value, np.generic):
-        return type(value) is np.dtype(type(value)).type and not isinstance(value, (np.void, np.object_))
-    if isinstance(value, type):
+    # The type decides, since `isinstance` asks an object for its `__class__`, which can run Python code.
+    kind = type(value)
+    if issubclass(kind, np.dtype):
+        # The results of a tape have no metadata.
+        return value.names is None and value.metadata is None
+    if issubclass(kind, np.generic):
+        return kind is np.dtype(kind).type and not issubclass(kind, (np.void, np.object_))
+    if issubclass(kind, type):
         return issubclass(value, np.generic) and value.__module__ == "numpy"
-    if type(value) in (tuple, frozenset):
+    if kind in (tuple, frozenset):
         return all(is_immutable_value(item) for item in value)
     return False
 
@@ -446,16 +516,53 @@ def is_immutable_value(value: Any) -> bool:
 def _numpy_function(value: Any) -> str | None:
     """Give the name under which `numpy` exports a function.
 
+    The object is not touched: reading an attribute of it could run Python code.
+
     Args:
         value: An object found in a module's globals, such as after `from numpy import dot`.
 
     Returns:
         The public name, or None when the object is not one of NumPy's own functions.
     """
-    name = getattr(value, "__name__", None)
-    if isinstance(value, type) or not callable(value) or not isinstance(name, str):
-        return None
-    return name if getattr(np, name, None) is value else None
+    return _NUMPY_FUNCTION_NAMES.get(id(value))
+
+
+def is_numpy_ufunc(value: Any) -> bool:
+    """Say whether an object is one of the ufuncs that `numpy` exports.
+
+    Args:
+        value: Any object.
+
+    Returns:
+        False for a ufunc of another library or of the program.
+    """
+    return id(value) in _NUMPY_UFUNCS
+
+
+def check_numpy_is_genuine() -> None:
+    """Stop the trace when a function of `numpy` has been replaced, for instance by `mock.patch`.
+
+    The recorder calls NumPy itself, and would call the replacement.
+
+    Raises:
+        _TraceAbort: When `numpy` does not export its own objects.
+    """
+    now = vars(np)
+    for name, value in GENUINE_NUMPY.items():
+        if now.get(name) is not value and name not in _NUMPY_OLD_ALIASES:
+            raise _TraceAbort(f"np.{name} has been replaced")
+
+
+def numpy_module(value: Any) -> bool:
+    """Say whether an object is `numpy`, or the lazy layer's stand-in for it.
+
+    Args:
+        value: Any object.
+
+    Returns:
+        False for a submodule, and for the stand-in of one.
+    """
+    return value is np or (type(value) is LazyNumPy and value._module is np)
 
 
 def _has_plain_defaults(func: types.FunctionType) -> bool:
@@ -476,8 +583,13 @@ class TraceNamespace:
 
     Attributes:
         mapping: The dictionary that the traced copy of the function runs in.
-        global_guards: `(name, object)` for each global the function can load;
-            the object is `NotImplemented` for a name that must stay absent.
+        global_guards: `(name, object)` for each global whose value the traced
+            call can see; the object is `NotImplemented` for a name that must stay absent.
+        helper_guards: `(name, code, defaults, keyword defaults)` for each
+            function that the traced call can run a copy of.
+        bound_guards: Names of the globals that have a stand-in. The traced call
+            can learn only that the name is bound, and not to `None`, `True`,
+            `False` or `...`, so the guard needs no reference to the object.
         builtin_guards: `(name, object)` for each builtin the function can load.
         array_names: Names of global arrays, for the caller to wrap.
     """
@@ -496,6 +608,8 @@ class TraceNamespace:
         # An empty dictionary, so that a name missing below is a NameError and not a real builtin.
         self.mapping: dict[str, Any] = {"__builtins__": {}}
         self.global_guards: list[tuple[str, Any]] = []
+        self.helper_guards: list[tuple[str, types.CodeType, Any, Any]] = []
+        self.bound_guards: list[str] = []
         self.builtin_guards: list[tuple[str, Any]] = []
         self.array_names: list[str] = []
         self._globals = f_globals
@@ -533,33 +647,53 @@ class TraceNamespace:
             self.array_names.append(name)
             self.mapping[name] = _Unsafe(name)
             return
-        self.global_guards.append((name, value))
-        self.mapping[name] = self._safe_form(name, value)
+        safe = self._safe_form(value)
+        if safe is not None or value is None:
+            self.global_guards.append((name, value))
+            self.mapping[name] = safe
+        elif not self._resolve_helper(name, value):
+            self.bound_guards.append(name)
+            self.mapping[name] = _Unsafe(name)
 
-    def _safe_form(self, name: str, value: Any) -> Any:
-        """Choose what the traced call sees for a global that is not an array.
+    def _safe_form(self, value: Any) -> Any:
+        """Choose what the traced call sees for a global that a guard can fix.
+
+        Args:
+            value: The real object, which is only looked at, never asked.
+
+        Returns:
+            The object itself, a recording form of it, or None when there is neither.
+        """
+        if numpy_module(value):
+            return self._proxy_np
+        # `NotImplemented` marks an absent name in the guards.
+        if (is_immutable_value(value) and value is not NotImplemented) or is_numpy_ufunc(value):
+            return value
+        numpy_name = _numpy_function(value)
+        return None if numpy_name is None else self._proxy_np.recording_function(numpy_name)
+
+    def _resolve_helper(self, name: str, value: Any) -> bool:
+        """Give the traced call a copy of a function of the same module.
 
         Args:
             name: The global's name.
             value: The real object.
 
         Returns:
-            The object itself, a recording form of it, or a stand-in.
+            False when the object is not a function that can be copied.
         """
-        if value is np or isinstance(value, LazyNumPy):
-            return self._proxy_np
-        if is_immutable_value(value) or isinstance(value, np.ufunc):
-            return value
-        numpy_name = _numpy_function(value)
-        if numpy_name is not None:
-            return _NumPyFunction(self._proxy_np, numpy_name)
-        if (type(value) is types.FunctionType and value.__globals__ is self._globals
-                and value.__closure__ is None and _has_plain_defaults(value)):
-            facts = code_facts(value.__code__)
-            if facts.refusal is None:
-                self._pending.extend(facts.global_names)
-                return self.rebind(value)
-        return _Unsafe(name)
+        if (type(value) is not types.FunctionType or value.__globals__ is not self._globals
+                or value.__closure__ is not None or not _has_plain_defaults(value)):
+            return False
+        code, defaults = value.__code__, value.__defaults__
+        kwdefaults = None if value.__kwdefaults__ is None else dict(value.__kwdefaults__)
+        facts = code_facts(code)
+        if facts.refusal is not None:
+            return False
+        self._pending.extend(facts.global_names)
+        self.helper_guards.append((name, code, defaults, kwdefaults))
+        self.mapping[name] = _Helper(self.rebind(value))
+        return True
 
     def rebind(self, func: types.FunctionType) -> types.FunctionType:
         """Copy a function so that it runs in this namespace.
@@ -575,30 +709,37 @@ class TraceNamespace:
         return copy
 
 
-class _NumPyFunction(FailClosed):
-    """Recording form of a function imported from `numpy` by name."""
+class _Helper(FailClosed):
+    """Stand-in for a function of the same module: it can be called and is true, and nothing else.
 
-    def __init__(self, proxy_np: Any, name: str) -> None:
-        """Remember the function's name.
+    Each global name has a stand-in of its own. The guard compares what the
+    function does and not which object it is, so `ACTIVATION == relu`, or a
+    look-up of the function in a dictionary, stops the trace.
+    """
+
+    def __init__(self, copy: types.FunctionType) -> None:
+        """Wrap a copy of the function.
 
         Args:
-            proxy_np: The recording form of `numpy`.
-            name: The name `numpy` exports the function under.
+            copy: The function as `TraceNamespace.rebind` makes it.
         """
-        self._proxy_np = proxy_np
-        self._name = name
+        self._copy = copy
+
+    def __bool__(self) -> bool:
+        """Give the truth value of every function, for `act = act or relu`."""
+        return True
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """Record the call as `np.<name>(...)`.
+        """Run the copy.
 
         Args:
             *args: Positional arguments.
             **kwargs: Keyword arguments.
 
         Returns:
-            What the recording form returns.
+            What the function returns.
         """
-        return getattr(self._proxy_np, self._name)(*args, **kwargs)
+        return self._copy(*args, **kwargs)
 
 
 def _is_lazy_array(value: Any) -> bool:
@@ -612,7 +753,7 @@ def _is_lazy_array(value: Any) -> bool:
     """
     from . import array as lazy_array
 
-    return isinstance(value, lazy_array.LazyArray)
+    return issubclass(type(value), lazy_array.LazyArray)
 
 
 class ReadOnlyDict(dict):

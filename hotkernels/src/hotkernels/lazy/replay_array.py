@@ -4,12 +4,11 @@ from __future__ import annotations
 import functools
 import math
 import operator
-import warnings
 from typing import Any
 
 import numpy as np
 
-from .replay_admission import FailClosed, RecordedType, is_immutable_value
+from .replay_admission import GENUINE_NUMPY, FailClosed, RecordedType, is_immutable_value, is_numpy_ufunc
 from .replay_ir import (
     LEGACY_F64_BINARY_UFUNCS,
     LEGACY_F64_UNARY_UFUNCS,
@@ -65,43 +64,24 @@ _OVERFLOWING_UFUNCS = frozenset({
 
 # Operators of complex scalars whose ufunc computes the same. The others differ in the last digit of a product
 # or a magnitude, or in the order of numbers with a NaN.
-_SAME_FOR_COMPLEX = frozenset({np.add, np.subtract, np.negative, np.positive, np.equal, np.not_equal})
+_SAME_FOR_COMPLEX = frozenset({
+    np.add, np.subtract, np.multiply, np.true_divide, np.negative, np.positive, np.equal, np.not_equal,
+})
 # Exponents for which `np.power` calls another routine than the C library's `pow`, which `**` between scalars calls.
 _SPECIAL_EXPONENTS = (-1.0, 0.5, 2.0)
 
 # Which ufunc `a ** b` calls, by `(dtype, 0-d array?, exponent type, exponent, in place?)`.
 _POWER_UFUNCS: dict[tuple[Any, ...], tuple[Any, int]] = {}
 
-# First version of NumPy that warns of `array.shape = ...`, and how that warning begins.
+# First version of NumPy that warns of `array.shape = ...`.
 _SHAPE_WARNING_VERSION = "2.5.0"
-_SHAPE_WARNING_TEXT = "Setting the shape on a NumPy array has been deprecated"
-# What a warning filter can do so that each call of a function shows its warning, and not only the first.
-_REPEATING_ACTIONS = ("always", "all", "error")
 
 # Position of `dtype` among the arguments of `np.linspace`.
 _LINSPACE_DTYPE = 5
 
 
-def _shape_warning_repeats() -> bool:
-    """Say whether each `array.shape = ...` of the program warns, or raises, under the present filters.
-
-    A filter for one module counts as well, since the tape is not told which module asks.
-
-    Returns:
-        False when the warning is ignored, or shown once for each line, which the calls before the trace have done.
-    """
-    if np.lib.NumpyVersion(np.__version__) < _SHAPE_WARNING_VERSION:
-        return False
-    for action, message, category, module, _line in warnings.filters:
-        if not issubclass(DeprecationWarning, category) or (message and not message.match(_SHAPE_WARNING_TEXT)):
-            continue
-        if action in _REPEATING_ACTIONS:
-            return True
-        if module is None:
-            return False
-    return False
-
-
+# The binary ufuncs that look only at whether an element is zero.
+LOGICAL_UFUNCS = frozenset({np.logical_and, np.logical_or, np.logical_xor})
 # From this size on, NumPy's operators reuse the memory of an operand that is a temporary (`NPY_MIN_ELIDE_BYTES`).
 ELIDED_BYTES = 256 * 1024
 # The operators for which NumPy reuses a temporary on the right as well.
@@ -119,6 +99,19 @@ def _power_is_libm() -> bool:
     """
     loops = np.lib.introspect.opt_func_info(func_name="^power$").get("power", {})
     return bool(loops) and all(loop["current"].startswith("baseline") for loop in loops.values())
+
+
+def _is_float64_beside_float64(operand: Any) -> bool:
+    """Say whether a scalar operand enters an operator as `float64` when the other operand has that type.
+
+    Args:
+        operand: A traced or plain number.
+
+    Returns:
+        True for a `float64`, and for a Python integer or float, which take the type of the other operand.
+    """
+    value = _unwrap_plain(operand)
+    return type(value) in (int, float, np.float64)
 
 
 def _check_scalar_operator(ufunc: Any, operands: tuple[Any, ...]) -> None:
@@ -241,8 +234,8 @@ def _reads_what_it_wrote(target: np.ndarray, source: np.ndarray) -> bool:
         source: Array of one dimension or none that is read, broadcast to the target.
 
     Returns:
-        False when no element of the source shares a byte with a target element of another position. The order
-        of the copy then does not matter.
+        False when each element of the source is read before a target element that shares a byte with it is
+        written, as in `x[:3] = x[:6:2]`.
     """
     count = target.size
     if count <= 1:
@@ -256,9 +249,13 @@ def _reads_what_it_wrote(target: np.ndarray, source: np.ndarray) -> bool:
         # Count from the other end, so that the target runs forward.
         read = read[::-1] - (count - 1) * step
         step = -step
+        offset, read_step = int(read[0]), -read_step
     first = np.maximum((read - target.itemsize) // step + 1, 0)
     last = np.minimum((read + source.itemsize - 1) // step, count - 1)
-    return bool(np.any((first <= last) & ((first < position) | (last > position))))
+    # NumPy copies from the last element to the first if the source starts before the target and reaches it.
+    backward = offset < 0 and offset + count * read_step > 0
+    written_before = last > position if backward else first < position
+    return bool(np.any((first <= last) & written_before))
 
 
 def _check_real_target(source: np.dtype, target: np.dtype) -> None:
@@ -1371,6 +1368,25 @@ def _operand_type(operand: Any, dtype: np.dtype) -> tuple[str, Any, int]:
     return kind, operand, _scalar_typenum(dtype, operand)
 
 
+def _check_truth_operand(operand: Any, loop_type: int) -> None:
+    """Stop the trace if NumPy takes the truth value of a number before it converts the number.
+
+    `np.logical_and(x, 1e-46)` is about whether the number is zero, and it is not, but as a `float32` it is.
+
+    Args:
+        operand: An operand of `np.logical_and`, `np.logical_or` or `np.logical_xor`.
+        loop_type: Typenum of the loop's input.
+
+    Raises:
+        _TraceAbort: When the conversion may change a number to zero.
+    """
+    if isinstance(operand, TracedArray):
+        return
+    value = _unwrap_plain(operand)
+    if isinstance(value, (float, complex, np.inexact)) and np.asarray(value).dtype != _typenum_to_dtype(loop_type):
+        raise _TraceAbort("the truth value of a number that is converted first")
+
+
 def _scalar_typenum(dtype: np.dtype, value: Any) -> int:
     """Find the type a scalar operand has beside an array or a scalar.
 
@@ -1552,6 +1568,10 @@ class _TracedScalar(RecordedNumber):
             other = _index_operand(self._tracer, other, self._val.dtype)
         if isinstance(other, (_TracedScalar, _TracedFloat)) or _is_plain_scalar(other):
             operands = (other, self) if reverse else (self, other)
+            if ufunc is np.power and all(_is_float64_beside_float64(operand) for operand in operands):
+                # `**` of two `float64` numbers calls the C library, as the loop of `np.float_power` does. The
+                # loop of `np.power` takes another way for some exponents and on some processors.
+                return self._emit_scalar_ufunc(np.float_power, operands)
             _check_scalar_operator(ufunc, operands)
             return self._emit_scalar_ufunc(ufunc, operands)
         raise _TraceAbort(f"unsupported scalar operand {type(other)}")
@@ -1795,8 +1815,8 @@ class TracedArray(RecordedValue):
             raise _TraceAbort("in-place shape assignment requires contiguous static array")
         if self._tracer.bufs[self._tracer.root_buf(self._buf_id)].kind == _replay.BUF_INPUT:
             raise _TraceAbort("in-place shape assignment to an argument")
-        if _shape_warning_repeats():
-            raise _TraceAbort("in-place shape assignment, which warns on every call")
+        if np.lib.NumpyVersion(np.__version__) >= _SHAPE_WARNING_VERSION:
+            raise _TraceAbort("in-place shape assignment, of which NumPy warns")
         self._tracer.reshaped_roots.add(self._tracer.root_buf(self._buf_id))
         self._val = self._val.reshape(new_shape)
         bid = self._tracer.new_view(self._buf_id, self._val, self._val, 0)
@@ -2370,6 +2390,9 @@ class TracedArray(RecordedValue):
         loop_types = _resolve_ufunc_types(ufunc, (actual[0][2], actual[1][2]))
         loop_in = loop_types[:2]
         loop_out = loop_types[2]
+        if ufunc in LOGICAL_UFUNCS:
+            for (_kind, operand, _actual_t), loop_type in zip(actual, loop_in):
+                _check_truth_operand(operand, loop_type)
         _ufunc_loop_index(ufunc, tuple(loop_in), loop_out)
 
         if out_ta is None:
@@ -2821,6 +2844,8 @@ class TracedArray(RecordedValue):
                         and not np.issubdtype(acc_dtype, np.complexfloating)):
                     raise _TraceAbort("complex initial for real reduction emits ComplexWarning")
                 init_is_traced = True
+                if not np.can_cast(initial._val.dtype, acc_dtype, "safe"):
+                    raise _TraceAbort("an initial value that its type may not hold")
                 init_sid = initial._scalar_id
             elif _is_plain_scalar(initial):
                 if isinstance(initial, (complex, np.complexfloating)) and not np.issubdtype(acc_dtype, np.complexfloating):
@@ -3123,6 +3148,8 @@ class TracedArray(RecordedValue):
                 raise _TraceAbort(f"unsupported var mean type {type(mean)}")
             if in_dtype.kind != "c" and np.asarray(_unwrap_plain(mean_arg)).dtype.kind == "c":
                 raise _TraceAbort("var of real elements with a complex mean")
+            if np.result_type(src._val.dtype, _unwrap_plain(mean_arg)) != np.result_type(src._val.dtype, eff_dtype):
+                raise _TraceAbort("var with a mean of a wider type")
 
         rcount_kd, is_dyn_cnt = self._reduce_count(axis, True, w_ta, where_false, ddof_f)
         ref_kw: dict[str, Any] = {
@@ -5522,8 +5549,85 @@ def _refuse_call(*args: Any, **kwargs: Any) -> Any:
     raise _TraceAbort("unsupported call")
 
 
+# Functions of `numpy` that `_dispatch_traced_np_func` records.
+RECORDED_FUNCTIONS = frozenset({
+    "all", "amax", "amin", "any", "arange", "argmax", "argmin", "array", "asarray", "clip", "compress", "copy",
+    "count_nonzero", "dot", "empty", "empty_like", "flatnonzero", "full", "full_like", "imag", "linspace", "max",
+    "mean", "min", "ndindex", "nonzero", "ones", "ones_like", "real", "sum", "take", "tri", "var", "where", "zeros",
+    "zeros_like",
+})
+
+
+class _NumPyFunction(FailClosed):
+    """Recording form of one of NumPy's functions.
+
+    The guards fix which function a name refers to, so two of these can be
+    compared and looked up as the functions themselves can.
+    """
+
+    def __init__(self, tracer: _Tracer, func: Any) -> None:
+        """Wrap a function.
+
+        Args:
+            tracer: Active trace recorder.
+            func: NumPy's own function.
+        """
+        self._tracer = tracer
+        self._func = func
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Record a call of the function.
+
+        Args:
+            *args: Positional arguments.
+            **kwargs: Keyword arguments.
+
+        Returns:
+            What the recording form returns.
+        """
+        return _dispatch_traced_np_func(self._tracer, self._func, args, kwargs)
+
+    def __eq__(self, other: Any) -> bool:
+        """Compare as the functions do, by identity.
+
+        Args:
+            other: Another function or value of the traced call.
+
+        Returns:
+            True for the same function.
+        """
+        if type(other) is _NumPyFunction:
+            return self._func is other._func
+        if is_numpy_ufunc(other) or is_immutable_value(other):
+            return False
+        raise _TraceAbort(f"comparison of np.{self._func.__name__} with {type(other).__name__}")
+
+    def __ne__(self, other: Any) -> bool:
+        """Compare as `__eq__` does.
+
+        Args:
+            other: Another function or value of the traced call.
+
+        Returns:
+            False for the same function.
+        """
+        return not self == other
+
+    def __bool__(self) -> bool:
+        """Give the truth value of every function, for `op = op or np.mean`."""
+        return True
+
+    def __hash__(self) -> int:
+        """Give the hash of the function itself, so that a set has the same order as in the plain call."""
+        return hash(self._func)
+
+
 class _TracedNumPy(FailClosed):
-    """Recording form of the `numpy` module in the traced call."""
+    """Recording form of the `numpy` module in the traced call.
+
+    Attributes:
+        guards: What the traced call read from `numpy`, by name.
+    """
 
     def __init__(self, tracer: _Tracer) -> None:
         """Initialise the tracing NumPy proxy.
@@ -5532,31 +5636,44 @@ class _TracedNumPy(FailClosed):
             tracer: Active trace recorder.
         """
         self._tracer = tracer
+        self.guards: dict[str, Any] = {}
+        # One recording form for each name, so that an iteration of a loop finds what the one before found.
+        self._functions: dict[str, _NumPyFunction] = {}
+        self._array_type = RecordedType(np.ndarray, _refuse_call)
 
     def __getattr__(self, name: str) -> Any:
-        """Resolve NumPy attributes, wrapping factory/array functions to trace them."""
-        if self._tracer.current_mode() == "plain":
-            return getattr(np, name)
-        if not hasattr(np, name):
-            raise _TraceAbort(f"numpy has no attribute {name}")
-        attr = getattr(np, name)
-        if isinstance(attr, np.ufunc) or is_immutable_value(attr):
-            return attr
-        if attr is np.ndarray:
-            return RecordedType(np.ndarray, _refuse_call)
-        if attr in (np.dot, np.sum, np.mean, np.max, np.amax, np.min, np.amin, np.var,
-                    np.argmin, np.argmax, np.array, np.asarray, np.copy, np.zeros, np.zeros_like, np.empty, np.empty_like,
-                    np.ones, np.ones_like, np.full, np.full_like, np.arange, np.clip, np.tri,
-                    np.where, np.take, np.real, np.imag, np.ndindex,
-                    np.count_nonzero, np.any, np.all, np.flatnonzero, np.nonzero, np.compress, np.linspace):
-            tracer = self._tracer
+        """Resolve NumPy attributes, wrapping factory/array functions to trace them.
 
-            def _wrapper(*args: Any, **kwargs: Any) -> Any:
-                """Forward traced `np.<func>` calls through `_dispatch_traced_np_func`."""
-                return _dispatch_traced_np_func(tracer, attr, args, kwargs)
+        Args:
+            name: The attribute.
 
-            return _wrapper
+        Returns:
+            A constant, a type or a ufunc as it is, or the recording form of a function.
+        """
+        value = vars(np).get(name)
+        if name not in GENUINE_NUMPY or value is not GENUINE_NUMPY[name]:
+            raise _TraceAbort(f"np.{name} is not a plain attribute of NumPy")
+        self.guards[name] = value
+        if is_numpy_ufunc(value) or is_immutable_value(value):
+            return value
+        if value is np.ndarray:
+            return self._array_type
+        if name in RECORDED_FUNCTIONS:
+            return self.recording_function(name)
         if name == "mgrid":
-            return _TracedMGrid(self._tracer)
+            return value if self._tracer.current_mode() == "plain" else _TracedMGrid(self._tracer)
         raise _TraceAbort(f"unsupported np.{name} access")
 
+    def recording_function(self, name: str) -> _NumPyFunction:
+        """Give the recording form of a function, whether or not `numpy` still exports it.
+
+        Args:
+            name: The name under which NumPy itself exports the function.
+
+        Returns:
+            The recording form, always the same one for a name.
+        """
+        known = self._functions.get(name)
+        if known is None:
+            known = self._functions[name] = _NumPyFunction(self._tracer, GENUINE_NUMPY[name])
+        return known

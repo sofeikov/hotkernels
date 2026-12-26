@@ -28,9 +28,17 @@ import numpy as np
 
 from .lazy import array as lazy_array
 from .lazy import graph as lazy_graph
-from .lazy.namespace import LazyNumPy
 from .lazy import replay_admission
-from .lazy.replay_admission import ReadOnlyDict, ReadOnlyList, RecordedType, TraceNamespace, code_facts, is_immutable_value
+from .lazy.replay_admission import (
+    ReadOnlyDict,
+    ReadOnlyList,
+    RecordedType,
+    TraceNamespace,
+    check_numpy_is_genuine,
+    code_facts,
+    is_immutable_value,
+    numpy_module,
+)
 from .lazy.replay_array import (
     TracedArray,
     _TracedFloat,
@@ -64,6 +72,7 @@ from .lazy.replay_ir import (  # noqa: F401 - the loop passes read `_BufInfo` an
     _typenum_to_dtype,
 )
 from .lazy.replay_opt import _annotate_ops, _optimize_tape, _plan_scratch_arena
+from .lazy.replay_surroundings import Surroundings
 from .lazy.replay_tracer import _TracedInt, _TracedRange, _Tracer, _TripCount
 
 log = logging.getLogger(__name__)
@@ -241,11 +250,11 @@ def _is_replay_dict(arg: Any) -> bool:
     if type(arg) is not dict:
         return False
     for k, v in arg.items():
-        if not isinstance(k, str):
+        if type(k) is not str:
             return False
         if type(v) is np.ndarray:
             continue
-        if isinstance(v, lazy_array.LazyArray) and _replay_input_array(v) is not None:
+        if issubclass(type(v), lazy_array.LazyArray) and _replay_input_array(v) is not None:
             continue
         return False
     return True
@@ -386,13 +395,14 @@ def _wrap_int(tracer: _Tracer, arg: int, arg_idx: int, code: types.CodeType) -> 
     return trip
 
 
-def _wrap_scalar(tracer: _Tracer, arg: Any, arg_idx: int) -> Any:
+def _wrap_scalar(tracer: _Tracer, arg: Any, arg_idx: int, uses_containers: bool) -> Any:
     """Guard a number by its type and value.
 
     Args:
         tracer: The recorder.
         arg: The argument.
         arg_idx: Position of the argument.
+        uses_containers: Whether the traced code can compare numbers by identity.
 
     Returns:
         The number itself.
@@ -400,6 +410,9 @@ def _wrap_scalar(tracer: _Tracer, arg: Any, arg_idx: int) -> Any:
     Raises:
         _TraceAbort: When the argument is not a number the engine can compare.
     """
+    # Asked before anything else of the object: an attribute of it may run Python code.
+    if not (type(arg) in (bool, float, complex) or issubclass(type(arg), np.generic)):
+        raise _TraceAbort(f"unsupported argument type at pos {arg_idx}")
     kinds = {
         bool: _replay.IN_SCALAR_BOOL,
         float: _replay.IN_SCALAR_FLOAT,
@@ -409,37 +422,45 @@ def _wrap_scalar(tracer: _Tracer, arg: Any, arg_idx: int) -> Any:
     kind = kinds.get(type(arg))
     if kind is not None:
         value = float(arg) if type(arg) is np.float64 else arg
-        tracer.inputs.append({"kind": kind, "arg_idx": arg_idx, "value": value})
-    elif isinstance(arg, np.generic) and np.dtype(arg.dtype) in SUPPORTED_DTYPES:
-        tracer.inputs.append({
+        spec = {"kind": kind, "arg_idx": arg_idx, "value": value}
+    elif np.dtype(arg.dtype) in SUPPORTED_DTYPES:
+        spec = {
             "kind": _replay.IN_NP_SCALAR,
             "arg_idx": arg_idx,
             "scalar_type": type(arg),
             "scalar_bytes": arg.tobytes(),
-        })
+        }
     else:
-        raise _TraceAbort(f"unsupported argument type {type(arg)} at pos {arg_idx}")
+        raise _TraceAbort(f"unsupported scalar type {type(arg).__name__} at pos {arg_idx}")
+    if arg != arg and uses_containers:
+        # `a in (b,)` is true for one NaN object and false for two.
+        spec["same_object"] = arg
+    tracer.inputs.append(spec)
     return arg
 
 
-def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any, code: types.CodeType) -> list[Any]:
+def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], namespace: TraceNamespace, proxy_np: Any,
+                 code: types.CodeType) -> list[Any]:
     """Turn the arguments into recording objects and build their guards.
 
     Args:
         tracer: Active trace recorder.
         args: Bound positional arguments from the intercepted frame.
+        namespace: The namespace of the traced call, which knows its helpers.
         proxy_np: Recording form of `numpy`, for an argument that is the module.
         code: Code object of the function.
 
     Returns:
         List of wrapped arguments to pass into the traced call.
     """
+    codes = [code, *(helper[1] for helper in namespace.helper_guards)]
+    uses_containers = any(code_facts(each).uses_containers for each in codes)
     wrapped: list[Any] = []
     for arg_idx, arg in enumerate(args):
-        if arg is np or isinstance(arg, LazyNumPy):
+        if numpy_module(arg):
             tracer.inputs.append({"kind": _replay.IN_MODULE, "arg_idx": arg_idx, "module_obj": arg})
             wrapped.append(proxy_np)
-        elif type(arg) is np.ndarray or isinstance(arg, lazy_array.LazyArray):
+        elif type(arg) is np.ndarray or issubclass(type(arg), lazy_array.LazyArray):
             array = _wrap_array(tracer, arg, (_replay.IN_ARG_ARRAY, _replay.IN_LAZY_ARRAY), arg_idx)
             if array is None:
                 raise _TraceAbort("pending lazy array argument unsupported")
@@ -451,7 +472,7 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any, code: ty
         elif type(arg) is int:
             wrapped.append(_wrap_int(tracer, arg, arg_idx, code))
         else:
-            wrapped.append(_wrap_scalar(tracer, arg, arg_idx))
+            wrapped.append(_wrap_scalar(tracer, arg, arg_idx, uses_containers))
     return wrapped
 
 
@@ -466,25 +487,14 @@ def _wrap_globals(tracer: _Tracer, namespace: TraceNamespace, f_globals: dict[st
     for name in namespace.array_names:
         value = f_globals[name]
         real = value if type(value) is np.ndarray else _replay_input_array(value)
-        if real is None or real.size > MAX_TAPE_BASE_ELEMS or real.dtype not in SUPPORTED_DTYPES:
-            namespace.global_guards.append((name, value))
+        if (real is None or real.size > MAX_TAPE_BASE_ELEMS or real.dtype not in SUPPORTED_DTYPES
+                or real.dtype.metadata is not None):
+            # A reference to it, even a weak one, would make `ndarray.resize` fail.
+            namespace.bound_guards.append(name)
             continue
         del real
         kinds = (_replay.IN_GLOBAL_ARRAY, _replay.IN_GLOBAL_LAZY_ARRAY)
         namespace.mapping[name] = _wrap_array(tracer, value, kinds, -1, key=name)
-
-
-def _strict_errstate() -> Any:
-    """Make NumPy raise an error where the caller's settings would warn, print or call.
-
-    Returns:
-        A context manager. An error stops the trace, and the ordinary call then
-        gives the warning. What the caller ignores stays ignored.
-    """
-    return np.errstate(**{
-        name: "ignore" if mode == "ignore" else "raise"
-        for name, mode in np.geterr().items() if name in ("divide", "over", "under", "invalid")
-    })
 
 
 def _trace_and_compile(
@@ -507,6 +517,10 @@ def _trace_and_compile(
     Returns:
         The result of `func(*args)` when a tape was registered, else
         `TRACE_ABORTED`, on which the C hook makes the call.
+
+    Raises:
+        BaseException: One that interrupted the trace from outside, such as a
+            signal handler's. The function has then not been called.
     """
     code = func.__code__
     if (func.__closure__ is not None or type(f_globals) is not dict or type(f_builtins) is not dict
@@ -514,32 +528,66 @@ def _trace_and_compile(
         log.debug("replay does not trace %s: %s", code.co_qualname, code_facts(code).refusal)
         _replay.reject_code(code, True)
         return _replay.TRACE_ABORTED
+    interruption: BaseException | None = None
     # Loops are recorded once and proved alike. A loop that fails the proof is recorded unrolled.
     for capture_loops in (True, False):
         tracer = _Tracer(n_args=len(args), f_globals=f_globals, f_builtins=f_builtins,
                          capture_loops=capture_loops)
+        surroundings = Surroundings()
         try:
-            spec = _record(func, args, tracer)
-            registered = bool(_replay.register_tape(code, spec))
+            with surroundings:
+                spec = _record(func, args, tracer, surroundings)
+                surroundings.check()
+                spec["silent_flags"] = surroundings.silent_flags
+                registered = bool(_replay.register_tape(code, spec))
         except (_TraceAbort, Exception) as exc:  # noqa: BLE001 - whatever went wrong, the ordinary call decides
-            log.debug("replay trace of %s stopped: %s: %s", code.co_qualname, type(exc).__name__, exc)
+            interruption = surroundings.foreign_error(exc)
+            # The text only: a handler that keeps its records would keep the exception, and with it the arguments.
+            log.debug("replay trace of %s stopped: %s: %s", code.co_qualname, type(exc).__name__, str(exc))
             registered = False
-            if capture_loops and tracer.loop_counter:
+            if capture_loops and tracer.loop_counter and interruption is None:
                 continue
+        finally:
+            _release(tracer, surroundings)
+            spec = None
         break
     if not registered:
         _replay.reject_code(code, False)
+        if interruption is not None:
+            # Raised here, outside the handler, so that it does not get the end of the trace for its context.
+            raise interruption
         return _replay.TRACE_ABORTED
     return func(*args)
 
 
-def _record(func: types.FunctionType, args: tuple[Any, ...], tracer: _Tracer) -> dict[str, Any]:
+def _release(tracer: _Tracer, surroundings: Surroundings) -> None:
+    """Drop what a finished trace refers to.
+
+    The recording objects refer to each other in circles, so they stay until
+    the garbage collector runs. An argument that they still held could not be
+    resized, and would not be freed when its last user drops it.
+
+    Args:
+        tracer: The recorder.
+        surroundings: What the trace ran in.
+    """
+    tracer.loop_frames.clear()
+    tracer.inputs.clear()
+    tracer.input_shadows.clear()
+    tracer.bufs.clear()
+    tracer.ops.clear()
+    surroundings.private.clear()
+
+
+def _record(func: types.FunctionType, args: tuple[Any, ...], tracer: _Tracer,
+            surroundings: Surroundings) -> dict[str, Any]:
     """Run a function on recording objects and compile what it did.
 
     Args:
         func: The function.
         args: Its real arguments, which are read and never written.
         tracer: An empty recorder.
+        surroundings: What the trace runs in. It is told the private namespace.
 
     Returns:
         The tape's description for `_replay.register_tape`.
@@ -547,6 +595,7 @@ def _record(func: types.FunctionType, args: tuple[Any, ...], tracer: _Tracer) ->
     Raises:
         _TraceAbort: When the function did something that cannot be recorded.
     """
+    check_numpy_is_genuine()
     proxy_np = _TracedNumPy(tracer)
     namespace = TraceNamespace(func, tracer.f_globals, tracer.f_builtins, proxy_np, {
         "bool": RecordedType(bool, record_bool),
@@ -556,17 +605,20 @@ def _record(func: types.FunctionType, args: tuple[Any, ...], tracer: _Tracer) ->
         "len": record_len,
         "range": _TracedRange(tracer),
     })
-    wrapped = _wrap_inputs(tracer, args, proxy_np, func.__code__)
+    surroundings.private = namespace.mapping
+    wrapped = _wrap_inputs(tracer, args, namespace, proxy_np, func.__code__)
     _wrap_globals(tracer, namespace, tracer.f_globals)
-    with _strict_errstate():
-        result = namespace.rebind(func)(*wrapped)
+    result = namespace.rebind(func)(*wrapped)
     if tracer.loop_frames:
         raise _LoopCaptureFailed("loop exited through break/return")
     template = _ReturnTemplate(tracer)
     ret_root = template.add(result)
     if not tracer.ops and not template.view_bufs:
         raise _TraceAbort("no NumPy ops recorded")
-    return _compile(func.__code__, tracer, namespace, template, ret_root)
+    spec = _compile(func.__code__, tracer, namespace, template, ret_root)
+    spec["numpy"] = vars(np)
+    spec["numpy_guards"] = list(proxy_np.guards.items())
+    return spec
 
 
 def _settle_trip_counts(tracer: _Tracer) -> None:
@@ -760,6 +812,8 @@ def _compile(
     return {
         "globals": tracer.f_globals,
         "global_guards": namespace.global_guards,
+        "helper_guards": namespace.helper_guards,
+        "bound_guards": namespace.bound_guards,
         "builtins": tracer.f_builtins,
         "builtin_guards": namespace.builtin_guards,
         "n_args": tracer.n_args,

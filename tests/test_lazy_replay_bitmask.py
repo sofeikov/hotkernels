@@ -401,11 +401,28 @@ def test_where_bitmask_lowering_and_exactness() -> None:
     )
 
 
-@pytest.mark.filterwarnings("ignore:Setting the shape on a NumPy array:DeprecationWarning")
+def _mandelbrot_with_reshape() -> Callable[..., Any]:
+    """Give NPBench's `mandelbrot2` with `reshape` in the place of its assignment to `shape`.
+
+    NumPy 2.5 warns about the assignment on each call, and a call that warns is not replayed.
+
+    Returns:
+        The function.
+    """
+    source = (_NPBENCH_DIR / "mandelbrot2_numpy.py").read_text()
+    old = "Xi.shape = Yi.shape = C.shape = xn * yn"
+    assert source.count(old) == 1
+    scope: dict[str, Any] = {"__name__": "mandelbrot2_reshaped"}
+    new = "Xi, Yi, C = Xi.reshape(xn * yn), Yi.reshape(xn * yn), C.reshape(xn * yn)"
+    exec(compile(source.replace(old, new), "mandelbrot2_reshaped.py", "exec"), scope)  # noqa: S102
+    return scope["mandelbrot"]
+
+
 def test_azimint_naive_and_mandelbrot2_replay_end_to_end() -> None:
     """Full `azimint_naive` and `mandelbrot2` (including fast-escaping region) replay bit-exact."""
     import azimint_naive_numpy as az
-    import mandelbrot2_numpy as mb
+
+    mandelbrot = _mandelbrot_with_reshape()
 
     rng = np.random.default_rng(42)
     data = rng.standard_normal(20_000)
@@ -421,7 +438,7 @@ def test_azimint_naive_and_mandelbrot2_replay_end_to_end() -> None:
 
     # Standard 120x120 region compiles as a rolled loop with all bitmask/scatter ops and zero OP_ROTATE.
     _assert_replay_matches(
-        mb.mandelbrot,
+        mandelbrot,
         -2.0, 0.5, -1.25, 1.25, 120, 120, 40, 2.0,
         expected_opcodes=(
             _replay.OP_MGRID_2D,
@@ -435,7 +452,7 @@ def test_azimint_naive_and_mandelbrot2_replay_end_to_end() -> None:
     )
 
     # Fast-escaping region where `len(Z)` hits 0 early matches NumPy bit-exact.
-    ref_fast = mb.mandelbrot(0.4, 1.0, 0.4, 1.0, 64, 64, 40, 2.0)
+    ref_fast = mandelbrot(0.4, 1.0, 0.4, 1.0, 64, 64, 40, 2.0)
     with hotkernels.enabled(replay=True):
-        got_fast = mb.mandelbrot(0.4, 1.0, 0.4, 1.0, 64, 64, 40, 2.0)
+        got_fast = mandelbrot(0.4, 1.0, 0.4, 1.0, 64, 64, 40, 2.0)
     assert _bits_equal(got_fast, ref_fast)

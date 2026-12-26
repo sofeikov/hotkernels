@@ -83,6 +83,9 @@
 #define FP_OVERFLOW  0x4U
 #define FP_UNDERFLOW 0x8U
 #define FP_ALL       0xFU
+/* Not a flag of the processor. In the mask of the running call: the program has set another size for NumPy's
+ * buffer. A reduction that converts its elements is divided by that size, and the engine knows the default. */
+#define FP_OTHER_BUFFER 0x10U
 
 /* Permanent sentinel stored in PyCodeObject extra slot for ineligible code. */
 #define REJECTED_SENTINEL ((void *)(uintptr_t)1)
@@ -215,16 +218,34 @@ enum {
     GG_EXACT_REF = 1,
     GG_WEAKREF = 2,
     GG_HELPER = 3,
+    GG_BOUND = 4,                /* any object but None, True, False and Ellipsis */
 };
 
 typedef struct {
     PyObject *key;               /* strong ref to str key */
-    int kind;                    /* GG_ABSENT / GG_EXACT_REF / GG_WEAKREF / GG_HELPER */
+    int kind;                    /* one of the GG_ constants */
     PyObject *obj;               /* strong ref to exact value or weakref, or NULL */
-    CodeKey *helper_key;         /* canonical code key for GG_HELPER */
-    PyObject *helper_defaults;   /* strong ref to tuple or NULL for GG_HELPER */
-    PyObject *helper_kwdefaults; /* strong ref to dict or NULL for GG_HELPER */
+    /* For GG_HELPER, what the function was when it was traced: */
+    CodeKey *helper_key;         /* canonical code key, or NULL if only `helper_code` can be compared */
+    PyObject *helper_code;       /* weak ref to the code object */
+    PyObject *helper_defaults;   /* strong ref to tuple or NULL */
+    PyObject *helper_kwdefaults; /* strong ref to a copy of the dict, or NULL */
+    /* For GG_HELPER, the function that passed the last full comparison. The code object is held
+     * weakly, since a function that calls itself would otherwise keep its own tape alive. */
+    PyFunctionObject *seen_func; /* borrowed; valid while the globals have the version of the tape */
+    PyObject *seen_code;         /* weak ref to its code object */
+    PyObject *seen_defaults;     /* strong ref to its defaults, or NULL */
+    WatchedDict *seen_kwdefaults;/* its keyword defaults, or NULL */
+    uint64_t seen_kwdefaults_ver;
 } GlobalGuard;
+
+/* The object behind a weak reference, or None when it is gone. A pointer comparison with it is safe
+ * against a new object at the old address. */
+static inline PyObject *
+weakref_target(PyObject *wr)
+{
+    return ((PyWeakReference *)wr)->wr_object;
+}
 
 static inline int
 weakref_matches_ptr(PyObject *wr, PyObject *target)
@@ -962,6 +983,7 @@ typedef struct {
     PyObject *expected_scalar_type;
     unsigned char expected_scalar_bytes[16];
     int expected_scalar_size;
+    PyObject *same_object;     /* strong ref to a NaN argument: `x in (y,)` tests identity before equality */
     /* For IN_MODULE: weakref or strong ref to the exact module/namespace object. */
     PyObject *expected_module;
     int expected_module_is_weakref;
@@ -1280,31 +1302,37 @@ typedef struct {
     PyObject **keys;       /* strong refs for RET_DICT */
 } RetNode;
 
-/* One builtin the function uses, compared by identity when the builtins dictionary has changed. */
+/* One name of the builtins or of the numpy module that the function uses, compared by identity when
+ * the dictionary has changed. */
 typedef struct {
     PyObject *key;         /* strong ref to the name */
     PyObject *obj;         /* strong ref to the expected object, or NULL if the name must be absent */
-} BuiltinGuard;
+} NameGuard;
 
 typedef struct Tape {
     int refs;                  /* code entries, code cache entries and running calls that hold the tape */
     struct Tape *next_unfreed; /* link in the list of tapes waiting to be freed */
     int cacheable;
     int in_use;                /* 1 from the first guard to the end of the call: buffers and slots belong to that call */
-    unsigned int ignored_flags; /* FP_* categories the caller ignored when the tape was recorded */
     unsigned int err_mask;     /* FP_* categories the running call does not ignore, set by the guards */
     int n_args;
     WatchedDict *globals_wd;
     uint64_t globals_ver;
     PyObject *expected_globals; /* borrowed; valid iff globals_wd->alive */
     int n_global_guards;
+    int n_helper_guards;        /* the guards of kind GG_HELPER, which are the first ones */
     GlobalGuard *global_guards;
     WatchedDict *builtins_wd;
     uint64_t builtins_ver;
     PyObject *expected_builtins;
     int has_builtin_guards;    /* 0: any change of the builtins dictionary ends the tape */
     int n_builtin_guards;
-    BuiltinGuard *builtin_guards;
+    NameGuard *builtin_guards;
+    WatchedDict *numpy_wd;     /* the numpy module's dictionary, or NULL if the function reads nothing from it */
+    uint64_t numpy_ver;
+    int n_numpy_guards;
+    NameGuard *numpy_guards;
+    unsigned int silent_flags; /* FP_ flags that the trace raised while its caller ignored them */
 
     int n_inputs;
     InputSpec *inputs;
@@ -1731,6 +1759,7 @@ void replay_tape_incref(Tape *t);
 void replay_tape_decref(Tape *t);
 void replay_tape_frees_hold(void);
 void replay_tape_frees_release(void);
+int replay_name_guards_match(const NameGuard *guards, int n, PyObject *dict);
 int replay_builtin_guards_match(const Tape *t, PyObject *builtins);
 int replay_tape_is_dead(const Tape *t);
 void replay_code_entry_clear_tapes(CodeEntry *e);
@@ -1746,6 +1775,8 @@ int replay_code_key_equal(const CodeKey *a, const CodeKey *b);
 int replay_is_immutable_primitive(PyObject *obj, int depth);
 int replay_primitive_equal(PyObject *a, PyObject *b, int depth);
 int replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals);
+int replay_helper_note_seen(GlobalGuard *g, PyObject *cur);
+int replay_helper_is_as_seen(GlobalGuard *g, PyObject *f_globals);
 size_t replay_cache_size(void);
 void replay_cache_insert(PyCodeObject *code, Tape *t);
 int replay_cache_attach(PyCodeObject *code, CodeEntry *entry);
