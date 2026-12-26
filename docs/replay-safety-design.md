@@ -98,6 +98,7 @@ A loop that is not accepted is unrolled: the trace starts again on new copies, a
 | The guards compare byte order, alignment and, for an array that is written, the writeable flag | A misread array, or a write to a read-only one |
 | The guards compare the builtins that the function uses, not the whole dictionary | A new trace for each result that a prompt displays |
 | A running tape is held by the thread that runs it, with the arrays it reads | A crash when another thread clears or evicts the tape |
+| A tape works on a copy of an array that it changes. If the process has another thread, only the elements that the tape changed are copied back, since NumPy releases the interpreter lock in its loops and the other thread may be filling another row at that moment | Writes of other threads undone |
 | The floating-point flags are read before each operation, not only at the end, since some of NumPy's loops clear them | A lost warning or `FloatingPointError` |
 | A dictionary argument must have the keys of the traced call in the same order | A key that a loop over the dictionary never sees |
 | The product of one column and one row starts from +0, as `@` does. Where BLAS stores `a * b` for `np.dot`, the tape does too, and where it does one for some elements and the other for the rest, the trace stops | A zero with the wrong sign |

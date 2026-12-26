@@ -530,6 +530,73 @@ def test_threads_see_no_recording_objects() -> None:
         np.testing.assert_allclose(out, want, rtol=1e-12)
 
 
+@pytest.fixture
+def second_thread() -> Iterator[None]:
+    """Keep another thread alive, so that a tape writes back only what it changed."""
+    done = threading.Event()
+    thread = threading.Thread(target=done.wait)
+    thread.start()
+    yield
+    done.set()
+    thread.join()
+
+
+@pytest.mark.usefixtures("second_thread")
+def test_changed_elements_are_written_back() -> None:
+    """Writes to a part of an array, and to all of it, arrive in every memory layout."""
+    def update(x: np.ndarray, y: np.ndarray) -> None:
+        x[1:, 0] = y[1:, 0] * 2.0
+        x[0] += 1.0
+        y -= 0.5
+
+    layouts: list[Callable[[np.ndarray], np.ndarray]] = [
+        lambda x: x, lambda x: x.T.copy().T, lambda x: x[::-1], lambda x: x[:, ::-2], lambda x: x[::2, 1:]]
+    for layout in layouts:
+        replay.clear()
+
+        def make(call: int, layout: Callable[[np.ndarray], np.ndarray] = layout) -> tuple[np.ndarray, np.ndarray]:
+            # The second axis is longer than one block of the comparison.
+            x = np.arange(8.0 * 300).reshape(8, 300) - call
+            return layout(x), layout(x * 0.5)
+
+        _compare(update, make, replayed=True)
+
+
+def test_other_thread_keeps_what_it_writes_to_the_same_array() -> None:
+    """A tape that fills one row does not put back old values of a row that another thread fills."""
+    # Elements of a row, enough for NumPy to release the interpreter lock for a while, and rounds.
+    size, rounds = 400_000, 250
+    out = np.zeros((2, size))
+    values = np.random.default_rng(0).random(size) + 1.0
+    small = np.arange(8.0)
+
+    def fill(out: np.ndarray, x: np.ndarray) -> None:
+        out[0, :8] = x * 2.0
+
+    done = threading.Event()
+
+    def keep_filling() -> None:
+        while not done.is_set():
+            fill(out, small)
+
+    replay.enable()
+    for _ in range(CALLS):
+        fill(out, small)
+    before = replay.stats()["hits"]
+    assert before > 0
+    thread = threading.Thread(target=keep_filling)
+    thread.start()
+    lost = 0
+    for _ in range(rounds):
+        out[1] = 0.0
+        np.sqrt(values, out=out[1])
+        lost += int(np.any(out[1] == 0.0))
+    done.set()
+    thread.join()
+    assert lost == 0
+    assert replay.stats()["hits"] > before
+
+
 # ---------------------------------------------------------------------------
 # Random programs
 # ---------------------------------------------------------------------------

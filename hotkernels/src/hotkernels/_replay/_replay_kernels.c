@@ -529,6 +529,46 @@ replay_copy_strided_same_layout(const void *src_base, void *dst_base, const BufS
     }
 }
 
+/* Copy the elements of an array that differ from its earlier contents, and touch no other byte.
+ *
+ *   b      layout of the three arrays
+ *   before contents when the tape started
+ *   after  contents when the tape ended
+ *   dst    the caller's array */
+void
+replay_copy_changed(const BufSpec *b, const void *before, const void *after, void *dst)
+{
+    if (b->nelems <= 0) return;
+    /* Bytes compared at once where elements lie side by side; most of an array is unchanged. */
+    enum { CHANGED_BLOCK_BYTES = 512 };
+    size_t es = (size_t)dtype_itemsize(b->typenum);
+    int nd = b->ndim;
+    if (nd > MAX_DIMS) return;
+    npy_intp inner = nd > 0 ? b->dims[nd - 1] : 1;
+    npy_intp step = nd > 0 ? b->strides[nd - 1] : (npy_intp)es;
+    npy_intp block = step == (npy_intp)es ? (npy_intp)(CHANGED_BLOCK_BYTES / es) : 1;
+    npy_intp outer = b->nelems / inner;
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, off = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            off += (rem % b->dims[d]) * b->strides[d];
+            rem /= b->dims[d];
+        }
+        const char *old = (const char *)before + off;
+        const char *now = (const char *)after + off;
+        char *to = (char *)dst + off;
+        for (npy_intp j = 0; j < inner; j += block) {
+            npy_intp count = inner - j < block ? inner - j : block;
+            if (memcmp(old + j * step, now + j * step, (size_t)count * es) == 0) continue;
+            for (npy_intp k = j; k < j + count; k++) {
+                if (memcmp(old + k * step, now + k * step, es) != 0) {
+                    memcpy(to + k * step, now + k * step, es);
+                }
+            }
+        }
+    }
+}
+
 void
 replay_exec_copy_view(const BufSpec *src, BufSpec *dst)
 {

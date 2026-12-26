@@ -59,6 +59,7 @@ from .lazy.replay_ir import (  # noqa: F401 - the loop passes read `_BufInfo` an
     _dtype_to_typenum,
     _finalize_loop_ops,
     _op_reads_writes,
+    _op_writes,
     _replay,
     _typenum_to_dtype,
 )
@@ -578,6 +579,33 @@ def _settle_trip_counts(tracer: _Tracer) -> None:
                 op["count_dyn_idx"] = -1
 
 
+def _roots_written_whole(ops: list[dict[str, Any]]) -> set[int]:
+    """Find the arrays that every call writes from end to end.
+
+    The engine works on a copy of an array that a tape changes. It may copy such an array back whole;
+    from any other it copies only what changed, since another thread may fill the rest meanwhile.
+
+    Args:
+        ops: The tape, before it is optimised.
+
+    Returns:
+        The buffers that an operation outside every loop writes in full.
+    """
+    whole = {_replay.OP_UFUNC_UNARY, _replay.OP_UFUNC_BINARY, _replay.OP_UFUNC_TERNARY, _replay.OP_UFUNC_SCALAR,
+             _replay.OP_COPY, _replay.OP_FILL}
+    depth = 0
+    found: set[int] = set()
+    for op in ops:
+        opcode = op["opcode"]
+        if opcode == _replay.OP_LOOP_BEGIN:
+            depth += 1
+        elif opcode == _replay.OP_LOOP_END:
+            depth -= 1
+        elif depth == 0 and opcode in whole:
+            found.update(_op_writes(op))
+    return found
+
+
 def _compile(
     code: types.CodeType,
     tracer: _Tracer,
@@ -645,6 +673,7 @@ def _compile(
         _LOOP_TRANSFORMS.pop(code, None)
 
     _settle_trip_counts(tracer)
+    written_whole = _roots_written_whole(tracer.ops)
     opt_ops = _optimize_tape(tracer.ops, tracer.bufs, output_bufs,
                              live_dyn_slots=template.slots(_replay.RET_DYN_INT))
     _finalize_loop_ops(opt_ops)
@@ -702,6 +731,7 @@ def _compile(
             "parent": b.parent,
             "offset": b.offset,
             "mutated": mutated,
+            "written_whole": bid in written_whole,
             "dyn_terms": b.dyn_terms,
             "len_dyn_idx": b.len_dyn_idx,
             "scratch_offset": scratch_offsets.get(bid, 0),

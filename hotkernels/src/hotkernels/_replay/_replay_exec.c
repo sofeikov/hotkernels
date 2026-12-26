@@ -1082,10 +1082,21 @@ tape_abandon(Tape *t)
  *   0 = transactional fallback (FP exception or runtime bounds check, shadows discarded)
  *  -1 = allocation error (Python exception set, shadows discarded)
  */
+/* Say whether another thread could write to an array while a tape runs. The tape holds the
+ * interpreter lock, but a loop of NumPy that another thread is in may have released it. */
+static int
+other_threads_exist(void)
+{
+    PyThreadState *head = PyInterpreterState_ThreadHead(PyInterpreterState_Get());
+    return head != NULL && PyThreadState_Next(head) != NULL;
+}
+
 int
 replay_tape_execute(Tape *t, PyObject **out_result)
 {
     unsigned int err_mask = replay_current_err_mask();
+
+    int may_race = other_threads_exist();
 
     /* Prepare buffer pointers: scratch is pre-allocated, outputs get fresh ndarrays,
      * and mutated input roots get private shadow buffers copied from the caller. */
@@ -1093,6 +1104,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         BufSpec *b = &t->bufs[i];
         t->out_arrs[i] = NULL;
         b->shadow_ptr = NULL;
+        b->before_ptr = NULL;
         b->orig_ptr = NULL;
         if (b->kind == BUF_SCRATCH || b->kind == BUF_BITMASK) {
             t->live_ptrs[i] = b->scratch_ptr;
@@ -1108,8 +1120,11 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             size_t raw_sz = b->shadow_strided ? b->shadow_span : b->nbytes;
             size_t alloc_sz = ((raw_sz + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
             if (alloc_sz == 0) alloc_sz = SCRATCH_ALIGN;
+            /* Another thread may be writing other elements of this array at this moment, in a loop of
+             * NumPy that released the interpreter lock. The first contents tell what the tape changed. */
+            int keep_before = may_race && !b->written_whole;
             void *shadow = NULL;
-            if (posix_memalign(&shadow, SCRATCH_ALIGN, alloc_sz) != 0 || shadow == NULL) {
+            if (posix_memalign(&shadow, SCRATCH_ALIGN, keep_before ? 2 * alloc_sz : alloc_sz) != 0 || shadow == NULL) {
                 tape_abandon(t);
                 PyErr_NoMemory();
                 return -1;
@@ -1125,6 +1140,10 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 b->orig_ptr = t->live_ptrs[i];
                 b->shadow_ptr = shadow;
                 t->live_ptrs[i] = shadow;
+            }
+            if (keep_before) {
+                b->before_ptr = (char *)shadow + alloc_sz;
+                memcpy(b->before_ptr, shadow, raw_sz);
             }
         }
         if (b->kind != BUF_VIEW) {
@@ -2254,7 +2273,10 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         BufSpec *b = &t->bufs[i];
         if (b->kind == BUF_INPUT && b->mutated && b->shadow_ptr != NULL) {
             if (b->nelems > 0) {
-                if (b->shadow_strided) {
+                if (b->before_ptr != NULL) {
+                    npy_intp base = b->shadow_strided ? b->shadow_min_off : 0;
+                    replay_copy_changed(b, (char *)b->before_ptr - base, (char *)b->shadow_ptr - base, b->orig_ptr);
+                } else if (b->shadow_strided) {
                     void *shadow_base = (char *)b->shadow_ptr - b->shadow_min_off;
                     replay_copy_strided_same_layout(shadow_base, b->orig_ptr, b);
                 } else {

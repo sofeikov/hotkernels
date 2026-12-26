@@ -1658,6 +1658,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         if ((tmp_kind = PyDict_GetItemString(b, "parent")) != NULL) bs->parent = (int)PyLong_AsLong(tmp_kind);
         if ((tmp_kind = PyDict_GetItemString(b, "offset")) != NULL) bs->offset = PyLong_AsSsize_t(tmp_kind);
         if ((tmp_kind = PyDict_GetItemString(b, "mutated")) != NULL) bs->mutated = PyObject_IsTrue(tmp_kind);
+        if ((tmp_kind = PyDict_GetItemString(b, "written_whole")) != NULL) bs->written_whole = PyObject_IsTrue(tmp_kind);
         if ((tmp_kind = PyDict_GetItemString(b, "len_dyn_idx")) != NULL && tmp_kind != Py_None) {
             int ldi = (int)PyLong_AsLong(tmp_kind);
             if (PyErr_Occurred() || ldi < -1 || ldi >= t->n_dyn_ints) goto fail;

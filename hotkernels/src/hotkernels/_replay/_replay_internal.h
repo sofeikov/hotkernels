@@ -786,10 +786,12 @@ typedef struct {
     int parent;            /* parent buffer id for BUF_VIEW, else -1 */
     npy_intp offset;       /* byte offset from parent pointer for BUF_VIEW */
     int mutated;           /* 1 if this BUF_INPUT root is transactionally shadowed */
+    int written_whole;     /* 1 if every call writes each element of this BUF_INPUT root */
     int shadow_strided;    /* 1 if mutated input root requires strided span shadow */
     npy_intp shadow_min_off; /* minimum byte offset relative to base pointer */
     size_t shadow_span;    /* total byte span [min_off, max_off + itemsize) */
     void *shadow_ptr;      /* transient shadow allocation during one tape_execute */
+    void *before_ptr;      /* the shadow's first contents, kept inside its allocation, or NULL when not needed */
     void *orig_ptr;        /* caller's data pointer saved for commit during one execution */
     int is_dynamic;        /* 1 if the address of this BUF_VIEW (or of a view it is taken from) depends on dyn_ints */
     int out_of_bounds;     /* 1 while the dyn_ints put this BUF_VIEW partly outside its root buffer */
@@ -1583,6 +1585,7 @@ void replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out
                             int t0, int t1, int tout);
 int replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type);
 void replay_copy_strided_same_layout(const void *src_base, void *dst_base, const BufSpec *b);
+void replay_copy_changed(const BufSpec *b, const void *before, const void *after, void *dst);
 void replay_exec_copy_view(const BufSpec *src, BufSpec *dst);
 void replay_exec_copy_strided(const BufSpec *src, BufSpec *dst);
 void replay_exec_where(const BufSpec *cond, const BufSpec *x, const BufSpec *y, BufSpec *out,
