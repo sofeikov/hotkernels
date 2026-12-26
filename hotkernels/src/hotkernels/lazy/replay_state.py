@@ -240,7 +240,7 @@ def _last_value(value: Any, current: Any, frame: _LoopFrame, tracer: Any) -> Any
     return value
 
 
-def restore_locals(frame: _LoopFrame, tracer: Any, skip: set[str], broke: bool) -> bool:
+def restore_locals(frame: _LoopFrame, tracer: Any, skip: set[str], broke: bool) -> None:
     """Give the variables of a function their recorded form back after a loop.
 
     Args:
@@ -250,10 +250,6 @@ def restore_locals(frame: _LoopFrame, tracer: Any, skip: set[str], broke: bool) 
         broke: True when a replay may leave the loop early, so that the last
             iteration may stop before it sets a variable.
 
-    Returns:
-        True when the loop changed a variable that later code may read, so that
-        a replay without any iteration would be different.
-
     Raises:
         _LoopCaptureFailed: When a container that existed before the loop changed.
     """
@@ -262,7 +258,6 @@ def restore_locals(frame: _LoopFrame, tracer: Any, skip: set[str], broke: bool) 
         raise _LoopCaptureFailed("the loop changed a container")
     current = dict(frame.frame_obj.f_locals)
     updates: dict[str, Any] = {}
-    changed = False
     for name, value in after.values.items():
         if name in skip or name not in current:
             continue
@@ -271,11 +266,9 @@ def restore_locals(frame: _LoopFrame, tracer: Any, skip: set[str], broke: bool) 
             updates[name] = StaleLocal()
             continue
         restored = _last_value(value, current[name], frame, tracer)
-        changed = changed or (differs and not isinstance(restored, StaleLocal))
         if restored is not current[name]:
             updates[name] = restored
     _set_frame_locals(frame.frame_obj, updates)
-    return changed
 
 
 def check_same_state(first: LoopState, second: LoopState) -> None:

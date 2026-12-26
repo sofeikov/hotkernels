@@ -157,8 +157,9 @@ class _TripCount(FailClosed):
         self.loop_ids: set[int] = set()
         # True when some use of the argument put its value on the tape.
         self.fixed = False
-        # Smallest value for which the tape is right.
-        self.min_val = 0
+        # Smallest value for which the tape is right. With no iteration a name that only the loop binds is
+        # unbound, and one that it binds again keeps its old value.
+        self.min_val = 1
 
 
 def _unwrap_plain(value: Any) -> Any:
@@ -781,15 +782,13 @@ class _Tracer:
             for name, (canon_id, _next_id) in frame.rotations.items():
                 clen = self.bufs[canon_id].len_dyn_idx
                 updates[name] = TracedArray(_unwrap_plain(loc[name]), self, canon_id, len_dyn_idx=clen)
-        changed = restore_locals(frame, self, set(updates), broke)
+        restore_locals(frame, self, set(updates), broke)
         _set_frame_locals(frame.frame_obj, updates)
         if frame.trip is not None:
             if frame.count_dyn_idx < 0:
                 frame.trip.fixed = True
             else:
                 frame.trip.loop_ids.add(frame.loop_id)
-                if changed:
-                    frame.trip.min_val = 1
 
     def new_buf(self, kind: int, arr: np.ndarray, origin_obj: Any = None) -> int:
         """Allocate a buffer slot for an array.

@@ -451,6 +451,25 @@ def test_trip_count_beyond_the_array() -> None:
     _compare(running, lambda call: (np.ones((8, 5)) * call, counts[call]), replayed=True)
 
 
+def test_loop_without_an_iteration() -> None:
+    """A name that only the loop binds is unbound after no iteration, whatever the tape would answer."""
+    def last_minimum(x: np.ndarray, n: int) -> Any:
+        for _ in range(n):
+            low = (x + 0.5).min()
+        kept = low  # noqa: F841
+        return x * 2.0
+
+    def add_up(x: np.ndarray, n: int) -> np.ndarray:
+        for _ in range(n):
+            x += 1.0
+        return x
+
+    for fn in (last_minimum, add_up):
+        replay.clear()
+        counts = [3, 3, 3, 0, 2, 0]
+        _compare(fn, lambda call: (np.arange(4.0) + call, counts[call]), replayed=True)
+
+
 def test_integer_argument_keeps_its_type() -> None:
     """An integer beside an array is a Python number, for every element type (bug 21)."""
     def scale(x: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:

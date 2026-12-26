@@ -49,7 +49,7 @@ These are recorded, since they are common and exact:
 - `float(s)` of a `float64` result, then `+`, `-` and `*` with an array or another number, and `/` where the divisor cannot be a Python number that is zero, since Python raises an error there and NumPy does not. `x / float(x.sum())` is replayed, and `1.0 / float(x.sum())` is not.
 - `len(p)` and `p.size` of a selection such as `p = x[x > 0]`, used in arithmetic with a `float64` result.
 
-An `int` argument that is used only as `range(n)` may change between calls. The bytecode decides this before the trace: every load of the name must be the single bound of a `range` call. Any other `int` argument is an ordinary `int` in the traced call, and its value is a guard. A replayed trip count may be smaller than the traced one and not larger, because only the traced iterations have been checked against the bounds of the arrays.
+An `int` argument that is used only as `range(n)` may change between calls. The bytecode decides this before the trace: every load of the name must be the single bound of a `range` call. Any other `int` argument is an ordinary `int` in the traced call, and its value is a guard. A replayed trip count is at least one, since a name that only the loop binds is unbound after none. It may be smaller than the traced one and not larger, because only the traced iterations have been checked against the bounds of the arrays.
 
 Two arguments may be the same array. The function cannot ask, since `is` between two objects is refused, and the engine gives the call back to Python if arguments that share memory are written to.
 

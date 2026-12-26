@@ -2230,6 +2230,16 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             int flags = (int)op->k;
             int no_extra = (op->in_bufs[1] < 0) &&
                            !(flags & (RED_FLAG_HAS_INITIAL | RED_FLAG_WHERE_FALSE));
+            PyObject *uobj = PyDict_GetItemString(o, "ufunc");
+            if (uobj != NULL && uobj != Py_None) {
+                if (!PyObject_TypeCheck(uobj, &PyUFunc_Type)) goto fail;
+                PyUFuncObject *u = (PyUFuncObject *)uobj;
+                int r_in[2] = {op->out_typenum, op->out_typenum};
+                int idx = replay_find_ufunc_typed_loop(u, r_in, op->out_typenum, 2);
+                if (idx < 0) goto fail;
+                op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
+                op->ufunc_type_idx = idx;
+            }
             if (flags & RED_FLAG_SCALAR_OUT) {
                 if (op->out_buf < 0 || op->out_buf >= t->n_scalars) goto fail;
                 if (in0->len_dyn_idx >= 0) {
@@ -2250,16 +2260,6 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             } else {
                 if (op->out_buf < 0 || op->out_buf >= t->n_bufs) goto fail;
                 const BufSpec *outb = &t->bufs[op->out_buf];
-                PyObject *uobj = PyDict_GetItemString(o, "ufunc");
-                if (uobj != NULL && uobj != Py_None) {
-                    if (!PyObject_TypeCheck(uobj, &PyUFunc_Type)) goto fail;
-                    PyUFuncObject *u = (PyUFuncObject *)uobj;
-                    int r_in[2] = {op->out_typenum, op->out_typenum};
-                    int idx = replay_find_ufunc_typed_loop(u, r_in, op->out_typenum, 2);
-                    if (idx < 0) goto fail;
-                    op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
-                    op->ufunc_type_idx = idx;
-                }
                 int all_mask = (in0->ndim >= 0 && in0->ndim < 31) ? ((1 << in0->ndim) - 1) : 0;
                 int last_mask = (in0->ndim > 0 && in0->ndim < 31) ? (1 << (in0->ndim - 1)) : 0;
                 if (no_extra && !(flags & RED_FLAG_KEEPDIMS) &&
