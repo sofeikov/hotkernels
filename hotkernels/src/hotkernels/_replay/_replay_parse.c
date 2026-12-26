@@ -763,7 +763,6 @@ reduce_is_sound(const Tape *t, const TapeOp *op, const BufSpec *in, const BufSpe
     case FAST_RED_SUM_AXIS0_F64:
         return out->nelems == op->k;
     case FAST_RED_SUM_AXIS1_F64:
-    case FAST_RED_MAX_AXIS1_F64:
         return out->nelems == op->n;
     case FAST_RED_LAST:
         return op->m > 0 && out->nelems == in->nelems / op->m;
@@ -1906,6 +1905,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         PyObject *tmp;
         if ((tmp = PyDict_GetItemString(o, "subop")) != NULL) op->subop = (int)PyLong_AsLong(tmp);
         if ((tmp = PyDict_GetItemString(o, "raises_no_flag")) != NULL) op->raises_no_flag = PyObject_IsTrue(tmp);
+        if ((tmp = PyDict_GetItemString(o, "runs_matter")) != NULL) op->runs_matter = PyObject_IsTrue(tmp);
         if ((tmp = PyDict_GetItemString(o, "out")) != NULL) op->out_buf = (int)PyLong_AsLong(tmp);
         op->in_scalar0 = -1;
         op->in_scalar1 = -1;
@@ -2182,6 +2182,8 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                                 b0->nelems == ob->nelems && b1->nelems == ob->nelems) {
                                 op->n = ob->nelems;
                                 op->fast_kind = FAST_BIN_F64_CONTIG;
+                            } else if (op->runs_matter) {
+                                /* Left to NumPy's iterator. */
                             } else if (ob->ndim == 2 && b0->ndim == 2 && b1->ndim == 1 &&
                                        b0->dims[0] == ob->dims[0] && b0->dims[1] == ob->dims[1] &&
                                        b1->dims[0] == ob->dims[1]) {
@@ -2268,15 +2270,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                     op->fast_kind = (op->n == 1) ? FAST_RED_SUM_AXIS0_F64 : FAST_RED_SUM_AXIS1_F64;
                     op->n = in0->dims[0];
                     op->k = in0->dims[1];
-                } else if (no_extra && !(flags & RED_FLAG_KEEPDIMS) &&
-                           op->subop == RED_MAX && op->in_typenums[0] == NPY_DOUBLE &&
-                           op->out_typenum == NPY_DOUBLE && in0->ndim == 2 &&
-                           in0->dims[1] > 0 && buf_is_c_contiguous(in0) &&
-                           buf_is_c_contiguous(outb) && op->n == 2) {
-                    op->fast_kind = FAST_RED_MAX_AXIS1_F64;
-                    op->n = in0->dims[0];
-                    op->k = in0->dims[1];
-                } else if (no_extra &&
+                } else if (no_extra && op->subop != RED_MAX && op->subop != RED_MIN &&
                            (op->in_typenums[0] == NPY_FLOAT || op->in_typenums[0] == NPY_DOUBLE) &&
                            op->out_typenum == op->in_typenums[0] &&
                            buf_is_c_contiguous(outb) && in0->nelems > 0 &&

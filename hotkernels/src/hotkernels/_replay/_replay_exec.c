@@ -1358,6 +1358,15 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 fn(args, dims, steps, data);
                 break;
             }
+            const BufSpec *in = &t->bufs[op->in_bufs[0]];
+            if (op->runs_matter && t->bufs[op->out_buf].ndim > 1 &&
+                !replay_same_memory_order(in, &t->bufs[op->out_buf])) {
+                const void *no_scalar = NULL;
+                if (!replay_exec_with_iterator(&in, &no_scalar, op->in_typenums, 1, &t->bufs[op->out_buf], fn, data)) {
+                    goto runtime_fallback;
+                }
+                break;
+            }
             replay_exec_unary_gen(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf], fn, data,
                                   op->in_typenums[0], op->out_typenum);
             break;
@@ -1531,6 +1540,16 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
                 if (!scalar_to_bytes(sv, op->in_typenums[1], s1buf)) goto runtime_fallback;
             }
+            if (op->runs_matter && t->bufs[op->out_buf].ndim > 1 &&
+                !((scalar0 || replay_same_memory_order(in0, &t->bufs[op->out_buf])) &&
+                  (scalar1 || replay_same_memory_order(in1, &t->bufs[op->out_buf])))) {
+                const BufSpec *in[2] = {in0, in1};
+                const void *scalar[2] = {s0buf, s1buf};
+                if (!replay_exec_with_iterator(in, scalar, op->in_typenums, 2, &t->bufs[op->out_buf], fn, data)) {
+                    goto runtime_fallback;
+                }
+                break;
+            }
             replay_exec_binary_gen(in0, in1, &t->bufs[op->out_buf],
                                    s0buf, s1buf, scalar0, scalar1, fn, data,
                                    op->in_typenums[0], op->in_typenums[1], op->out_typenum);
@@ -1594,29 +1613,6 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 double *out = (double *)ptrs[op->out_buf];
                 for (npy_intp r = 0; r < M; r++) {
                     out[r] = replay_numpy_pairwise_sum(a + r * N, N);
-                }
-                break;
-            }
-            if (op->fast_kind == FAST_RED_MAX_AXIS1_F64) {
-                npy_intp M = op->n, N = op->k;
-                const double *a = (const double *)ptrs[op->in_bufs[0]];
-                double *out = (double *)ptrs[op->out_buf];
-                for (npy_intp r = 0; r < M; r++) {
-                    const double *row = a + r * N;
-                    double m = row[0];
-                    if (!isnan(m)) {
-                        for (npy_intp c = 1; c < N; c++) {
-                            double v = row[c];
-                            if (isnan(v)) {
-                                m = v;
-                                break;
-                            }
-                            if (v > m || (v == 0.0 && m == 0.0 && !signbit(v))) {
-                                m = v;
-                            }
-                        }
-                    }
-                    out[r] = m;
                 }
                 break;
             }

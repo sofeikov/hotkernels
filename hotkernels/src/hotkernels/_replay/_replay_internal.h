@@ -1047,7 +1047,6 @@ enum {
     FAST_RED_MEAN_ALL_F64 = 13,
     FAST_RED_SUM_AXIS0_F64 = 14,
     FAST_RED_SUM_AXIS1_F64 = 15,
-    FAST_RED_MAX_AXIS1_F64 = 16,
     FAST_RED_LAST = 17,
     FAST_COPY_MEMCPY = 18,
     FAST_COPY_STRIDED = 19,
@@ -1209,6 +1208,7 @@ typedef struct {
     int bm_op2;            /* second comparison op for OP_BM_CMP_RANGE */
     int bm_combine;        /* combine op (BM_OP_AND/OR/XOR) for OP_BM_CMP_RANGE */
     int raises_no_flag;    /* 1 if NumPy never reports a floating-point flag of this operation */
+    int runs_matter;       /* 1 if the result can depend on how the elements are divided into calls of the loop */
 } TapeOp;
 
 enum {
@@ -1586,6 +1586,9 @@ void replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out
                             int t0, int t1, int tout);
 int replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type);
 void replay_copy_strided_same_layout(const void *src_base, void *dst_base, const BufSpec *b);
+int replay_exec_with_iterator(const BufSpec *const *in, const void *const *scalar, const int *types, int nin,
+                              BufSpec *out, PyUFuncGenericFunction fn, void *data);
+int replay_same_memory_order(const BufSpec *a, const BufSpec *b);
 void replay_copy_changed(const BufSpec *b, const void *before, const void *after, void *dst);
 void replay_exec_copy_view(const BufSpec *src, BufSpec *dst);
 void replay_exec_copy_strided(const BufSpec *src, BufSpec *dst);

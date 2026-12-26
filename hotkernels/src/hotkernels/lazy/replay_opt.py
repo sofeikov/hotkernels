@@ -1822,6 +1822,15 @@ _SILENT_UFUNCS: frozenset[Any] = frozenset({
     np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.not_equal,
     np.maximum, np.minimum, np.fmax, np.fmin,
 })
+# Ufuncs on real numbers whose result for an element is the correctly rounded or exact one, whichever part of
+# NumPy's loop computes it.
+_EXACT_ELEMENT_UFUNCS: frozenset[Any] = frozenset({
+    np.add, np.subtract, np.multiply, np.true_divide, np.sqrt, np.square, np.reciprocal,
+    np.negative, np.positive, np.absolute, np.fabs, np.sign, np.signbit, np.copysign, np.conjugate,
+    np.floor, np.ceil, np.trunc, np.rint, np.isnan, np.isinf, np.isfinite,
+    np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.not_equal,
+    np.logical_and, np.logical_or, np.logical_xor, np.logical_not,
+})
 # Ufuncs that can raise a flag or a `ValueError` on whole numbers: a division by zero, a negative exponent.
 _LOUD_INTEGER_UFUNCS: frozenset[Any] = frozenset({
     np.true_divide, np.floor_divide, np.remainder, np.fmod, np.power, np.reciprocal,
@@ -1919,14 +1928,37 @@ def _is_silent(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
     return False
 
 
-def _mark_flagless_ops(ops: list[dict[str, Any]], bufs: list[_BufInfo]) -> None:
-    """Tell the engine which ops NumPy never reports a floating-point flag for.
+def _runs_matter(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
+    """Say whether an elementwise op can give other bits when its elements are divided into other runs.
 
-    Such an op can still set one in the processor: x86-64 raises "invalid" when it compares a NaN. The engine
+    NumPy calls its loop once for each run of elements. Many loops use vector instructions for most of a run
+    and scalar ones for the rest, and the two may round differently (a complex product on x86-64) or pick
+    another of two equal zeros (`np.fmax`). The engine then divides the elements with NumPy's iterator.
+
+    Args:
+        op: Tape instruction dictionary.
+        bufs: Tape buffer metadata list.
+
+    Returns:
+        False only for ops whose results are correctly rounded, or exact, for each element.
+    """
+    if op["opcode"] not in (_replay.OP_UFUNC_UNARY, _replay.OP_UFUNC_BINARY):
+        return False
+    types = [int(t) for t in op.get("in_typenums", ()) if int(t) >= 0]
+    kinds = {_typenum_to_dtype(t).kind for t in (*types, bufs[op["out"]].typenum)}
+    if "c" in kinds:
+        return True
+    return "f" in kinds and op.get("ufunc") not in _EXACT_ELEMENT_UFUNCS
+
+
+def _annotate_ops(ops: list[dict[str, Any]], bufs: list[_BufInfo]) -> None:
+    """Tell the engine which ops NumPy never reports a floating-point flag for, and where runs matter.
+
+    An op without a reported flag can still set one in the processor: x86-64 raises "invalid" when it compares a NaN. The engine
     drops the flag, as NumPy does. Otherwise each call with a NaN in its data would fall back to NumPy.
 
     Args:
-        ops: The optimised tape; `raises_no_flag` is set in its ops.
+        ops: The optimised tape; `raises_no_flag` and `runs_matter` are set in its ops.
         bufs: Tape buffer metadata list.
     """
     for op in ops:
@@ -1934,6 +1966,7 @@ def _mark_flagless_ops(ops: list[dict[str, Any]], bufs: list[_BufInfo]) -> None:
         clips_reals = (op["opcode"] == _replay.OP_UFUNC_TERNARY
                        and _typenum_to_dtype(bufs[op["out"]].typenum).kind != "c")
         op["raises_no_flag"] = clips_reals or _is_silent(op, bufs)
+        op["runs_matter"] = _runs_matter(op, bufs)
 
 
 def _repeated_by_scatter(ops: list[dict[str, Any]], bufs: list[_BufInfo]) -> set[int]:
