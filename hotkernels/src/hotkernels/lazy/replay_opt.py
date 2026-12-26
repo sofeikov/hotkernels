@@ -20,6 +20,7 @@ from .replay_ir import (
     _root_of,
     _typenum_to_dtype,
 )
+from .replay_surroundings import pass_on_foreign
 
 
 # Minimum element count for emitting `OP_FUSED_PROGRAM` (matches `_fused.c`'s `SHORTEST_RUN = 32`).
@@ -969,7 +970,8 @@ def _fuse_elementwise_dags(
                 continue
             try:
                 prog_cap = _fused.compile_program(group.steps, group.arrays, len(scalar_kinds))
-            except Exception:  # noqa: BLE001 - fall back to unfused ops if compile_program declines
+            except Exception as error:  # noqa: BLE001 - fall back to unfused ops if compile_program declines
+                pass_on_foreign(error)
                 continue
             target_b = out_b
             emitted: list[dict[str, Any]] = []

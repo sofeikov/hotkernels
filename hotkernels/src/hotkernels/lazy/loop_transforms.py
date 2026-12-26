@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import dependences, replay_ir, replay_opt
+from .replay_surroundings import pass_on_foreign
 
 log = logging.getLogger(__name__)
 
@@ -1376,7 +1377,8 @@ def lower_loops(ops: list[dict[str, Any]], bufs: list[Any], classes: list[Any],
             elif cls.kind in (dependences.RECURRENCE, dependences.STENCIL, dependences.REDUCTION):
                 result = _fused_scalar_loop_body(body, bufs, target_slot, start, count)
                 kind = FUSED_SCALAR_LOOP
-        except ValueError:
+        except ValueError as error:
+            pass_on_foreign(error)
             result = None
             kind = ""
         if result is None:

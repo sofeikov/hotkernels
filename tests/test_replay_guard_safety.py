@@ -27,8 +27,8 @@ import pytest
 
 import replay_programs
 from hotkernels import lazy, replay
-from hotkernels.lazy import fuse
-from hotkernels.lazy.replay_surroundings import Surroundings
+from hotkernels.lazy import fuse, replay_opt
+from hotkernels.lazy.replay_surroundings import Surroundings, pass_on_foreign
 
 pytestmark = pytest.mark.skipif(not replay.supported(), reason="replay needs a supported CPython build")
 
@@ -586,8 +586,8 @@ def _on_alarm_value_error(signum: int, frame: Any) -> None:
 
 
 def _busy(x: np.ndarray) -> np.ndarray:
-    """Run for longer than the alarm waits, traced or not."""
-    for _ in range(60_000):
+    """Run for much longer than the alarm waits, since the alarm of a busy machine comes late."""
+    for _ in range(1_000_000):
         x = np.sqrt(x * x + 1.0)
     return x
 
@@ -618,6 +618,45 @@ def test_exception_of_a_signal_handler_reaches_the_caller(handler: Callable[...,
         assert replay.stats()["traces"] > 0
     finally:
         signal.signal(signal.SIGALRM, before)
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_clause_of_the_recorder_passes_on_what_a_handler_raises(own: bool) -> None:
+    """An `except` clause of the recorder keeps an error of NumPy and gives back one of the program."""
+    def outside() -> None:
+        """Raise what a signal handler of the program raises."""
+        _on_alarm_value_error(0, None)
+
+    try:
+        np.broadcast_shapes((2,), (3,)) if own else outside()
+    except ValueError as error:
+        # The clause is in this module, which is not the recorder's. Only the frames below it count here.
+        caught = error.with_traceback(error.__traceback__.tb_next)
+    if own:
+        pass_on_foreign(caught)
+    else:
+        with pytest.raises(ValueError, match="time is up"):
+            pass_on_foreign(caught)
+
+
+def test_alarm_during_the_planning_of_a_tape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The recorder tries plans that may be refused. A handler's exception there is not such a refusal."""
+    def interrupted(*args: Any) -> Any:
+        """Stand for a handler that runs while a plan is compiled."""
+        _on_alarm_value_error(0, None)
+
+    monkeypatch.setattr(replay_opt._fused, "compile_program", interrupted)
+    x = np.arange(100.0)
+    replay.enable()
+    assert np.array_equal(_plan_of_three(x), x * 2.0 + x * x - 0.5)
+    with pytest.raises(ValueError, match="time is up"):
+        _plan_of_three(x)
+    replay.disable()
+
+
+def _plan_of_three(x: np.ndarray) -> np.ndarray:
+    """Compute an expression that replay fuses into one program."""
+    return x * 2.0 + x * x - 0.5
 
 
 def test_error_of_a_trace_is_not_taken_for_one_from_outside() -> None:

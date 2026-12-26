@@ -30,6 +30,7 @@ from .replay_ir import (
     _typenum_to_dtype,
     _ufunc_loop_index,
 )
+from .replay_surroundings import pass_on_foreign
 from .replay_tracer import (
     RecordedNumber,
     RecordedValue,
@@ -4397,7 +4398,8 @@ class TracedArray(RecordedValue):
             val_ta = value._as_view()
             try:
                 target = self._val[_unwrap_plain(key)]
-            except Exception:  # noqa: BLE001 - unsupported keys fall through to the patterns below
+            except Exception as error:  # noqa: BLE001 - unsupported keys fall through to the patterns below
+                pass_on_foreign(error)
                 target = None
             val_buf = self._tracer.bufs[val_ta._buf_id]
             # Only a key that is the same on every call names the same elements on every call.

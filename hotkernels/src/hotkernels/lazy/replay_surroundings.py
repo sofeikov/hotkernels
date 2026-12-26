@@ -79,6 +79,26 @@ def _is_own_module(name: str) -> bool:
     return top in OWN_PACKAGES or top in sys.stdlib_module_names
 
 
+def pass_on_foreign(error: BaseException) -> None:
+    """Raise an exception again if a signal handler raised it.
+
+    An `except` clause of the recorder that expects an error of its own body calls this first, so that it does not
+    take the end of the program's time limit for that error.
+
+    Args:
+        error: The exception that the clause caught.
+
+    Raises:
+        BaseException: `error`, when code outside this package, NumPy and Python raised it.
+    """
+    entry = error.__traceback__
+    while entry is not None:
+        name = entry.tb_frame.f_globals.get("__name__")
+        if type(name) is not str or not _is_own_module(name):
+            raise error
+        entry = entry.tb_next
+
+
 def _active_filters() -> list[Any]:
     """Give the list of warning filters that Python looks at first in this thread."""
     getter = getattr(warnings, "_get_filters", None)
