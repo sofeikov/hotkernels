@@ -557,6 +557,28 @@ parse_scalar_value(PyObject *obj, int typenum, ScalarVal *out)
     }
 }
 
+/* 1 if element i of `a` in memory belongs to element i of `b` in memory, with no gaps, so that an
+ * elementwise loop can run over the two as single rows. The itemsizes must be equal. */
+static int
+bufs_are_one_row(const BufSpec *a, const BufSpec *b)
+{
+    if (a->nelems != b->nelems) {
+        return 0;
+    }
+    if (buf_is_c_contiguous(a) && buf_is_c_contiguous(b)) {
+        return 1;
+    }
+    if (a->ndim != b->ndim || !buf_is_dense(a) || !buf_is_dense(b)) {
+        return 0;
+    }
+    for (int d = 0; d < a->ndim; d++) {
+        if (a->dims[d] != b->dims[d] || (a->dims[d] > 1 && a->strides[d] != b->strides[d])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* 1 for the element types that dtype_itemsize and the kernels know. */
 static int
 typenum_is_supported(int typenum)
@@ -2092,8 +2114,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                         }
                     } else if (op->in_typenums[0] == NPY_DOUBLE && op->out_typenum == NPY_DOUBLE &&
                                ib->typenum == NPY_DOUBLE && ob->typenum == NPY_DOUBLE &&
-                               ib->nelems == ob->nelems &&
-                               buf_is_c_contiguous(ib) && buf_is_c_contiguous(ob)) {
+                               bufs_are_one_row(ib, ob)) {
                         op->n = ob->nelems;
                         op->fast_kind = FAST_UNARY_F64_CONTIG;
                     }
@@ -2129,8 +2150,20 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                         }
                     } else if (op->in_typenums[0] == NPY_DOUBLE &&
                                op->in_typenums[1] == NPY_DOUBLE &&
-                               op->out_typenum == NPY_DOUBLE &&
-                               buf_is_c_contiguous(ob)) {
+                               op->out_typenum == NPY_DOUBLE && ob->typenum == NPY_DOUBLE &&
+                               !buf_is_c_contiguous(ob)) {
+                        /* An output in another axis order: only whole arrays of that same order. */
+                        int row0 = b0 == NULL || (b0->typenum == NPY_DOUBLE && bufs_are_one_row(b0, ob));
+                        int row1 = b1 == NULL || (b1->typenum == NPY_DOUBLE && bufs_are_one_row(b1, ob));
+                        if (ob->nelems > 0 && row0 && row1 && (b0 != NULL || b1 != NULL)) {
+                            op->n = ob->nelems;
+                            op->fast_kind = b0 == NULL ? FAST_BIN_F64_SCALAR_L
+                                : (b1 == NULL ? FAST_BIN_F64_SCALAR_R : FAST_BIN_F64_CONTIG);
+                            op->subop = b0 == NULL ? BCAST_SCALAR_L : (b1 == NULL ? BCAST_SCALAR_R : BCAST_CONTIG);
+                        }
+                    } else if (op->in_typenums[0] == NPY_DOUBLE &&
+                               op->in_typenums[1] == NPY_DOUBLE &&
+                               op->out_typenum == NPY_DOUBLE) {
                         if (b0 != NULL && b1 != NULL &&
                             b0->typenum == NPY_DOUBLE && b1->typenum == NPY_DOUBLE &&
                             buf_is_c_contiguous(b0) && buf_is_c_contiguous(b1)) {
