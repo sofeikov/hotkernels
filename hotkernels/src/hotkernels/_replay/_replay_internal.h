@@ -60,6 +60,10 @@
 /* Constants                                                                 */
 /* ------------------------------------------------------------------------- */
 
+/* The flag of an array whose first write makes NumPy warn (one from np.broadcast_arrays). NumPy
+ * keeps the name in a private header: NPY_ARRAY_WARN_ON_WRITE in _core/src/multiarray/arrayobject.h. */
+#define REPLAY_ARRAY_WARN_ON_WRITE ((int)(1U << 31))
+
 #define MAX_TAPES 4
 #define MAX_ARGS 16
 #define MAX_DIMS 8
@@ -775,6 +779,8 @@ typedef struct {
     size_t nbytes;
     void *scratch_ptr;     /* 64-byte aligned, non-NULL iff kind == BUF_SCRATCH */
     size_t scratch_offset; /* byte offset within Tape.scratch_arena for BUF_SCRATCH */
+    int is_bound;          /* 1 if an input fills this BUF_INPUT buffer */
+    int custom_strides;    /* 1 if a returned array of this shape needs these strides rather than C order */
     int owns_scratch;      /* 1 if scratch_ptr is a standalone malloc, 0 if inside scratch_arena */
     void *base_ptr;        /* working pointer during tape_execute */
     int parent;            /* parent buffer id for BUF_VIEW, else -1 */
@@ -785,11 +791,63 @@ typedef struct {
     size_t shadow_span;    /* total byte span [min_off, max_off + itemsize) */
     void *shadow_ptr;      /* transient shadow allocation during one tape_execute */
     void *orig_ptr;        /* caller's data pointer saved for commit during one execution */
+    int is_dynamic;        /* 1 if the address of this BUF_VIEW (or of a view it is taken from) depends on dyn_ints */
+    int out_of_bounds;     /* 1 while the dyn_ints put this BUF_VIEW partly outside its root buffer */
+    int root;              /* buffer at the end of the parent chain (the buffer itself if it is no view) */
+    npy_intp root_offset_lo; /* smallest and largest byte offset from the root's data pointer that keep */
+    npy_intp root_offset_hi; /* every element of this BUF_VIEW inside the root */
     int dyn_nterms;        /* dynamic offset terms for a loop-dependent BUF_VIEW */
     int dyn_slots[MAX_DIM_TERMS];
     npy_intp dyn_coeffs[MAX_DIM_TERMS];
     int len_dyn_idx;       /* dyn_ints slot holding active length for 1D contiguous dynamic buffers, else -1 */
 } BufSpec;
+
+/* Lowest and highest byte offset, relative to the data pointer, that the elements of `b` cover:
+ * the bytes are [*lo, *hi). Both are 0 for a buffer without elements. */
+static inline void
+buf_byte_extent(const BufSpec *b, npy_intp *lo, npy_intp *hi)
+{
+    *lo = 0;
+    *hi = 0;
+    if (b->nelems <= 0) {
+        return;
+    }
+    for (int d = 0; d < b->ndim; d++) {
+        npy_intp extent = (b->dims[d] - 1) * b->strides[d];
+        if (extent < 0) {
+            *lo += extent;
+        } else {
+            *hi += extent;
+        }
+    }
+    *hi += (npy_intp)dtype_itemsize(b->typenum);
+}
+
+/* 1 if the strides of `b` are those of a contiguous array with its axes in some order. */
+static inline int
+buf_is_dense(const BufSpec *b)
+{
+    if (b->nelems <= 1) {
+        return 1;
+    }
+    npy_intp expected = (npy_intp)dtype_itemsize(b->typenum);
+    unsigned int placed = 0;
+    for (int step = 0; step < b->ndim; step++) {
+        int found = -1;
+        for (int d = 0; d < b->ndim; d++) {
+            if (!(placed & (1U << d)) && (b->dims[d] == 1 || b->strides[d] == expected)) {
+                found = d;
+                break;
+            }
+        }
+        if (found < 0) {
+            return 0;
+        }
+        placed |= 1U << found;
+        expected *= b->dims[found];
+    }
+    return 1;
+}
 
 static inline int
 buf_is_c_contiguous(const BufSpec *b)
@@ -841,14 +899,17 @@ typedef struct {
     PyObject *cached_dict; /* borrowed; valid iff dict_wd->alive */
     int dict_fast_idx;     /* index into InputSpec of associated IN_DICT_FAST, or -1 */
     PyArrayObject *cached_arr; /* borrowed when fast dict matches */
-    PyArrayObject *cur_arr;    /* borrowed pointer for the current call only (for RET_INPUT_ARRAY/RET_VIEW) */
-    PyObject *cur_obj;         /* borrowed original input object for RET_INPUT_ARRAY (may be LazyArray) */
+    int required_flags;        /* NPY_ARRAY_* flags the array must have: aligned, and writeable if the tape writes it */
+    int forbidden_flags;       /* NPY_ARRAY_* flags the array must not have */
+    PyArrayObject *cur_arr;    /* array read by the current call; kept alive by cur_obj or cached_owned */
+    PyObject *cur_obj;         /* strong ref during one call: the input object itself (may be a LazyArray) */
     /* For IN_INT_LIST: */
     int list_len;
     int dyn_offset;
     npy_intp *dyn_bounds;  /* array of length list_len; 0 means unchecked */
     /* For IN_SCALAR_INT / IN_SCALAR_FLOAT / IN_SCALAR_BOOL / IN_SCALAR_COMPLEX / IN_NP_SCALAR: */
-    int64_t expected_int;
+    int64_t expected_int;  /* exact value, or the smallest accepted value of an IN_DYN_INT */
+    int64_t max_int;       /* largest accepted value of an IN_DYN_INT (INT64_MAX: no limit) */
     uint64_t expected_float_bits;
     uint64_t expected_imag_bits;
     int expected_bool;
@@ -864,7 +925,7 @@ typedef struct {
     PyObject *lazy_cell_type;
     PyObject *lazy_graph_mod;
     PyObject *cached_lazy_obj; /* borrowed when watched dict matches */
-    PyObject *cached_owned;
+    PyObject *cached_owned;    /* strong ref during one call to the array a lazy input holds */
 } InputSpec;
 
 enum {
@@ -1079,6 +1140,13 @@ typedef int (*fused_exec_compiled_fn)(
     unsigned int *out_flags
 );
 
+/* Kinds of a scalar operand of a fused program. */
+enum {
+    FUSED_SCALAR_CONST = 0,
+    FUSED_SCALAR_SLOT = 1,
+    FUSED_SCALAR_ARRAY = 2,
+};
+
 typedef struct {
     PyObject *prog_cap;            /* strong ref to `_fused.compile_program` capsule */
     void *cp_ptr;                  /* extracted `compiled_program *` */
@@ -1086,7 +1154,7 @@ typedef struct {
     int n_arrays;
     int *array_bufs;               /* buf_ids for array operands */
     int n_scalars;
-    int *scalar_kinds;             /* 0 = const, 1 = scalar_slot, 2 = buf_0d */
+    int *scalar_kinds;             /* FUSED_SCALAR_* */
     int *scalar_slots;             /* scalar slot or buf_id when kind != 0 */
     double *scalar_consts;         /* constant float value when kind == 0 */
     int out_buf;
@@ -1098,6 +1166,7 @@ typedef struct {
     int subop;             /* bcast mode / reduce kind / argmin kind / set,scatter,mask mode */
     int fast_kind;         /* FAST_* specialization selected at tape-parse time */
     int out_buf;           /* destination buf_id (or scalar_id for scalar ops) */
+    int writes_buf;        /* 1 if out_buf is a buf_id, 0 if it is a scalar or dyn_ints slot or unused */
     int in_bufs[MAX_FUSED_VECS];
     int in_scalar0;        /* >= 0 to read scalars[idx], -1 to use c0 */
     int in_scalar1;        /* >= 0 to read scalars[idx], -1 to use c1 */
@@ -1158,10 +1227,17 @@ typedef struct {
     PyObject **keys;       /* strong refs for RET_DICT */
 } RetNode;
 
+/* One builtin the function uses, compared by identity when the builtins dictionary has changed. */
+typedef struct {
+    PyObject *key;         /* strong ref to the name */
+    PyObject *obj;         /* strong ref to the expected object, or NULL if the name must be absent */
+} BuiltinGuard;
+
 typedef struct Tape {
-    int refs;
+    int refs;                  /* code entries, code cache entries and running calls that hold the tape */
+    struct Tape *next_unfreed; /* link in the list of tapes waiting to be freed */
     int cacheable;
-    int in_use;
+    int in_use;                /* 1 from the first guard to the end of the call: buffers and slots belong to that call */
     int n_args;
     WatchedDict *globals_wd;
     uint64_t globals_ver;
@@ -1171,6 +1247,9 @@ typedef struct Tape {
     WatchedDict *builtins_wd;
     uint64_t builtins_ver;
     PyObject *expected_builtins;
+    int has_builtin_guards;    /* 0: any change of the builtins dictionary ends the tape */
+    int n_builtin_guards;
+    BuiltinGuard *builtin_guards;
 
     int n_inputs;
     InputSpec *inputs;
@@ -1187,6 +1266,10 @@ typedef struct Tape {
 
     int n_dyn_ints;
     npy_intp *dyn_ints;
+    unsigned char *dyn_moves_views; /* per dyn_ints slot: 1 if the address of some view depends on it */
+    int n_dyn_views;
+    int *dyn_views;            /* buffer ids with is_dynamic, parents first */
+    int n_out_of_bounds;       /* views with out_of_bounds set */
 
     int n_ops;
     TapeOp *ops;
@@ -1235,7 +1318,7 @@ typedef struct {
 /* ------------------------------------------------------------------------- */
 
 extern int replay_replay_enabled;
-extern int replay_in_trace;
+extern PyThreadState *replay_tracing_tstate; /* thread state that runs the trace callback, or NULL */
 extern uint64_t replay_generation;
 extern Py_ssize_t replay_code_extra_index;
 extern PyObject *replay_trace_callback;
@@ -1538,7 +1621,6 @@ int replay_exec_reduce_dyn_all(const Tape *t, const TapeOp *op, const BufSpec *i
                                ScalarVal *out_scalar);
 void replay_exec_matmul_gen(BufSpec *a, BufSpec *b, BufSpec *c, PyUFuncGenericFunction fn, void *data);
 int replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_intp rowlen);
-int replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum);
 int replay_argmin_all_c_order(const BufSpec *in, int subop, int typenum, npy_intp *out_idx);
 int replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out,
                            int subop, int flags, int axis_mask, int in_typenum, int acc_typenum,
@@ -1563,11 +1645,17 @@ void replay_dispatch_fused_elem_f32(void *fn, int n_vecs, int n_scalars,
                                     float *out, size_t n, float s0, float s1);
 double replay_dispatch_fused_reduce(void *fn, int n_vecs, int n_scalars,
                                     const double *v0, const double *v1, size_t n, double s0);
-int replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs);
+int replay_exec_fused_scalar_loop(Tape *t, const FlapProgram *p, void **ptrs);
 int replay_find_ufunc_dd_loop(PyUFuncObject *u, int nin);
 int replay_find_ufunc_typed_loop(PyUFuncObject *u, const int *in_types, int out_type, int nin);
 
 /* _replay_exec.c */
+/* Results of replay_tape_check_guards. */
+enum {
+    GUARDS_FAILED = 0,         /* the call does not match the tape */
+    GUARDS_PASSED = 1,         /* the tape is reserved for this call; replay_tape_execute must follow */
+    GUARDS_BUSY = 2,           /* another call is running the tape */
+};
 int replay_tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins);
 int replay_tape_execute(Tape *t, PyObject **out_result);
 
@@ -1582,6 +1670,9 @@ int replay_dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject
 void replay_tape_free(Tape *t);
 void replay_tape_incref(Tape *t);
 void replay_tape_decref(Tape *t);
+void replay_tape_frees_hold(void);
+void replay_tape_frees_release(void);
+int replay_builtin_guards_match(const Tape *t, PyObject *builtins);
 int replay_tape_is_dead(const Tape *t);
 void replay_code_entry_clear_tapes(CodeEntry *e);
 void replay_code_entry_free(void *ptr);
