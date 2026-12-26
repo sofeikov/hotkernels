@@ -6164,7 +6164,12 @@ made_by_its_loop(PyObject *callable, PyObject *const *operands, PyObject *const 
             }
         } else {
             if (!core_elide_calibrated && !core_elide_calibrating) {
+                /* Calibration runs Python code, so another thread may have changed an operand that was tested
+                 * above. This one call goes the long way round, which tests them again. */
                 core_elide_calibrate();
+                if (core_elide_calibrated) {
+                    return Miss;
+                }
             }
             if (core_elide_enabled && result_type == type_number && is_observed() == 0) {
                 PyArrayObject *cand = NULL;
