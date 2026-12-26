@@ -114,4 +114,6 @@ Seven-program regression check (same session, all 7 programs in one run):
 | `azimint_naive` | 233.77 | 108.67 | 105.49 | 34.72 | 3.13x | 6.73x | 3.04x | 5 | 15 | yes |
 | `mandelbrot2` | 292.41 | 271.23 | 268.60 | 169.83 | 1.60x | 1.72x | 1.58x | 5 | 42 | yes |
 
+The program assigns to `.shape`, of which NumPy warns from version 2.5 on. A call that warns is not replayed ([replay-safety-design.md](replay-safety-design.md)), so the vendored program runs as plain NumPy on such a version, and its rows above describe the same program with `reshape`.
+
 `mandelbrot2` collapses from 449 unrolled ops (28.4 MB scratch) to 42 rolled ops (5.1 MB scratch) with `OP_MGRID_2D`, `OP_LOOP_BREAK_IF_ZERO`, `OP_BM_CMP_SCALAR`, `OP_BM_SCATTER_2D`, `OP_BM_NOT`, in-place `OP_BM_COMPRESS`, and `OP_COPY_DYN`.

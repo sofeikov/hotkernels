@@ -30,15 +30,23 @@ The traced call does not run in the module's globals. It runs as a copy of the f
 | `range`, `len`, `float`, `int`, `bool`, `isinstance` and `abs`, `min`, `max`, `sum` and similar | The recording form, or the builtin itself when it has no effect and keeps nothing |
 | Anything else: a list, a generator object, a class, `print`, another module | A stand-in that stops the trace at the first use |
 
-The stand-in stops the trace **before** the object is touched. `rng.standard_normal()` stops at the attribute, so the generator is not advanced. The original call then runs as usual. A name that is only used in a branch that is not taken, such as the class in `raise ShapeError(...)`, costs nothing.
+The stand-in stops the trace **before** the object is touched. The recorder looks at the type and the identity of an unknown object and never reads an attribute of it, because an attribute can run Python code: a module may be imported when it is first used. `rng.standard_normal()` stops at the attribute, so the generator is not advanced. The original call then runs as usual. A name that is only used in a branch that is not taken, such as the class in `raise ShapeError(...)`, costs nothing.
 
 **The result of the traced call is thrown away.** The caller always gets the result of the ordinary call, which runs after the trace whether or not a tape came out of it. Nothing is copied from the private arrays back to the real ones. So the ordinary call is the only run that anyone can see, and its effects happen once. The price is one more run of the body, on copies, for each tape.
+
+**Functions as values.** The copy of a helper can be called, is true, and can be tested for `None`, so `act = act or relu` is recorded. Any other use, such as `ACTIVATION == relu`, a look-up in a dictionary or `str`, stops the trace, since the copy is not the function itself. NumPy's own functions compare and hash as themselves. Of the ufuncs, only those that NumPy defines are called in a trace. A ufunc of `np.frompyfunc` or of another library may run any code.
+
+**Warnings.** A trace gives no warning. An operation that would give one stops the trace, and the ordinary call gives the warning with the user's line. To notice a warning, the recorder puts one entry at the front of Python's list of warning filters. The entry matches only a warning that the trace's own code gives on the tracing thread. `warnings.catch_warnings` is not used: it replaces the filters of every thread for as long as the trace takes, and makes Python show again what it has already shown. An example is `x.shape = s`, of which NumPy warns from version 2.5 on. It replays on earlier versions, and `reshape` replays on every version.
+
+**Exceptions from outside.** A signal handler can raise an exception to end a call after some time. If that happens during a trace, the exception goes to the caller, and the function is not called again. The recorder knows such an exception by a frame that belongs neither to the traced call nor to NumPy, hotkernels or the standard library, by a class of another module, or by being an `OSError`.
+
+**After the trace** the recorder drops everything it refers to, so the caller can resize or free its arguments at once.
 
 Arguments are held to the same rule. An array argument is a recording array over a private copy. A dictionary or a list argument is a recording container that can be read, and that stops the trace when it is changed.
 
 The module's own dictionary is never written, so other threads that run code of the same module see their own globals throughout.
 
-The bytecode is checked before the call as well. A function is refused when it stores a global or a closure variable, imports, defines a class, sets an attribute other than `shape`, reads a name that starts with an underscore, catches an exception, or tests identity with anything but a constant. A function that catches exceptions is refused because the handler may run on one call and not on the next, and a tape has no branches. A `with` statement is refused for the same reason, since its object decides what happens to an exception. That includes `with np.errstate(...)` inside the function; around the call it is honoured.
+The bytecode is checked before the call as well. A function is refused when it stores a global or a closure variable, imports, defines a class, sets an attribute other than `shape`, reads a name that starts with an underscore, catches an exception, or tests identity with anything but a constant. A test with `is` is refused as well when another path of the function can jump to it, as in `x is (y if flag else None)`. A function that catches exceptions is refused because the handler may run on one call and not on the next, and a tape has no branches. A `with` statement is refused for the same reason, since its object decides what happens to an exception. That includes `with np.errstate(...)` inside the function; around the call it is honoured.
 
 ## Values: a recording object never turns into a plain number
 
@@ -50,6 +58,10 @@ These are recorded, since they are common and exact:
 - `len(p)` and `p.size` of a selection such as `p = x[x > 0]`, used in arithmetic with a `float64` result.
 
 An `int` argument that is used only as `range(n)` may change between calls. The bytecode decides this before the trace: every load of the name must be the single bound of a `range` call. Any other `int` argument is an ordinary `int` in the traced call, and its value is a guard. A replayed trip count is at least one, since a name that only the loop binds is unbound after none. It may be smaller than the traced one and not larger, because only the traced iterations have been checked against the bounds of the arrays.
+
+A NaN shows which object it is only in a container: `a in (b,)` is true for one NaN and false for two with the same bits. A function that makes or searches containers is therefore guarded by the NaN object, and any other by its being a NaN. A function that gets `float("nan")` anew on each call keeps its tape if it only computes with it.
+
+An array or a dtype with metadata is left to NumPy. Views and copies keep the metadata, and the results of a tape have none.
 
 Two arguments may be the same array. The function cannot ask, since `is` between two objects is refused, and the engine gives the call back to Python if arguments that share memory are written to.
 
@@ -83,6 +95,36 @@ A loop that is not accepted is unrolled: the trace starts again on new copies, a
 
 **After the loop.** A variable that was set in the loop refers to the slot of the last iteration when the recorder can name that slot. Otherwise it is replaced by an object that stops the loop's recording if it is used.
 
+## Guards: what a tape compares before it runs
+
+A tape compares the arguments as described above, and four other things.
+
+- **Helpers.** The code object, the defaults and the keyword defaults of each helper are compared by pointer, and in full only when one of them differs. Assigning `h.__defaults__` takes effect at the next call.
+- **NumPy.** Each name that the function read from `numpy` is guarded. The dictionary of `numpy` is watched, so an unchanged one costs one comparison. A trace does not start while a function of `numpy` is replaced, because the recorder calls NumPy itself. Names of types that old programs assign to, as in `np.bool = bool`, do not count.
+- **Globals.** For a global that the traced call did not look at, the guard checks only that the name is bound, and not to `None`, `True`, `False` or `...`. It keeps no reference, not even a weak one, since `ndarray.resize` refuses an array that has one.
+- **Floating-point errors and the buffer.** A tape remembers which floating-point flags its trace raised while the caller ignored them, also in operations between constants that leave nothing on the tape. It does not run for a caller that does not ignore them. For example, `x * np.divide(1.0, 0.0)` that was traced under `np.errstate(divide="ignore")` runs as plain NumPy under `divide="raise"`. No tape runs while `np.setbufsize` has set another size than the default, since NumPy divides a sum that converts its elements by that size.
+
+## Arithmetic between scalars
+
+Arithmetic between NumPy scalars is code of its own in NumPy, and a tape runs the loop of the ufunc. The trace stops where the two can differ:
+
+- `+`, `-`, `*`, `//`, `%`, `**`, negation and `abs` of integers, which check for overflow;
+- `**` of a `float64` is recorded as `np.float_power`, whose loop calls the C library as the operator does. Any other `**` stops with the exponent -1, 0.5 or 2, with an exponent that depends on the data, and on a processor where NumPy has a vector loop for `np.power`;
+- `*`, `//`, `%`, `**`, `abs` and the orderings of complex scalars. The product rounds differently on x86-64, and on ARM64 warns in other cases;
+- `%` and `//` of `float16`.
+
+The same holds with a NumPy scalar on the left, as in `np.int64(3) * x.max()`. NumPy passes this to the recorder in the same form as `np.multiply(np.int64(3), x.max())`, so that call runs as plain NumPy too. A Python `complex` on the left of a `float64` scalar stops the trace, because Python computes `1j * x.sum()` itself and returns a Python `complex`. `==` and `!=` stop in either order.
+
+## Reductions
+
+A sum of floating-point numbers depends on the order of the additions, so the tape must add as NumPy does.
+
+- The axes are visited in the order that NumPy's iterator takes from the input, the mask and `out` together. C order wins where they disagree.
+- A reduction into an `out` of another type than NumPy's loop stops the trace, except a sum of integers into integers. NumPy keeps the running value in the type of `out`.
+- A sum stops the trace where its pairwise runs depend on NumPy's buffer: over several axes with gaps in memory, or with a mask whose memory order is not that of the array. A maximum depends on the order only and is still replayed.
+- A floating-point or complex reduction into `out` stops the trace when a reduced axis is reversed, and a masked one stops when it converts its elements to a type that may not hold them.
+- An `initial` value whose type the elements' type may not hold stops the trace, since NumPy tells of the overflow. So does `var(mean=m)` where the type of `m` widens the result.
+
 ## The engine
 
 | Limit or fix | What it prevents |
@@ -102,7 +144,8 @@ A loop that is not accepted is unrolled: the trace starts again on new copies, a
 | A running tape is held by the thread that runs it, with the arrays it reads | A crash when another thread clears or evicts the tape |
 | A tape works on a copy of an array that it changes. If the process has another thread, only the elements that the tape changed are copied back, since NumPy releases the interpreter lock in its loops and the other thread may be filling another row at that moment | Writes of other threads undone |
 | The floating-point flags are read before each operation, not only at the end, since some of NumPy's loops clear them | A lost warning or `FloatingPointError` |
-| A tape serves only calls that ignore the same floating-point errors as the call it was recorded from. A constant is computed or cast once, while recording, and an error that was ignored then has left no trace | A lost `overflow encountered in cast` in a later call under `errstate(over="raise")` |
+| The floating-point flags of converting a number to the element type are kept, also for a comparison or a minimum, whose own flags NumPy does not report | A lost `overflow encountered in cast` |
+| `np.logical_and`, `np.logical_or` and `np.logical_xor` stop the trace beside a number of another type, since NumPy takes its truth value before it converts it | `1e-320` taken for zero beside a `float32` array |
 | A flag that an operation sets in the processor but NumPy never reports, such as "invalid" of a comparison or of `np.clip` on x86-64, is dropped | A call that falls back to NumPy for each array with a NaN |
 | Elements are divided into runs as NumPy divides them. A loop of NumPy may round one way with vector instructions and another way in the elements left over, and it may pick another of two equal zeros. Arrays of one memory order are given to it as one run. For the rest, if the result can depend on it, NumPy's own iterator makes the runs | A complex product that differs in the last digit, or a zero with the wrong sign |
 | A run of one element gets the steps NumPy gives it: zero where NumPy uses its iterator, which it does when the result goes over an operand | Other last digits of a complex product of one element on x86-64 |
@@ -111,19 +154,39 @@ A loop that is not accepted is unrolled: the trace starts again on new copies, a
 | A result whose length depends on the data is copied out at its own length, also after a loop has rotated its buffers | Memory left over behind the result |
 | A maximum or minimum along an axis is made by NumPy's loop and not by one of the engine | A zero with the wrong sign |
 | A dictionary argument must have the keys of the traced call in the same order | A key that a loop over the dictionary never sees |
+| An element type is recognised by its type number and not by equality, since `np.longlong` equals `np.int64` | Elements of another scalar type |
+| Where NumPy returns a view of an array that nobody else sees (`np.linspace`, `a[:, idx]`, `a.T.reshape(-1)`, `np.mgrid`, `np.nonzero`), the tape makes that array and returns a view of it. A slice of an array without elements is a view too | A result that owns its data where NumPy's does not |
+| An assignment that puts a view back in its own place, such as the last step of `a[0] += 1`, is left out only if the key is the same on every call, and the writeable flag is still guarded | A row copied to a computed position and lost |
+| A copy within one array goes through a temporary, as in NumPy. NumPy makes none for a one-dimensional target whose source runs in the same direction with another stride, nor for a mask that shares memory with its target. The trace stops there if an element would be read after it was written. `x[:5] = x[::2]` reads ahead of its writes and is replayed | Other values than NumPy's in `x[::2] = x[:5]` |
+| A slice of a view that a loop index moves counts as moved by it when the recorder looks for overlaps | A temporary copy that only a later iteration needs |
+| An integer scalar that the type of its target cannot hold gives the call back to NumPy | A wrapped number stored without an `OverflowError` |
+| A returned array has NumPy's strides also for axes of length one | Another value of `x.strides` |
+| Two strided arrays are read together, as columns of one table, only if they lie within one row of each other. The distance is compared in full before it is cut to an `int` | A read from a wrong address when the arrays lie more than 8 GiB apart |
 | The product of one column and one row starts from +0, as `@` does. Where BLAS stores `a * b` for `np.dot`, the tape does too, and where it does one for some elements and the other for the rest, the trace stops | A zero with the wrong sign |
 
 ## Limits that remain
 
 - **Code that counts the references to an argument.** CPython runs a Python call in another way while a frame evaluation function is installed, and the caller keeps one more reference to each argument for as long as the call lasts. pandas counts those references to find a chained assignment, so it does not give its `ChainedAssignmentError` warning while replay is on. The data are the same. `x.resize(n)` refuses an array that something else refers to, so in a function that was called with a temporary array, as in `grow(np.arange(4.0))`, it raises `ValueError`, as it does in plain CPython when the function is called from C. Replay needs the frame evaluation function, so this cannot be put right in it.
 - **A call that warns is not recorded.** If an operation of the trace raises a floating-point flag that the caller does not ignore, the trace stops. The ordinary call gives the warning, once, and names the user's line. A function that warns on every call therefore never gets a tape.
-- **Integer arithmetic between NumPy scalars** stops the trace, because NumPy checks it for overflow and its array operations do not. So does a scalar to the power 2, for which NumPy calls another routine than for an array.
 - **An operator on a large temporary of another memory order** stops the trace. From 256 KiB on, NumPy computes `a.T * 2.0 - b` in the memory of the product `a.T * 2.0`, which nothing else refers to, and the result has the order of that product. With a name for the product, `t - b` has another order. The recorder refers to every array itself, so it cannot tell the two apart. On some builds of CPython 3.14 NumPy reuses such a temporary only while a frame evaluation function is installed, so there the order of an ordinary call depends on whether replay is on. The elements are the same.
-- **One object in two places of the result.** The engine makes a view, a scalar, a list or a dictionary anew for each place, so `return t, t` is recorded only for an array that owns its data.
+- **One object in two places of the result.** The engine makes a view, a scalar, a list or a dictionary anew for each place, so `return t, t` is recorded only for an array that owns its data. An array whose `shape` was set in place cannot be returned from a tape, because it still owns its data and the tape has a view of it.
+- **A builtin exception that C code puts into the thread during a trace** has no frame and is taken for the end of the trace. The ordinary call then runs. A signal handler that computes with NumPy during a trace does so under the error state of the trace.
+- **A function of NumPy that was replaced before hotkernels is imported** is noticed only if the module that defines it still has the original.
 - **Which NaN comes of two.** When an operation meets two NaNs of different sign or payload, such as `np.nan + -np.nan`, the result is a NaN, but it may be the other one. Which operand comes first is the choice of the compiler that made the loop. The fused kernels of the lazy layer have the same limit, for the same reason ([lazy-fusion-design.md](lazy-fusion-design.md#why-the-bits-are-numpys)). A function that meets only one kind of NaN gets NumPy's bits.
 
 ## How it is checked
 
-`tests/test_replay_safety.py` holds a test for each way of going wrong that is listed above, `tests/test_replay_engine_safety.py` those of the engine and `tests/test_replay_optimiser_safety.py` those of the optimiser. Each runs a function several times on changing data, with replay and without, and compares the values bit for bit, with their types, their memory order, the arguments after the call and the state of the objects the function can reach. A second set asks that the functions which should be replayed still are, so that a limit cannot quietly refuse everything.
+The tests are in `tests/`, one file for each part:
+
+| File | What it holds |
+|---|---|
+| `test_replay_safety.py` | Each way of going wrong that is listed at the start |
+| `test_replay_guard_safety.py` | What replay admits, what the guards compare, and what a trace may do to the program around it |
+| `test_replay_array_safety.py` | Assignments, views, ownership and element types |
+| `test_replay_scalar_safety.py` | Scalar arithmetic and reductions |
+| `test_replay_engine_safety.py` | The engine |
+| `test_replay_optimiser_safety.py` | The optimiser and the fused kernels |
+
+Each runs a function several times on changing data, with replay and without, and compares the values bit for bit, with their types, their memory order, the arguments after the call and the state of the objects the function can reach. A second set asks that the functions which should be replayed still are, so that a limit cannot quietly refuse everything.
 
 A generator of random functions, `tests/replay_programs.py`, does the same for combinations that nobody wrote down. It draws a body from array operations, reductions, in-place updates, selections and loops, and compares each call with plain NumPy.
