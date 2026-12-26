@@ -69,7 +69,7 @@ Elementwise `OP_UFUNC_UNARY`, `OP_UFUNC_BINARY`, and `OP_REDUCE` also gain dynam
 ### Counted-loop capture for dynamic-length compaction
 
 1. **Peeling iteration 0:** Iteration 0 maps static initial buffers (`capacity = xn * yn`) to dynamic-length buffers (`len_dyn_idx >= 0`). Iteration 1 records the steady-state dynamic-to-dynamic loop body, pairing carried locals as 2-cycle ping-pong rotations (`canon <-> next`) plus `OP_COPY_DYN` for carried active lengths.
-2. **Sound early-exit capture (`if not len(Z): break`):** During tracing, `len` is shadowed (when not already in `f_globals`) to return `_TracedLen` for dynamic-length `TracedArray`s. `_TracedLen.__bool__` inspects the caller bytecode at `f_lasti` and emits `OP_LOOP_BREAK_IF_ZERO` only when the false branch jumps directly to the enclosing `FOR_ITER` loop's exit (`END_FOR` or the instruction after it, with only `POP_TOP` cleanup). Any other branch (such as `return`) or a zero length during tracing fails loop capture cleanly.
+2. **Sound early-exit capture (`if not len(Z): break`):** During tracing, the traced call's private namespace holds a `len` that returns `_TracedLen` for dynamic-length `TracedArray`s. `_TracedLen.__bool__` inspects the caller bytecode at `f_lasti` and emits `OP_LOOP_BREAK_IF_ZERO` only when the false branch jumps directly to the enclosing `FOR_ITER` loop's exit (`END_FOR` or the instruction after it, with only `POP_TOP` cleanup). Any other branch (such as `return`) or a zero length during tracing fails loop capture cleanly.
 3. **Same-mask length sharing:** Bool `TracedArray` caches `(mutation_epoch, len_dyn_idx)` so consecutive `Xi[I]`, `Yi[I]`, `Z[I]`, and `C[I]` on the same unmodified mask share one dynamic length slot.
 
 ### Bit-exactness and transactional safety

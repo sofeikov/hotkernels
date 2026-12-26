@@ -59,7 +59,7 @@ That is the whole interface:
 |---|---|
 | `hotkernels.install()` | Points NumPy at every kernel that returns NumPy's result bit for bit |
 | `hotkernels.install(inexact=True)` | Also installs the thirty that do not: `np.cumsum` on float32 and float64 (whose running sums can go down on non-negative data), clean-room `np.arctan2`, `np.cos`, `np.sin`, `np.exp`, `np.cbrt`, `np.tanh`, `np.log`, `np.log1p`, `np.tan`, `np.hypot` and `np.power` / `**` on float64 (within 1 ULP of exact on both Apple Silicon and x86-64), clean-room `np.cos`, `np.sin`, `np.exp`, `np.log`, `np.tanh` and `np.arctan2` on float32 (within 1 ULP of exact on both architectures), clean-room `scipy.special.erf`, `scipy.special.erfc` and `scipy.special.expit` on float64 and float32 (hooked lazily when `scipy.special` is imported), and four clean-room FFT kernels serving `np.fft.fft`, `np.fft.ifft`, `np.fft.rfft`, `np.fft.irfft`, `np.fft.fft2`, `np.fft.ifft2`, `np.fft.rfft2` and `np.fft.irfft2` (within relative L2 error `16 * eps * max(1, log2(n))` for 1D and twice that for 2D on both architectures): see below |
-| `hotkernels.install(replay=True)` | Also enables PEP 523 trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is set) for unmodified NumPy code on CPython 3.12–3.14 GIL builds. On unsupported builds it installs the standard hooks and records the reason in `report()`. Direct controls live on `hotkernels.replay` |
+| `hotkernels.install(replay=True)` | Also enables PEP 523 trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is set) for unmodified NumPy code on CPython 3.12–3.14 GIL builds. On unsupported builds it installs the standard hooks and records the reason in `report()`. Functions it cannot repeat exactly run as plain NumPy: see [What replay takes](#what-replay-takes). Direct controls live on `hotkernels.replay` |
 | `hotkernels.install(threads=N)` | Enables opt-in multi-core execution for compute-bound calls (math ufuncs, 2D axis and `bottleneck` reductions, deterministic 1D pairwise reductions, radix `argsort`/`sort`/`lexsort`/`unique`, batched FFTs, `searchsorted`/`digitize`, `interp`, and the `PCG64` draws `rng.random` and `rng.uniform`). Pass a positive integer, `0` for auto (capped at 4 and by `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`), or leave `None` to check `HOTKERNELS_THREADS` (default `1`). Changing only `threads` keeps `report()` counters intact |
 | `hotkernels.set_threads(N)`, `hotkernels.get_threads()` | Updates or reads the active worker thread count |
 | `hotkernels.install(bottleneck=False)` | Leaves bottleneck's functions alone: see [What gets faster](#what-gets-faster) |
@@ -309,6 +309,52 @@ uv run delivery numpy-tests   # NumPy's own test suite, both ways; a minute or t
 
 `delivery demo` is the quickest way to see the effect: an ordinary NumPy program on two million elements that runs in 45 ms on plain NumPy and 8.4 ms with the one line added, with the same results bit for bit.
 
+## What replay takes
+
+`hotkernels.install(replay=True)` records a function once and then runs the recording in C instead of the function. That is only right when the recording holds everything the function does, so replay takes a function when it can prove this, and leaves every other function alone. You do not have to sort them: a function that is left alone runs exactly as without replay.
+
+```python
+import numpy as np
+import hotkernels
+
+def step(w, g, lr):               # replayed: array operations and in-place updates
+    w -= lr * g
+    return float((w * w).sum())
+
+history = []
+def step_and_log(w, g, lr):       # left alone: it changes a list that outlives the call
+    w -= lr * g
+    history.append(float((w * w).sum()))
+
+hotkernels.install(replay=True)
+w, g = np.ones(100), np.ones(100)
+for _ in range(10):
+    step(w, g, 0.01)
+    step_and_log(w, g, 0.01)
+
+print(len(history))               # 10
+print(hotkernels.replay.stats())  # hits: calls that ran from a recording; trace_rejects: functions left alone
+```
+
+**Replay takes** functions made of NumPy operations on arrays, with helper functions of the same module, `for` loops over `range`, in-place updates, and arithmetic with sums and other results.
+
+**Replay leaves alone** functions that
+
+- print, log, draw random numbers, or change a global, a list, a dictionary or an object;
+- catch exceptions or use `with`;
+- choose a branch by the data, such as `if x.sum() > 0`;
+- use a value from the data for anything but arithmetic, such as `math.sqrt(x.sum())`, `f"{x.mean()}"` or `table[int(x.argmax())]`;
+- pass arrays to another library, SciPy and pandas included.
+
+To let replay take part of such a function, move the array work into a function of its own.
+
+**What to know:**
+
+- **Each recording runs the function's body once more,** on copies of its arrays, and compiles what it found. The call that records is slower than the others.
+- **A new shape, element type or scalar argument needs a new recording.** There are at most four for each function; calls that fit none of them run as plain NumPy.
+- **A call that gives a floating-point warning runs as plain NumPy,** so that the warning is not lost.
+- **pandas does not give its `ChainedAssignmentError` warning while replay is on.** It counts references to find a chained assignment, and Python holds one more while a hook like this is installed. The data are the same.
+
 ## Whole expressions, fused
 
 `install()` makes each NumPy call faster on its own: `a * b + c` is still two calls and two passes over memory. `hotkernels` also ships a full lazy graph engine (`hotkernels._core`), **125 judged fused kernels** (`hotkernels._fused`, plus 25 opt-in L1-tiled inexact math steps under `inexact=True`), and a PEP 523 replay engine (`hotkernels._replay`) that compute whole expressions in one pass over memory, with NumPy's results bit for bit by default. `install()` stays in effect alongside them, so calls fusion cannot take still reach the single-call kernels, and the rest go to NumPy.
@@ -325,7 +371,7 @@ What expression fusion gives whole programs at their large size, fused with `ins
 | Character RNN, small arrays | 0.98x | 1.12x | 0.97x | 1.15x |
 
 - **Two ways to use it:**
-  1. **Unmodified NumPy loops (PEP 523 replay):** call `hotkernels.install(replay=True)` (or `python -m hotkernels --replay script.py`) on CPython 3.12–3.14 GIL builds. Hot loops trace once, lower to loop IR and fused kernels, and replay in C. On CPython 3.11, free-threaded builds, and unsupported platforms, `install()` keeps the single-call kernels active and records why replay is inactive in `report()`.
+  1. **Unmodified NumPy loops (PEP 523 replay):** call `hotkernels.install(replay=True)` (or `python -m hotkernels --replay script.py`) on CPython 3.12–3.14 GIL builds. A hot function is recorded on its second call, lowered to loop IR and fused kernels, and replayed in C from the third call on, if [replay can take it](#what-replay-takes). On CPython 3.11, free-threaded builds, and unsupported platforms, `install()` keeps the single-call kernels active and records why replay is inactive in `report()`.
   2. **Explicit lazy graphs (`get_lazy()` + `fuse.enable()`):** swap `import numpy as np` for `np = hotkernels.get_lazy()`, call `hotkernels.fuse.enable()`, and call `.gather()` (or `hotkernels.gather(...)`) when you need materialized NumPy arrays.
 - **What it fuses:** element-by-element arithmetic, maxima and minima, square roots, `floor`, `x % 1.0`, `np.where(a <= s, b, c)`, sums along short rows, strided and interleaved channel layouts, and compressed bitmasks, dictionary, and RLE arrays, across `float64` and `float32`. With `inexact=True`, fused expressions also run clean-room `cos`, `sin`, `exp`, `log`, `tanh`, `cbrt`, `tan`, `log1p`, `arctan2`, `pow`, and `hypot` (`float64`) and `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2` (`float32`) directly on 4,096-element L1 tile buffers, matching `install(inexact=True)` bit for bit.
 - **Where a program's gain is single calls, it is `install()`'s,** and the fused run keeps it, as for the scikit-learn metrics.

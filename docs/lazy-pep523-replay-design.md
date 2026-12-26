@@ -25,7 +25,7 @@ In both programs, the hot function executes a **fixed straight-line sequence of 
 The MVP consists of three small components in `prototypes/lazy/`:
 
 1. **`_replay.c`** (built by **`build_replay.py`**): the CPython 3.12–3.14 PEP 523 frame evaluation hook (`_PyInterpreterState_SetEvalFrameFunc` [[1]](#ref-1)) behind a per-version frame shim, per-code-object cache (`PyUnstable_Code_GetExtra`), `PyDict_Watch` global/builtin/dict version watchers, fast guard checker, and flat C instruction-tape VM with pre-allocated scratch buffers.
-2. **`replay.py`**: the dual-execution tracer (`TracedArray`, `_TracedFloat`, `_TracedInt`), static side-effect checker (`dis.get_instructions` run once at trace time), tape optimizer (dead-buffer reuse, AOT fused kernel matching), and public API (`enable()`, `disable()`, `stats()`, `clear()`).
+2. **`replay.py`**: the dual-execution tracer (`TracedArray`, `_TracedFloat`, `_TracedInt`), static check of the bytecode (once for each code object), tape optimizer (dead-buffer reuse, AOT fused kernel matching), and public API (`enable()`, `disable()`, `stats()`, `clear()`).
 3. **`_fused.c` capsule export** (small addition): exports a `PyCapsule` table of the existing AOT fused kernel C function pointers (`fuse_sum_squares_f64`, `fuse_add_scaled_f64`, `fuse_max_s_v_f64`, `fuse_sum3_f64`, etc.) so `_replay.c` invokes them directly without Python overhead.
 
 ```
@@ -43,7 +43,7 @@ replay_eval_frame (PEP 523 hook in _replay.c)
   │         │             ├─ FP flag raised & active in errstate? ──► discard & fallback to default!
   │         │             └─ clean ──► box outputs, clear+pop frame, return result
   │         └─ MISS ──► if n_tapes < MAX_TAPES (4), trace new specialization; else default
-  └─ calls == WARMUP_CALLS ──► run Python dual-execution tracer once, compile C tape, return real result
+  └─ calls == WARMUP_CALLS ──► run Python dual-execution tracer once on copies, compile C tape, then make the ordinary call
 ```
 
 ## Key design decisions
@@ -80,16 +80,18 @@ The shim supplies four operations used by the hook:
 
 ### 3. Dual-execution tracing (no bytecode interpreter)
 
+Which functions may be traced, and why the traced call has no effect that anyone can see, is in [replay-safety-design.md](replay-safety-design.md). In short:
+
 When a function reaches `WARMUP_CALLS` (default 2, so one-shot functions like `run()` are never traced):
 
-1. **Static purity check (once per `PyCodeObject`):** using stdlib `dis.get_instructions(code)` (and recursively for any pure Python helpers called during tracing, like `forward` inside `loss_and_gradients`), reject if the bytecode contains `STORE_GLOBAL`, `DELETE_GLOBAL`, `STORE_DEREF`, `DELETE_DEREF`, `YIELD_VALUE`, `YIELD_FROM`, `IMPORT_NAME`, or `LOAD_BUILD_CLASS`.
+1. **Static check (once per `PyCodeObject`):** using stdlib `dis.get_instructions(code)` (and again for each Python helper called during tracing, like `forward` inside `loss_and_gradients`), refuse code that can have an effect outside the call: it stores a global or a closure variable, sets an attribute, imports, defines a class, yields, catches an exception or opens a `with` block, among others.
 2. **Input wrapping:** inspect `frame->localsplus[0..co_argcount-1]` and global `ndarray`s named in `code->co_names`:
-   - `np.ndarray` (float64 or int64, C-contiguous or simple 2D view) → copied into a private layout-preserving shadow and wrapped in `TracedArray(shadow, buf_id)`; a successful trace commits only mutated shadows back to the caller's array (#543).
-   - `dict` of arrays (e.g., `params` in `perceptron`) → shallow-copied dict with traced shadow leaves; original dict is watched via `PyDict_Watch` so unchanged dict objects validate in O(1).
+   - `np.ndarray` (float64 or int64, C-contiguous or simple 2D view) → copied into a private layout-preserving shadow and wrapped in `TracedArray(shadow, buf_id)`. Nothing is copied back.
+   - `dict` of arrays (e.g., `params` in `perceptron`) → a dictionary that can be read and not written, with traced shadow leaves; original dict is watched via `PyDict_Watch` so unchanged dict objects validate in O(1).
    - A NumPy module or `LazyNumPy` argument is guarded by exact identity (`IN_MODULE`) and replaced by the tracing proxy; an `np.float64` argument is guarded by exact value and type (`IN_NP_FLOAT64`).
-   - `list[int]` (e.g., `inputs`, `targets` in `char_rnn`) → list of `_TracedInt(val, arg_idx, pos)` (a `int` subclass) so fixed-length loops unroll naturally while dynamic element indices become symbolic tape operands rather than baked constants.
-   - `f_globals` NumPy binding (whether plain `numpy` or `LazyNumPy`) → temporarily bound to a tracing `TracedNumPy` proxy for the single tracing call, restored in `finally`.
-3. **Dual execution:** every NumPy operation runs eagerly on the real `np.ndarray`s (producing the exact real result for the tracing call itself) **and** appends one IR op to the trace list. Helper functions like `forward(params, x)` inline automatically because Python executes them directly while `in_trace` is set!
+   - `list[int]` (e.g., `inputs`, `targets` in `char_rnn`) → list of `_TracedInt(val, arg_idx, pos)` (a recording object, and not an `int` subclass, since C code would read the number inside one) so fixed-length loops unroll naturally while dynamic element indices become symbolic tape operands rather than baked constants.
+   - `f_globals` NumPy binding (whether plain `numpy` or `LazyNumPy`) → a tracing `TracedNumPy` proxy in a namespace built for the single traced call. The module's own dictionary is never written.
+3. **Dual execution:** every NumPy operation runs eagerly on the private copies **and** appends one IR op to the trace list. Helper functions like `forward(params, x)` inline automatically because Python executes them directly while `in_trace` is set!
 4. **Automatic soundness aborts:** tracing aborts and marks the code object `REJECTED` if:
    - `__bool__`, `__int__`, or `__index__` is called on any **computed** `TracedArray` (data-dependent control flow).
    - An in-place write cannot be staged exactly: a non-contiguous or read-only input root, aliasing between different input roots, an overlapping in-place operand view inside one root (`a[1:] += a[:-1]`), a transposed shared-buffer write, or an unsupported in-place indexed pattern. Writes to contiguous caller/global roots and static strided/offset views are allowed since #543: they execute on private shadows and commit only after a clean replay (see [lazy-loop-design.md](lazy-loop-design.md#phase-2-transactional-writes-and-writable-views-543)).
@@ -234,7 +236,7 @@ On CPython 3.13 `perceptron` drops from 37.23 ms under `install()` to **27.65 ms
 4. **CPython 3.12 `code->_co_instrumentation_version` persists after `sys.settrace(None)`.** Checking `code->_co_instrumentation_version != 0` permanently disabled replay after any tracer/debugger attached and detached once in the process. Checking `tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL || tstate->tracing != 0` preserves full debugger/profiler coexistence while resuming replay immediately after detach; the 3.13/3.14 port extends the check to live PEP 669 monitoring tables (finding 10).
 5. **Dynamic negative indices cannot be pre-normalized per list slot.** The same `list[int]` element can index arrays of different leading dimensions inside one function (`x` of length 8 and `p` of length 16). Storing the raw signed integer and normalizing against each op's own `op->n` keeps negative indices and out-of-bounds checks 100% exact.
 6. **`fuse_sum3_f64` operand order.** `fuse_sum3_f64(a, b, c)` computes `a + (b + c)`, so `(a + b) + c` must pass `(c, a, b)` to stay bit-identical to NumPy.
-7. **`float(traced_scalar)` subclass stripping.** CPython's `float(...)` coerces a `float` subclass returned by `__float__` back to plain `float`; shadowing `float` in `f_globals` during the single tracing call (after capturing `global_guards`, restored in `finally`) preserves `_TracedFloat` cleanly for the return template.
+7. **`float(traced_scalar)` would lose the recording object.** CPython's `float(...)` returns a plain `float` whatever `__float__` gives it. The private namespace of the traced call therefore holds a `float` that returns the recording object, and the return template keeps it.
 8. **The 3.13/3.14 frame cleanup routines are not exported.** `_PyFrame_ClearLocals`, `_PyFrame_ClearExceptCode`, `_PyEval_FrameClearAndPop` and `_PyThreadState_PopFrame` are internal-only, so the fast pop replicates each version's cleanup. On 3.14 the saved `stackpointer` is authoritative and every `localsplus` stackref up to it must be closed with `PyStackRef_XCLOSE`; default arguments are already filled into those slots by `initialize_locals`, so clearing only `co_nlocalsplus` slots or using raw `Py_DECREF` on tagged refs leaks one reference per replay. The default-argument test runs 5,000 replays and checks `sys.getrefcount` is unchanged on all three versions.
 9. **`f_executable` is not always a code object.** CPython 3.13 stores the executable in `f_executable` (with `Py_None` in trampoline/entry frames), and 3.14 stores it as a `_PyStackRef` that can be null, tagged-int, or non-code. `_PyFrame_GetCode` asserts `PyCode_Check`; the shim checks first and falls back to `_PyEval_EvalFrameDefault` instead of passing a non-code pointer to `PyUnstable_Code_GetExtra`. On 3.14 scalar-integer guards decode tagged integers with `PyStackRef_UntagInt`, and `frame_get_func_new_ref` uses `PyStackRef_AsPyObjectNew`.
 10. **Active PEP 669 monitoring has to be read live.** Checking only `c_tracefunc`/`c_profilefunc`/`tracing` left `sys.monitoring` callbacks bypassed when a compiled tape short-circuited the frame. Reading the live `interp->monitors.tools` and `code->_co_monitoring->local_monitors.tools` bytes on every intercepted frame makes global `PY_START`/`CALL` and per-code `LINE` events fire while attached, and clears the fallback immediately when events are cleared; tests cover all three on 3.12, 3.13 and 3.14.
@@ -345,7 +347,7 @@ The previous section covered `float32`, `complex128`, `bool`, and static slice v
 ### What changed in the building
 
 - **Volatile FP sinks for software binary16 casts:** `replay_fp_raise_invalid()`, `replay_fp_raise_overflow()`, and `replay_fp_raise_underflow()` store to a `volatile double` sink so `-O3` compilers never optimize away hardware `FPSR`/`MXCSR` flags during inline `float64`/`float32` ↔ `float16` conversions.
-- **Zero-op view tapes:** Functions that only slice or transpose an input array (`return x[::2]`, `return x.T`) pass the empty-op gate when `RET_VIEW` return nodes are present and compile as view-returning tapes; `_unwrap_value()` also reconstructs input-rooted views on trace fallback so ownership matches NumPy.
+- **Zero-op view tapes:** Functions that only slice or transpose an input array (`return x[::2]`, `return x.T`) pass the empty-op gate when `RET_VIEW` return nodes are present and compile as view-returning tapes.
 - **Raw `float64` scalar payloads in `loop_transforms.py`:** `_constant_double()` unpacks 8-byte IEEE-754 `bytes` payloads alongside numeric constants emitted by `_cast_scalar()`.
 - **Cross-platform fallback test dtype:** Because `np.longdouble` aliases `float64` on macOS ARM64, the cross-platform unsupported-dtype factory fallback test uses `np.timedelta64` alongside `float64`/`float32`/`int64`/`uint8`/`complex128`/`bool`.
 
@@ -416,7 +418,7 @@ For example, in `attention` at `--size large`, `block` runs four times in a chai
 
 - **Immediate tape teardown on `replay.clear()`:** `CodeEntry` nodes are tracked on an intrusive `replay_live_entries` list so `replay.clear()` immediately frees every compiled tape and its `scratch_arena`, returning `stats()["scratch_bytes"]` to `0` instead of waiting for code re-entry or garbage collection.
 - **CPython 3.12–3.14 exclusive-ownership calibration:** CPython 3.14 uses borrowed stack references, so `_lazy_input_is_mutable()` calibrates `_UNSHARED_SLOT_RC` at import time (`sys.getrefcount` of an object held by one slot and one local) alongside the C `Py_REFCNT == 2` check on `_Cell` and `Node`.
-- **Zero-op and lazy-input post-trace fallback:** When post-trace compilation aborts with zero recorded ops or with `lazy_inputs`, `_trace_and_compile_attempt()` returns `TRACE_ABORTED` instead of `_unwrap_value()` so CPython re-runs the function with the caller's original `LazyArray` objects.
+- **Zero-op and lazy-input post-trace fallback:** The traced call's result is always thrown away, and the ordinary call runs with the caller's original `LazyArray` objects, whether or not a tape came out of the trace.
 - **Outer-loop convergence test thresholds:** `tests/test_lazy_loop_convergence.py` raises its large-vector and grid test sizes (`_OUTER_VEC = 270_000`, `_OUTER_GRID = (520, 520)`) to stay above the new `MAX_TAPE_ELEMS = 262_144` limit.
 
 ### Native benchmarks (issue 535)
