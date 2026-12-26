@@ -1208,6 +1208,7 @@ typedef struct {
     int rotate_idx;        /* index into Tape.rotates for OP_ROTATE, else -1 */
     int bm_op2;            /* second comparison op for OP_BM_CMP_RANGE */
     int bm_combine;        /* combine op (BM_OP_AND/OR/XOR) for OP_BM_CMP_RANGE */
+    int raises_no_flag;    /* 1 if NumPy never reports a floating-point flag of this operation */
 } TapeOp;
 
 enum {

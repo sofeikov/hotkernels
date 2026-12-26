@@ -489,6 +489,16 @@ def test_unused_result_still_warns() -> None:
         ignored(np.ones(3))
 
 
+@pytest.mark.parametrize("fn", [
+    lambda x: np.clip(x, -1.0, 2.0), lambda x: np.where(x > 0, x, 1.0), lambda x: x.max(), lambda x: x > 0.5,
+    lambda x: np.fmax(x, 0.5), lambda x: np.abs(-x)], ids=["clip", "where", "max", "greater", "fmax", "abs"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_nan_in_the_data_still_replays(fn: Callable[..., Any], dtype: type) -> None:
+    """An operation that NumPy never warns about runs from the tape when its input holds a NaN."""
+    values = np.array([1.5, -2.0, np.nan, 4.0, np.inf, -np.inf, 0.0, -0.0] * 3, dtype)
+    _compare(fn, lambda call: (np.roll(values, call),), replayed=True)
+
+
 def test_one_array_as_two_arguments() -> None:
     """A write to one argument is seen through the other."""
     def move(x: np.ndarray, y: np.ndarray) -> np.ndarray:

@@ -1905,6 +1905,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         }
         PyObject *tmp;
         if ((tmp = PyDict_GetItemString(o, "subop")) != NULL) op->subop = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(o, "raises_no_flag")) != NULL) op->raises_no_flag = PyObject_IsTrue(tmp);
         if ((tmp = PyDict_GetItemString(o, "out")) != NULL) op->out_buf = (int)PyLong_AsLong(tmp);
         op->in_scalar0 = -1;
         op->in_scalar1 = -1;

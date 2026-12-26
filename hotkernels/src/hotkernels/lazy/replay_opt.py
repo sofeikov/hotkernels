@@ -1919,6 +1919,23 @@ def _is_silent(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
     return False
 
 
+def _mark_flagless_ops(ops: list[dict[str, Any]], bufs: list[_BufInfo]) -> None:
+    """Tell the engine which ops NumPy never reports a floating-point flag for.
+
+    Such an op can still set one in the processor: x86-64 raises "invalid" when it compares a NaN. The engine
+    drops the flag, as NumPy does. Otherwise each call with a NaN in its data would fall back to NumPy.
+
+    Args:
+        ops: The optimised tape; `raises_no_flag` is set in its ops.
+        bufs: Tape buffer metadata list.
+    """
+    for op in ops:
+        # The only operation with three operands is `clip`; the engine has a loop of its own for float64.
+        clips_reals = (op["opcode"] == _replay.OP_UFUNC_TERNARY
+                       and _typenum_to_dtype(bufs[op["out"]].typenum).kind != "c")
+        op["raises_no_flag"] = clips_reals or _is_silent(op, bufs)
+
+
 def _repeated_by_scatter(ops: list[dict[str, Any]], bufs: list[_BufInfo]) -> set[int]:
     """Find gathers and shifts whose work a later scatter does again.
 

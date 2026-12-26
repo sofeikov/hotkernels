@@ -63,7 +63,7 @@ from .lazy.replay_ir import (  # noqa: F401 - the loop passes read `_BufInfo` an
     _replay,
     _typenum_to_dtype,
 )
-from .lazy.replay_opt import _optimize_tape, _plan_scratch_arena
+from .lazy.replay_opt import _mark_flagless_ops, _optimize_tape, _plan_scratch_arena
 from .lazy.replay_tracer import _TracedInt, _TracedRange, _Tracer, _TripCount
 
 log = logging.getLogger(__name__)
@@ -676,6 +676,7 @@ def _compile(
     written_whole = _roots_written_whole(tracer.ops)
     opt_ops = _optimize_tape(tracer.ops, tracer.bufs, output_bufs,
                              live_dyn_slots=template.slots(_replay.RET_DYN_INT))
+    _mark_flagless_ops(opt_ops, tracer.bufs)
     _finalize_loop_ops(opt_ops)
 
     # Promote rotated or oversized loop scratch buffers to per-call BUF_LARGE_SCRATCH.

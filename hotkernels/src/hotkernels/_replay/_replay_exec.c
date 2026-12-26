@@ -1082,6 +1082,23 @@ tape_abandon(Tape *t)
  *   0 = transactional fallback (FP exception or runtime bounds check, shadows discarded)
  *  -1 = allocation error (Python exception set, shadows discarded)
  */
+/* Add the floating-point flags of the operation that just ran to those of the call. A comparison or a
+ * maximum of a NaN raises "invalid" on some processors, and NumPy clears it, so it is cleared here too.
+ *
+ *   acc            flags of the call so far
+ *   raises_no_flag whether NumPy reports no flag of that operation */
+static inline void
+keep_flags(unsigned int *acc, int raises_no_flag)
+{
+    unsigned int raised = fp_flags_read();
+    if (raised == 0) return;
+    if (raises_no_flag) {
+        fp_flags_clear();
+    } else {
+        *acc |= raised;
+    }
+}
+
 /* Say whether another thread could write to an array while a tape runs. The tape holds the
  * interpreter lock, but a loop of NumPy that another thread is in may have released it. */
 static int
@@ -1159,13 +1176,15 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     ScalarVal *scalars = t->scalars;
     npy_intp *dyn = t->dyn_ints;
 
+    int last_raises_no_flag = 0;
     int pc = 0;
     while (pc < t->n_ops) {
         const TapeOp *op = &t->ops[pc];
         if (t->n_out_of_bounds > 0 && op_uses_out_of_bounds_view(t, op)) goto runtime_fallback;
         /* Some of NumPy's loops (comparisons, negative, absolute) clear the flags when they start or
          * end, so what earlier operations raised is kept here before each one. */
-        acc_fp_flags |= fp_flags_read();
+        keep_flags(&acc_fp_flags, last_raises_no_flag);
+        last_raises_no_flag = op->raises_no_flag;
         switch (op->opcode) {
         case OP_SET_DYN_CONST: {
             set_dyn_int(t, op->dyn_idx, op->m);
@@ -2256,7 +2275,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     }
 
     /* Check hardware FP flags (including any accumulated across OP_FUSED_PROGRAM) against active np.errstate mask. */
-    if (((fp_flags_read() | acc_fp_flags) & err_mask) != 0) {
+    keep_flags(&acc_fp_flags, last_raises_no_flag);
+    if ((acc_fp_flags & err_mask) != 0) {
         fp_flags_clear();
         replay_g_stats.fp_fallbacks++;
         goto discard_and_fallback;
