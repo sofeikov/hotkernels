@@ -1,6 +1,7 @@
 """Dual-execution NumPy array, scalar, mask, and module proxies for PEP 523 replay."""
 from __future__ import annotations
 
+import functools
 import math
 import operator
 from typing import Any
@@ -61,8 +62,60 @@ _OVERFLOWING_UFUNCS = frozenset({
     np.add, np.subtract, np.multiply, np.power, np.negative, np.absolute, np.floor_divide, np.remainder,
 })
 
+# Operators of complex scalars whose ufunc computes the same. The others differ in the last digit of a product
+# or a magnitude, or in the order of numbers with a NaN.
+_SAME_FOR_COMPLEX = frozenset({np.add, np.subtract, np.negative, np.positive, np.equal, np.not_equal})
+# Exponents for which `np.power` calls another routine than the C library's `pow`, which `**` between scalars calls.
+_SPECIAL_EXPONENTS = (-1.0, 0.5, 2.0)
+
 # Which ufunc `a ** b` calls, by `(dtype, 0-d array?, exponent type, exponent, in place?)`.
 _POWER_UFUNCS: dict[tuple[Any, ...], tuple[Any, int]] = {}
+
+
+@functools.cache
+def _power_is_libm() -> bool:
+    """Say whether NumPy's loops of `np.power` call the C library for each element, as its scalars do.
+
+    On a processor with AVX-512 they use vector routines, which round differently.
+
+    Returns:
+        True when the loops in use are the ones that NumPy runs on every processor of this architecture.
+    """
+    loops = np.lib.introspect.opt_func_info(func_name="^power$").get("power", {})
+    return bool(loops) and all(loop["current"].startswith("baseline") for loop in loops.values())
+
+
+def _check_scalar_operator(ufunc: Any, operands: tuple[Any, ...]) -> None:
+    """Check that an operator between scalars gives what the ufunc gives, with the same warnings.
+
+    NumPy's scalars have arithmetic of their own, which is not that of the ufuncs in every case.
+
+    Args:
+        ufunc: The ufunc that is to be recorded.
+        operands: The operands of the operator, plain or traced, as many as the ufunc has.
+
+    Raises:
+        _TraceAbort: When the operator and the ufunc may differ in value, type or warnings.
+    """
+    values = [_unwrap_plain(operand) for operand in operands]
+    dtypes = [np.asarray(value).dtype for value in values]
+    kinds = {dtype.kind for dtype in dtypes}
+    if "c" in kinds:
+        if ufunc not in _SAME_FOR_COMPLEX:
+            raise _TraceAbort("an operator of complex scalars that is not its ufunc")
+        # A `float64` is a Python `float` too, and Python's own operator takes it before NumPy is asked.
+        # `1j == x` and `x == 1j` arrive here in the same form.
+        python_first = type(values[0]) is complex or ufunc in (np.equal, np.not_equal)
+        if python_first and complex in map(type, values) and any(isinstance(value, float) for value in values):
+            raise _TraceAbort("a Python complex beside a float64 scalar")
+    if kinds <= {"i", "u", "b"} and ufunc in _OVERFLOWING_UFUNCS:
+        raise _TraceAbort("integer scalar arithmetic that may overflow")
+    if ufunc is np.power:
+        exponent = operands[1]
+        if not _is_plain_number(exponent) or exponent in _SPECIAL_EXPONENTS or not _power_is_libm():
+            raise _TraceAbort("a power of a scalar that NumPy computes in another way for arrays")
+    if ufunc in (np.remainder, np.floor_divide) and np.dtype(np.float16) in dtypes:
+        raise _TraceAbort("float16 scalar division, whose loop reports fewer warnings")
 
 
 def _dtype_of(value: Any) -> Any:
@@ -330,12 +383,34 @@ def _reduction_dtype(ufunc: Any, in_dtype: np.dtype, dtype: np.dtype | None, out
 
 def _check_visiting_order(src: np.ndarray, mask: np.ndarray | None, out: np.ndarray | None,
                           axes: tuple[int, ...]) -> None:
-    """Check that the engine adds the elements of a reduction in the order and in the groups that NumPy does.
+    """Check that the engine reduces the elements in the order in which NumPy does.
 
-    NumPy's iterator orders the axes by the strides of all its arrays, and the engine does the same. A loop of
-    NumPy then takes a run of elements at once, and a sum of floats is made pairwise within a run. Where the
-    reduced axes do not form one run in memory, or runs of True cross from one row to the next, the iterator may
-    copy elements into a buffer and make longer runs of them, depending on the sizes.
+    NumPy's iterator orders the axes by the strides of all its arrays, and the engine does the same. With `out`
+    the iterator may also walk backwards along an axis, which the engine does not.
+
+    Args:
+        src: The array.
+        mask: The `where` mask, or None.
+        out: The caller's `out`, or None.
+        axes: The reduced axes.
+
+    Raises:
+        _TraceAbort: When the order may differ.
+    """
+    if out is None:
+        return
+    arrays = [src] if mask is None else [src, np.broadcast_to(mask, src.shape)]
+    if any(array.strides[axis] < 0 for array in arrays for axis in axes if src.shape[axis] > 1):
+        raise _TraceAbort("a reduction into `out` of an array that NumPy reads backwards")
+
+
+def _check_runs(src: np.ndarray, mask: np.ndarray | None, out: np.ndarray | None, axes: tuple[int, ...]) -> None:
+    """Check that the engine divides the elements of a sum into the runs that NumPy makes.
+
+    A loop of NumPy takes a run of elements at once, and adds floats pairwise within it. Where the reduced axes
+    are not one run in memory, or runs of True could go on from one row to the next, the iterator may copy
+    elements into a buffer and make longer runs of them. Whether it does depends on the sizes. A maximum does
+    not depend on the runs, only on the order.
 
     Args:
         src: The array.
@@ -348,13 +423,9 @@ def _check_visiting_order(src: np.ndarray, mask: np.ndarray | None, out: np.ndar
     """
     long_axes = [axis for axis in range(src.ndim) if src.shape[axis] > 1]
     reduced = [axis for axis in axes if src.shape[axis] > 1]
-    if not reduced:
+    if not reduced or len(long_axes) == 1 or (len(reduced) == 1 and mask is None):
         return
     arrays = [src] if mask is None else [src, np.broadcast_to(mask, src.shape)]
-    if out is not None and any(array.strides[axis] < 0 for array in arrays for axis in reduced):
-        raise _TraceAbort("a reduction into `out` of an array that NumPy reads backwards")
-    if len(long_axes) == 1 or (len(reduced) == 1 and mask is None):
-        return
     if all(array.flags.c_contiguous for array in arrays):
         return
     if all(array.flags.f_contiguous for array in arrays) and (out is None or out.flags.f_contiguous):
@@ -362,7 +433,7 @@ def _check_visiting_order(src: np.ndarray, mask: np.ndarray | None, out: np.ndar
     # One array in C order is enough for the axes to stay in that order.
     in_c_order = mask is not None and any(array.flags.c_contiguous for array in arrays)
     if not in_c_order or (len(reduced) > 1 and long_axes[-1] in reduced):
-        raise _TraceAbort("a reduction whose runs of elements depend on NumPy's buffer")
+        raise _TraceAbort("a sum whose runs of elements depend on NumPy's buffer")
 
 
 def _emit_checked_cast_to(
@@ -1181,6 +1252,7 @@ class _TracedScalar(RecordedNumber):
         if isinstance(other, _TracedInt):
             other = _index_operand(self._tracer, other, self._val.dtype)
         if isinstance(other, (_TracedScalar, _TracedFloat)) or _is_plain_scalar(other):
+            _check_scalar_operator(ufunc, (self, other))
             return self._emit_scalar_ufunc(ufunc, (self, other))
         raise _TraceAbort(f"comparison of a scalar with {type(other).__name__}")
 
@@ -1252,23 +1324,6 @@ class _TracedScalar(RecordedNumber):
         self._tracer.emit(op_dict)
         return _TracedScalar(out_val, self._tracer, out_sid)
 
-    def _check_scalar_math(self, ufunc: Any, operands: tuple[Any, ...]) -> None:
-        """Check that an operator between scalars gives what the ufunc gives.
-
-        NumPy's scalars have arithmetic of their own. It calls the C library's
-        `pow` where `np.power` squares, and it warns when an integer overflows.
-
-        Args:
-            ufunc: The ufunc to be recorded.
-            operands: Its operands.
-        """
-        if ufunc is np.power and (not _is_plain_number(operands[1]) or operands[1] == 2):
-            raise _TraceAbort("a scalar to the power 2, or to a power that depends on the data")
-        kinds = {op._val.dtype.kind if isinstance(op, _TracedScalar) else np.asarray(_unwrap_plain(op)).dtype.kind
-                 for op in operands}
-        if kinds <= {"i", "u", "b"} and ufunc in _OVERFLOWING_UFUNCS:
-            raise _TraceAbort("integer scalar arithmetic that may overflow")
-
     def _binop_ufunc(self, ufunc: Any, other: Any, py_op: Any, reverse: bool = False) -> Any:
         """Record a binary ufunc between this scalar and another scalar or array.
 
@@ -1294,7 +1349,7 @@ class _TracedScalar(RecordedNumber):
             other = _index_operand(self._tracer, other, self._val.dtype)
         if isinstance(other, (_TracedScalar, _TracedFloat)) or _is_plain_scalar(other):
             operands = (other, self) if reverse else (self, other)
-            self._check_scalar_math(ufunc, operands)
+            _check_scalar_operator(ufunc, operands)
             return self._emit_scalar_ufunc(ufunc, operands)
         raise _TraceAbort(f"unsupported scalar operand {type(other)}")
 
@@ -1302,7 +1357,7 @@ class _TracedScalar(RecordedNumber):
         """Record unary negation, or negate concretely in plain mode."""
         if self._tracer.current_mode() == "plain":
             return -self._val
-        self._check_scalar_math(np.negative, (self,))
+        _check_scalar_operator(np.negative, (self,))
         return self._emit_scalar_ufunc(np.negative, (self,))
 
     def __pos__(self) -> _TracedScalar:
@@ -1315,7 +1370,7 @@ class _TracedScalar(RecordedNumber):
         """Record `abs(self)`."""
         if self._tracer.current_mode() == "plain":
             return abs(self._val)
-        self._check_scalar_math(np.absolute, (self,))
+        _check_scalar_operator(np.absolute, (self,))
         return self._emit_scalar_ufunc(np.absolute, (self,))
 
     def __invert__(self) -> _TracedScalar:
@@ -1419,6 +1474,9 @@ class _TracedScalar(RecordedNumber):
         if len(mat_inputs) == 1 and ufunc in SUPPORTED_UNARY_UFUNCS:
             return self._emit_scalar_ufunc(ufunc, tuple(mat_inputs))
         if len(mat_inputs) == 2 and ufunc in SUPPORTED_BINARY_UFUNCS:
+            if isinstance(mat_inputs[0], np.generic):
+                # `np.float64(2) * x` arrives here as `np.multiply(np.float64(2), x)` does.
+                _check_scalar_operator(ufunc, tuple(mat_inputs))
             return self._emit_scalar_ufunc(ufunc, tuple(mat_inputs))
         raise _TraceAbort(f"unsupported scalar ufunc {ufunc}")
 
@@ -1773,7 +1831,9 @@ class TracedArray(RecordedValue):
         target: TracedArray,
         allow_identical_view: bool = False,
     ) -> TracedArray:
-        """Copy this array into contiguous scratch if it overlaps `target`'s memory.
+        """Copy this array into scratch if it overlaps `target`'s memory.
+
+        The copy keeps the memory order, on which the last bits of a sum depend.
 
         Args:
             target: Destination `TracedArray` about to be written.
@@ -1791,7 +1851,7 @@ class TracedArray(RecordedValue):
         if op_buf.dyn_terms or tgt_buf.dyn_terms:
             if allow_identical_view and op._buf_id == target._buf_id:
                 return op
-            return op._copy_contiguous()
+            return op._copy_keep_order()
         same_view = (
             op._val.dtype == target._val.dtype
             and op._val.shape == target._val.shape
@@ -1801,7 +1861,7 @@ class TracedArray(RecordedValue):
         if allow_identical_view and same_view:
             return op
         if same_view or np.may_share_memory(op._val, target._val):
-            return op._copy_contiguous()
+            return op._copy_keep_order()
         return op
 
     def _cast_operand(self, target_typenum: int) -> int:
@@ -2426,8 +2486,10 @@ class TracedArray(RecordedValue):
         acc_t = _dtype_to_typenum(acc_dtype)
 
         if np.issubdtype(acc_dtype, np.inexact) and not where_false:
-            _check_visiting_order(src._val, None if w_ta is None else w_ta._val,
-                                  None if out_ta is None else out_ta._val, axes)
+            mask, target = None if w_ta is None else w_ta._val, None if out_ta is None else out_ta._val
+            _check_visiting_order(src._val, mask, target, axes)
+            if subop == _replay.RED_SUM:
+                _check_runs(src._val, mask, target, axes)
 
         # Validate initial scalar before emitting anything.
         init_is_traced = False
@@ -2640,9 +2702,6 @@ class TracedArray(RecordedValue):
             out_kw = dict(ref_kw)
             out_kw["out"] = dummy_out
             np.mean(src._val, **out_kw)
-            src = src._materialize_if_overlapping(out_ta, allow_identical_view=False)
-            if w_ta is not None:
-                w_ta = w_ta._materialize_if_overlapping(out_ta, allow_identical_view=False)
 
         if out_ta is not None:
             assert dummy_out is not None
@@ -2742,6 +2801,8 @@ class TracedArray(RecordedValue):
                 mean_arg = mean
             else:
                 raise _TraceAbort(f"unsupported var mean type {type(mean)}")
+            if in_dtype.kind != "c" and np.asarray(_unwrap_plain(mean_arg)).dtype.kind == "c":
+                raise _TraceAbort("var of real elements with a complex mean")
 
         rcount_kd, is_dyn_cnt = self._reduce_count(axis, True, w_ta, where_false, ddof_f)
         ref_kw: dict[str, Any] = {
@@ -2762,11 +2823,6 @@ class TracedArray(RecordedValue):
             out_kw = dict(ref_kw)
             out_kw["out"] = dummy_out
             np.var(src._val, **out_kw)
-            src = src._materialize_if_overlapping(out_ta, allow_identical_view=False)
-            if w_ta is not None:
-                w_ta = w_ta._materialize_if_overlapping(out_ta, allow_identical_view=False)
-            if isinstance(mean_arg, TracedArray):
-                mean_arg = mean_arg._materialize_if_overlapping(out_ta, allow_identical_view=False)
 
         if mean_given:
             arrmean: Any = mean_arg
@@ -4831,6 +4887,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         real_fill = fill_val._val if isinstance(fill_val, _TracedScalar) else fill_val
         dt = np.dtype(dtype) if dtype is not None else np.asarray(real_fill).dtype
         t_out = _dtype_to_typenum(dt)
+        _check_real_target(np.asarray(real_fill).dtype, dt)
         out_val = np.full(shape_arg, real_fill, dtype=dt)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         op_dict: dict[str, Any] = {"opcode": _replay.OP_FILL, "out": out_buf}
@@ -4855,6 +4912,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         real_fill = fill_val._val if isinstance(fill_val, _TracedScalar) else fill_val
         dt = np.dtype(dtype) if dtype is not None else src._val.dtype
         t_out = _dtype_to_typenum(dt)
+        _check_real_target(np.asarray(real_fill).dtype, dt)
         res = _new_result(tracer, np.full_like(src._static(), real_fill, dtype=dt))
         op_dict = {"opcode": _replay.OP_FILL, "out": res._buf_id}
         if isinstance(fill_val, _TracedScalar):

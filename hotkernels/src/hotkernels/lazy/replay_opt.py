@@ -1857,6 +1857,10 @@ _SCALAR_MOVE_OPCODES: frozenset[int] = (
 _COUNTING_OPCODES: frozenset[int] = (
     frozenset({_replay.OP_BM_COMPRESS, _replay.OP_BM_NONZERO}) if _replay is not None else frozenset()
 )
+# Floating-point types that a `float64` may not fit.
+_SMALL_FLOATS: frozenset[int] = (
+    frozenset({_replay.NPY_HALF, _replay.NPY_FLOAT, _replay.NPY_CFLOAT}) if _replay is not None else frozenset()
+)
 # Reductions that compare elements and do no arithmetic.
 _COMPARING_REDUCTIONS: frozenset[int] = (
     frozenset({_replay.RED_MAX, _replay.RED_MIN}) if _replay is not None else frozenset()
@@ -1885,6 +1889,26 @@ def _is_whole_number_type(typenum: int) -> bool:
     return _typenum_to_dtype(int(typenum)).kind in "biu"
 
 
+def _converts_scalar(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
+    """Say whether an op may convert a number of the tape to a smaller type, which can overflow.
+
+    In `x > float(y.sum())` with `float32` elements, NumPy converts the Python number to `float32` first.
+
+    Args:
+        op: Tape instruction dictionary.
+        bufs: Tape buffer metadata list.
+
+    Returns:
+        True for an op that reads a scalar slot as a floating-point number of less than 64 bits.
+    """
+    if op["opcode"] in (_replay.OP_BM_CMP_SCALAR, _replay.OP_BM_CMP_RANGE):
+        types = (bufs[op["in_bufs"][0]].typenum,) * 2
+    else:
+        types = tuple(op.get("in_typenums", ()))
+    return any(int(op.get(f"in_scalar{side}", -1)) >= 0 and int(typenum) in _SMALL_FLOATS
+               for side, typenum in enumerate(types))
+
+
 def _is_silent(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
     """Say whether an op can be left out of the tape without a trace when nothing reads its result.
 
@@ -1898,7 +1922,8 @@ def _is_silent(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
         bufs: Tape buffer metadata list.
 
     Returns:
-        True only when the op raises no flag and cannot fail, whatever its operands hold.
+        True only when the op raises no flag and cannot fail, whatever its operands hold. The engine reports the
+        conversion of a scalar operand by itself, see `_converts_scalar`.
     """
     oc = op["opcode"]
     if oc in _SILENT_OPCODES:
@@ -1926,6 +1951,19 @@ def _is_silent(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
         # The largest of a selection that turns out empty is an error, as is its position.
         return (whole or compares) and all(b < 0 or bufs[b].len_dyn_idx < 0 for b in op["in_bufs"])
     return False
+
+
+def _can_leave_out(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
+    """Say whether an op that nothing reads can go: it raises no flag, and neither does the conversion of its scalars.
+
+    Args:
+        op: Tape instruction dictionary that writes a buffer.
+        bufs: Tape buffer metadata list.
+
+    Returns:
+        True when the function does the same without the op.
+    """
+    return _is_silent(op, bufs) and not _converts_scalar(op, bufs)
 
 
 def _runs_matter(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
@@ -2343,7 +2381,7 @@ def _optimize_tape(
     ops = _lower_bitmasks(ops, bufs, output_buf_ids, side_effect_roots, view_parents)
 
     # Pass 3: Dead buffer-op elimination (e.g., dead gather+sub replaced by OP_SCATTER). An op whose result is
-    # not read stays when it can raise a floating-point flag or fail, see `_is_silent`.
+    # not read stays when it can raise a floating-point flag or fail, see `_can_leave_out`.
     repeated = _repeated_by_scatter(ops, bufs)
     changed = True
     while changed:
@@ -2352,7 +2390,7 @@ def _optimize_tape(
         for op in ops:
             reads, written = _op_reads_writes(op)
             # An op that updates its own output needs what the output held, if the op itself has to stay.
-            stays = written is not None and not (_is_silent(op, bufs) or written in repeated)
+            stays = written is not None and not (_can_leave_out(op, bufs) or written in repeated)
             for b in _with_ancestors(bufs, reads):
                 if b != written or stays:
                     live_bufs.add(b)
@@ -2364,7 +2402,7 @@ def _optimize_tape(
                 written_root = _root_of(bufs, written)
                 if (written not in live_bufs and written_root not in live_bufs
                         and written_root not in side_effect_roots
-                        and (_is_silent(op, bufs) or written in repeated or (
+                        and (_can_leave_out(op, bufs) or written in repeated or (
                             op["opcode"] in _COUNTING_OPCODES and op.get("dyn_idx") not in read_slots))):
                     changed = True
                     continue
