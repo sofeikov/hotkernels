@@ -78,6 +78,33 @@ SAME_THREAD_SCRIPT = """
     assert float(pair[0][0]) == 3.0, pair
 """
 
+# The lazy layer's core learns its call sites in the middle of the first small
+# operation. Python code that runs meanwhile, here a profiler's and in a real
+# program another thread's, shrinks an operand that the core has tested already.
+LAZY_RESIZE_SCRIPT = """
+    import sys
+    import numpy as np
+    import hotkernels
+
+    N = 1000
+    lazy = hotkernels.get_lazy(strict=True)
+    hotkernels.fuse.enable()
+    x, y = lazy.ones(N), np.full(N, 2.0)
+    kept = []
+
+    def shrink(frame, event, arg):
+        if not kept and frame.f_code.co_filename == "<string>" and frame.f_back is not None:
+            y.resize(1, refcheck=False)
+            kept.extend(np.full(N, 1e300) for _ in range(20))    # takes the memory given back
+    sys.setprofile(shrink)
+    total = x + y
+    sys.setprofile(None)
+    total, = hotkernels.gather(total)
+    assert kept, "nothing ran during the operation"
+    assert (total == 3.0).all(), total
+"""
+
+
 # The same on the lazy layer's strict arrays, whose C core learns its call
 # sites at the first small operation.
 LAZY_SAME_THREAD_SCRIPT = """
@@ -201,10 +228,10 @@ def test_lazy_core_does_not_reuse_weakly_referenced_array() -> None:
         hotkernels.fuse.disable()
 
 
-@pytest.mark.parametrize("script", [THREAD_SCRIPT, SAME_THREAD_SCRIPT, LAZY_SAME_THREAD_SCRIPT],
-                         ids=["other_thread", "same_thread", "lazy_same_thread"])
-def test_calibration_learns_only_from_its_own_calls(script: str) -> None:
-    """A call made while the call sites are being learned does not make later calls overwrite their inputs."""
+@pytest.mark.parametrize("script", [THREAD_SCRIPT, SAME_THREAD_SCRIPT, LAZY_SAME_THREAD_SCRIPT, LAZY_RESIZE_SCRIPT],
+                         ids=["other_thread", "same_thread", "lazy_same_thread", "lazy_resize"])
+def test_calibration_beside_other_python_code(script: str) -> None:
+    """What runs while the call sites are being learned makes no operation read or write a wrong place."""
     done = subprocess.run([sys.executable, "-c", textwrap.dedent(script)], capture_output=True, text=True,
                           timeout=SCRIPT_TIMEOUT_S)
     assert done.returncode == 0, done.stderr
