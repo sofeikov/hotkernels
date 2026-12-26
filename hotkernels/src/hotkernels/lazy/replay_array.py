@@ -2830,11 +2830,11 @@ class TracedArray(RecordedValue):
         axis: int | None,
         keepdims: bool,
     ) -> TracedArray | _TracedScalar:
-        """Record a typed last-axis or all-element reduction on an array or strided view."""
+        """Record a sum, mean or variance over the last axis or all elements of an array or strided view."""
         if self._tracer.current_mode() == "plain":
             func = {
                 _replay.RED_SUM: np.sum, _replay.RED_MEAN: np.mean,
-                _replay.RED_MAX: np.max, _replay.RED_MIN: np.min, _replay.RED_VAR: np.var,
+                _replay.RED_VAR: np.var,
             }[subop]
             return func(self._val, axis=axis, keepdims=keepdims)
         if self._transposed:
@@ -2850,8 +2850,6 @@ class TracedArray(RecordedValue):
             func = {
                 _replay.RED_SUM: np.sum,
                 _replay.RED_MEAN: np.mean,
-                _replay.RED_MAX: np.max,
-                _replay.RED_MIN: np.min,
                 _replay.RED_VAR: np.var,
             }[subop]
             out_val = func(self._val, axis=None, keepdims=keepdims)
@@ -2862,8 +2860,6 @@ class TracedArray(RecordedValue):
             func = {
                 _replay.RED_SUM: np.sum,
                 _replay.RED_MEAN: np.mean,
-                _replay.RED_MAX: np.max,
-                _replay.RED_MIN: np.min,
                 _replay.RED_VAR: np.var,
             }[subop]
             out_val = func(self._val, axis=axis, keepdims=keepdims)
@@ -3191,30 +3187,6 @@ class TracedArray(RecordedValue):
             }
             self._tracer.emit(op_d)
             return _TracedScalar(out_val, self._tracer, sid)
-        if out is not None or initial is not _NO_VALUE or where is not True:
-            return self._reduce_gen(_replay.RED_MAX, axis, None, out, keepdims, initial, where)
-        if (not self._view and not self._transposed and self._val.ndim == 2
-                and isinstance(axis, (int, np.integer)) and not isinstance(axis, bool)
-                and int(axis) in (1, -1) and self._val.dtype == np.float64
-                and self._val.flags.c_contiguous):
-            self._require_contiguous_f64()
-            M, N = self._val.shape
-            out_val = self._val.max(axis=axis, keepdims=keepdims)
-            out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-            self._tracer.emit({
-                "opcode": _replay.OP_REDUCE,
-                "subop": _replay.RED_MAX,
-                "ufunc": np.maximum,
-                "in_bufs": (self._buf_id, -1),
-                "out": out_buf,
-                "n": 2,
-                "k": _replay.RED_FLAG_KEEPDIMS if keepdims else 0,
-                "in_typenums": (_replay.NPY_DOUBLE,),
-                "out_typenum": _replay.NPY_DOUBLE,
-            })
-            return TracedArray(out_val, self._tracer, out_buf)
-        if self._can_use_legacy_reduce_last(axis):
-            return self._generic_reduce(_replay.RED_MAX, axis, keepdims)
         return self._reduce_gen(_replay.RED_MAX, axis, None, out, keepdims, initial, where)
 
     def min(
@@ -3253,10 +3225,6 @@ class TracedArray(RecordedValue):
             }
             self._tracer.emit(op_d)
             return _TracedScalar(out_val, self._tracer, sid)
-        if out is not None or initial is not _NO_VALUE or where is not True:
-            return self._reduce_gen(_replay.RED_MIN, axis, None, out, keepdims, initial, where)
-        if self._can_use_legacy_reduce_last(axis):
-            return self._generic_reduce(_replay.RED_MIN, axis, keepdims)
         return self._reduce_gen(_replay.RED_MIN, axis, None, out, keepdims, initial, where)
 
     def var(

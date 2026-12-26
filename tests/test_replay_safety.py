@@ -499,6 +499,45 @@ def test_nan_in_the_data_still_replays(fn: Callable[..., Any], dtype: type) -> N
     _compare(fn, lambda call: (np.roll(values, call),), replayed=True)
 
 
+@pytest.mark.parametrize("fn", [
+    lambda x, y: np.square(x), lambda x, y: x * y, lambda x, y: x / y, lambda x, y: x * y[0], lambda x, y: y[:, :1] * x,
+    lambda x, y: x[::-1] * y, lambda x, y: x[:, ::2] * y[:, 1::2] if x.shape[1] % 2 == 0 else x + y,
+    lambda x, y: np.abs(x), lambda x, y: np.exp(x)],
+    ids=["square", "multiply", "divide", "row", "column", "reversed", "steps", "abs", "exp"])
+@pytest.mark.parametrize("order", ["CC", "FF", "CF"])
+@pytest.mark.parametrize("shape", [(4, 5), (3, 17), (6, 4)])
+def test_elements_are_divided_into_runs_as_numpy_does(
+        fn: Callable[..., Any], order: str, shape: tuple[int, int]) -> None:
+    """A complex result has NumPy's last bit, which can depend on where the element lies in its run.
+
+    On x86-64 some of NumPy's loops round one way with vector instructions and another way in the elements left
+    over, so an engine that gave the loop each row by itself was wrong in the last digit.
+    """
+    def make(call: int) -> tuple[np.ndarray, np.ndarray]:
+        rng = np.random.default_rng(call)
+        return tuple(np.array(rng.standard_normal(shape) + 1j * rng.standard_normal(shape), order=o)
+                     for o in order)
+
+    _compare(fn, make, replayed=True)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: x.max(), lambda x: x.min(), lambda x: x.max(axis=0), lambda x: x.min(axis=0), lambda x: x.max(axis=1),
+    lambda x: x.min(axis=1), lambda x: x.max(axis=1, keepdims=True), lambda x: np.fmax(x, x[::-1]),
+    lambda x: np.fmin(x, x[::-1]), lambda x: np.maximum(x, x[::-1])],
+    ids=["max", "min", "max0", "min0", "max1", "min1", "max1k", "fmax", "fmin", "maximum"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("shape", [(4, 5), (3, 17), (6, 40)])
+def test_sign_of_a_zero_maximum(fn: Callable[..., Any], dtype: type, order: str, shape: tuple[int, int]) -> None:
+    """Of zeros of both signs, the maximum is the one that NumPy's own loop picks."""
+    def make(call: int) -> tuple[np.ndarray]:
+        rng = np.random.default_rng(call)
+        return (np.array(np.where(rng.random(shape) < 0.5, -0.0, 0.0), dtype, order=order),)
+
+    _compare(fn, make, replayed=True)
+
+
 def test_one_array_as_two_arguments() -> None:
     """A write to one argument is seen through the other."""
     def move(x: np.ndarray, y: np.ndarray) -> np.ndarray:

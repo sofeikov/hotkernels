@@ -33,12 +33,12 @@ Python calls f(args...)
   │
   ▼
 replay_eval_frame (PEP 523 hook in _replay.c)
-  ├─ throwflag / debugger / profiler / generator / in_trace? ──► _PyEval_EvalFrameDefault
+  ├─ throwflag / debugger / profiler / generator / this thread is recording? ──► _PyEval_EvalFrameDefault
   ├─ code extra == REJECTED_SENTINEL? ─────────────────────────► _PyEval_EvalFrameDefault (~5 ns)
   ├─ code extra == NULL? ──► quick filter + allocate CodeEntry, calls = 1 ──► default
   ├─ calls < WARMUP_CALLS (2)? ──► calls++ ──► default
   ├─ tapes exist?
-  │    └─ check guards (globals_ver, builtins_ver, arg shapes/dtypes/strides, list len, errstate)
+  │    └─ check guards (globals and builtins that the function uses, arg shapes/dtypes/strides, list len, errstate)
   │         ├─ HIT  ──► run C tape on pre-allocated scratch buffers
   │         │             ├─ FP flag raised & active in errstate? ──► discard & fallback to default!
   │         │             └─ clean ──► box outputs, clear+pop frame, return result
@@ -232,7 +232,7 @@ On CPython 3.13 `perceptron` drops from 37.23 ms under `install()` to **27.65 ms
 
 1. **Per-key global guard re-validation is essential for script-level loops.** In `min-char-rnn.py`, top-level loop variables (`n`, `p`, `smooth_loss`, `inputs`, `targets`) live in the same `f_globals` dict as `lossFun`. Guarding only on the whole-dict `PyDict_Watch` version invalidated the tape on every single iteration (0 hits). Adding a slow-path re-check of only the specific keys referenced by the tape (advancing `globals_ver` when all referenced bindings still match) brought `char_rnn` from 0 hits to 100% hit rate while keeping the untouched-dict fast path at 1 integer comparison.
 2. **Branchless NEON for `OP_MASK_ZERO_LE` mattered by 5.4 ms.** A naïve `if (cond[j] <= thr) dst[j] = rep;` in `dhidden[hidden <= 0] = 0` suffered ~760,000 branch mispredictions across real mini-batches (+5.41 ms on Apple M1 Pro, completely erasing the replay win on real data while staying hidden on repeated identical batches!). A branchless `restrict` helper compiles to NEON `fcmge` + `bsl` and eliminates the stall; on quiet NaNs, ARM64 NEON's signaling `fcmge` sets `FPSR.IOC`, which our hardware FP check catches transactionally and falls back cleanly to NumPy.
-3. **Trace aborts must release `in_trace` before running the fallback call.** When an outer driver function like `mlp_train.run` hits `_TraceAbort` (e.g., on `np.random.default_rng`), running `func(*args)` inside Python while C's `in_trace == 1` suppressed replay for all nested calls (`loss_and_gradients`) for the entire epoch. Returning a `TRACE_ABORTED` sentinel so C clears `in_trace = 0` before invoking `func(*args)` eliminated that penalty.
+3. **A recording must end before the fallback call runs.** When an outer driver function like `mlp_train.run` hits `_TraceAbort` (e.g., on `np.random.default_rng`), running `func(*args)` inside Python while the hook still took the thread for a recording one suppressed replay for all nested calls (`loss_and_gradients`) for the entire epoch. Returning a `TRACE_ABORTED` sentinel so that the hook ends the recording before it makes the ordinary call eliminated that penalty.
 4. **CPython 3.12 `code->_co_instrumentation_version` persists after `sys.settrace(None)`.** Checking `code->_co_instrumentation_version != 0` permanently disabled replay after any tracer/debugger attached and detached once in the process. Checking `tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL || tstate->tracing != 0` preserves full debugger/profiler coexistence while resuming replay immediately after detach; the 3.13/3.14 port extends the check to live PEP 669 monitoring tables (finding 10).
 5. **Dynamic negative indices cannot be pre-normalized per list slot.** The same `list[int]` element can index arrays of different leading dimensions inside one function (`x` of length 8 and `p` of length 16). Storing the raw signed integer and normalizing against each op's own `op->n` keeps negative indices and out-of-bounds checks 100% exact.
 6. **`fuse_sum3_f64` operand order.** `fuse_sum3_f64(a, b, c)` computes `a + (b + c)`, so `(a + b) + c` must pass `(c, a, b)` to stay bit-identical to NumPy.

@@ -100,6 +100,9 @@ A loop that is not accepted is unrolled: the trace starts again on new copies, a
 | A running tape is held by the thread that runs it, with the arrays it reads | A crash when another thread clears or evicts the tape |
 | A tape works on a copy of an array that it changes. If the process has another thread, only the elements that the tape changed are copied back, since NumPy releases the interpreter lock in its loops and the other thread may be filling another row at that moment | Writes of other threads undone |
 | The floating-point flags are read before each operation, not only at the end, since some of NumPy's loops clear them | A lost warning or `FloatingPointError` |
+| A flag that an operation sets in the processor but NumPy never reports, such as "invalid" of a comparison or of `np.clip` on x86-64, is dropped | A call that falls back to NumPy for each array with a NaN |
+| Elements are divided into runs as NumPy divides them. A loop of NumPy may round one way with vector instructions and another way in the elements left over, and it may pick another of two equal zeros. Arrays of one memory order are given to it as one run. For the rest, if the result can depend on it, NumPy's own iterator makes the runs | A complex product that differs in the last digit, or a zero with the wrong sign |
+| A maximum or minimum along an axis is made by NumPy's loop and not by one of the engine | A zero with the wrong sign |
 | A dictionary argument must have the keys of the traced call in the same order | A key that a loop over the dictionary never sees |
 | The product of one column and one row starts from +0, as `@` does. Where BLAS stores `a * b` for `np.dot`, the tape does too, and where it does one for some elements and the other for the rest, the trace stops | A zero with the wrong sign |
 
@@ -108,6 +111,8 @@ A loop that is not accepted is unrolled: the trace starts again on new copies, a
 - **pandas' `ChainedAssignmentError` warning.** CPython runs a Python call in another way while a frame evaluation function is installed, and the caller keeps one more reference to each argument for as long as the call lasts. pandas counts those references to find a chained assignment, so it does not see one while replay is on. The data are the same. Replay needs the frame evaluation function, so this cannot be put right in it.
 - **A call that warns is not recorded.** If an operation of the trace raises a floating-point flag that the caller does not ignore, the trace stops. The ordinary call gives the warning, once, and names the user's line. A function that warns on every call therefore never gets a tape.
 - **Integer arithmetic between NumPy scalars** stops the trace, because NumPy checks it for overflow and its array operations do not. So does a scalar to the power 2, for which NumPy calls another routine than for an array.
+
+- **Which NaN comes of two.** When an operation meets two NaNs of different sign or payload, such as `np.nan + -np.nan`, the result is a NaN, but it may be the other one. Which operand comes first is the choice of the compiler that made the loop. The fused kernels of the lazy layer have the same limit, for the same reason ([lazy-fusion-design.md](lazy-fusion-design.md#why-the-bits-are-numpys)). A function that meets only one kind of NaN gets NumPy's bits.
 
 ## How it is checked
 
