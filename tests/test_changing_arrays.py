@@ -240,6 +240,8 @@ INTERP_HANDLER = """
         "retype_converted_xp": (True, retype("xp", np.int64), ["x"]),
         "retype_converted_fp": (False, retype("fp", np.int64), ["xp"]),
         "swap_converted_fp": (True, retype("fp", ">f8"), ["x"]),
+        "empty_x_and_xp": (False, lambda a, count: [a[k].resize(0, refcheck=False) for k in ("x", "xp")], ["fp"]),
+        "empty_all": (False, lambda a, count: [a[k].resize(0, refcheck=False) for k in a], ["x", "x"]),
         "narrow_converted_fp": (False, retype("fp", "S1"), ["x"]),
         "refill_read_only_fp": (True, lambda a, count: a["fp"].base.fill(100.0), ["x"], [], ["fp"]),
         "nan_in_xp_and_add": (False, nan_and_add, ["x"]),
@@ -366,8 +368,8 @@ def test_interp_of_points_another_thread_moves(nans: bool) -> None:
 @pytest.mark.parametrize("change", ["shrink_x", "fold_x", "shrink_xp", "fold_xp", "retype_x", "shrink_float32_x",
                                     "double_float32_xp", "nan_in_int64_xp", "fold_converted_xp", "fold_converted_fp",
                                     "retype_converted_xp", "retype_converted_fp", "swap_converted_fp",
-                                    "narrow_converted_fp", "refill_read_only_fp", "nan_in_xp_and_add",
-                                    "interrupt_once"])
+                                    "empty_x_and_xp", "empty_all", "narrow_converted_fp", "refill_read_only_fp",
+                                    "nan_in_xp_and_add", "interrupt_once"])
 def test_interp_whose_error_handler_changes_an_argument(change: str) -> None:
     """`np.interp` gives NumPy's result when converting an argument runs Python code that changes another, or raises."""
     _run(INTERP_HANDLER, change=change)

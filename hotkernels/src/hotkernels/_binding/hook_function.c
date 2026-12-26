@@ -1374,13 +1374,17 @@ static HK_NOINLINE PyObject *try_interp(PyObject *callable, PyObject *const *arg
     queries = PyArray_SIZE(arrays[X]);
     points = PyArray_SIZE(arrays[XP]);
     if (points < 1 || points != PyArray_SIZE(arrays[FP])) {
-        // NumPy raises on these lengths before it reads an element. It does so
-        // here for small arrays whose lengths are wrong in the same way: the
-        // ones at hand may have a type that it would convert once more.
-        npy_intp sizes[ARRAYS] = {[X] = 1, [XP] = points < 1 ? 0 : 1, [FP] = 2};
+        // NumPy raises on these lengths before it reads an element, or returns
+        // an empty array when all three are 0. It does so here for small arrays
+        // that are empty where these are and as long as each other where these
+        // are: the ones at hand may have a type that it would convert once more.
+        npy_intp sizes[ARRAYS] = {[X] = 1, [XP] = points > 0 ? 1 : 0, [FP] = PyArray_SIZE(arrays[FP]) > 0 ? 2 : 0};
         for (int i = 0; i < ARRAYS; i++) {
-            Py_SETREF(arrays[i], (PyArrayObject *)PyArray_ZEROS(1, &sizes[i], NPY_DOUBLE, 0));
-            if (arrays[i] == NULL) goto done;
+            const bool shaped = i == X && queries == 0;
+            PyObject *small = PyArray_ZEROS(shaped ? PyArray_NDIM(arrays[X]) : 1,
+                                            shaped ? PyArray_DIMS(arrays[X]) : &sizes[i], NPY_DOUBLE, 0);
+            if (small == NULL) goto done;
+            Py_SETREF(arrays[i], (PyArrayObject *)small);
         }
         goto pass;
     }
