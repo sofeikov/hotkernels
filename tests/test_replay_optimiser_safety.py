@@ -5,6 +5,7 @@ bit. The replay statistics must show that the later calls ran the tape, so a tes
 """
 from __future__ import annotations
 
+import mmap
 import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -32,6 +33,8 @@ IN_PLACE_LENGTHS = (1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 31, 33, 40, 100, 257, 409
 FLOAT_TYPES = (np.float32, np.float64)
 # Step and scale of the update tests. Neither is a power of two, so a second application changes the bits.
 STEP = 0.3
+# Elements of the arrays that lie far apart.
+FAR_ELEMENTS = 100
 # Random programs of the differential test, in batches that report on their own.
 FUZZ_BATCHES = 8
 FUZZ_PROGRAMS = 100
@@ -152,6 +155,31 @@ def test_in_place_update_is_applied_once(dtype: Any, tapes: list[list[dict[str, 
         _assert_replays(update, _numbers(n, dtype), _numbers(n, dtype, 1), dtype(STEP))
         fused = {_replay.OP_FUSED_ELEM, _replay.OP_FUSED_PROGRAM}
         assert fused & set(_opcodes(tapes)), n
+
+
+@pytest.mark.parametrize("dtype", FLOAT_TYPES)
+def test_strided_arrays_that_lie_far_apart(dtype: Any) -> None:
+    """Two arrays are taken for columns of one table by their distance, which does not fit in 32 bits here."""
+    size = np.dtype(dtype).itemsize
+    distance = (2**32 - FAR_ELEMENTS) * size
+    # Memory that is never touched costs nothing but addresses.
+    flags = mmap.MAP_PRIVATE | mmap.MAP_ANON | getattr(mmap, "MAP_NORESERVE", 0)
+    memory = mmap.mmap(-1, distance + FAR_ELEMENTS * size, flags=flags)
+    low, high = (np.frombuffer(memory, dtype, FAR_ELEMENTS, offset) for offset in (0, distance))
+    low[:], high[:] = _numbers(FAR_ELEMENTS, dtype), _numbers(FAR_ELEMENTS, dtype, 1)
+
+    def combine(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Read every second element of both arrays."""
+        return x[::2] * y[::2] + STEP
+
+    for args in ((low, high), (high, low)):
+        want = combine(*args)
+        replay.clear()
+        replay.enable()
+        got = [combine(*args) for _ in range(CALLS)]
+        assert replay.stats()["hits"] >= MIN_HITS
+        replay.disable()
+        assert all(np.array_equal(each, want) for each in got)
 
 
 @pytest.mark.parametrize("dtype", FLOAT_TYPES)

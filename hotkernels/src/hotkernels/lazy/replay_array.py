@@ -65,7 +65,7 @@ _OVERFLOWING_UFUNCS = frozenset({
 # Operators of complex scalars whose ufunc computes the same. The others differ in the last digit of a product
 # or a magnitude, or in the order of numbers with a NaN.
 _SAME_FOR_COMPLEX = frozenset({
-    np.add, np.subtract, np.multiply, np.true_divide, np.negative, np.positive, np.equal, np.not_equal,
+    np.add, np.subtract, np.true_divide, np.negative, np.positive, np.equal, np.not_equal,
 })
 # Exponents for which `np.power` calls another routine than the C library's `pow`, which `**` between scalars calls.
 _SPECIAL_EXPONENTS = (-1.0, 0.5, 2.0)

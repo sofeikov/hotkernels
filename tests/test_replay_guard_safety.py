@@ -9,6 +9,7 @@ The rules are in `docs/replay-safety-design.md`.
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import signal
 import threading
@@ -147,6 +148,19 @@ ACTIVATION = relu
 def _same_code_as(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Make a second function with the code of another."""
     return types.FunctionType(fn.__code__, fn.__globals__, fn.__name__, fn.__defaults__)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: (relu or tanh)(x),
+    lambda x: (relu and tanh)(x),
+    lambda x: tanh(x) if tanh else x,
+    lambda x: (np.tanh or relu)(x),
+    lambda x: x if not np.mean else np.mean(x) * x,
+])
+def test_a_function_is_true(fn: Callable[..., Any]) -> None:
+    """`act = relu or tanh` replays as one tape of the function itself, not only as one of `relu`."""
+    _compare(fn, _vector, replayed=True)
+    assert replay.stats()["trace_rejects"] == 0
 
 
 @pytest.mark.parametrize("fn", [
@@ -314,6 +328,45 @@ def test_unrelated_replacement_leaves_functions_replayed(monkeypatch: pytest.Mon
     _compare(lambda x: np.sum(x) * x, _vector, replayed=True)
 
 
+def test_old_alias_of_a_type_leaves_functions_replayed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Programs written for old versions of NumPy set `np.bool = bool`, which no recorded operation reads."""
+    monkeypatch.setattr(np, "bool", bool)
+    _compare(lambda x: np.sum(x) * x, _vector, replayed=True)
+    _compare(lambda x: x.astype(np.bool), _vector, replayed=None)
+
+
+def test_alias_that_changes_later_is_noticed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A function that reads `np.bool` itself is guarded by what the name holds."""
+    _compare(lambda x: x.astype(np.bool), _vector, replayed=None, change=lambda: monkeypatch.setattr(np, "bool", int))
+
+
+def test_another_buffer_size_is_left_to_numpy() -> None:
+    """NumPy divides a sum that converts its elements by its buffer, and so rounds by the buffer's size."""
+    def make(call: int) -> tuple[np.ndarray]:
+        """Make numbers whose sum depends on the order of the additions."""
+        return (np.random.default_rng(call).random(30_000, dtype=np.float32),)
+
+    def around(call: int) -> Any:
+        """Set another size from the call `CHANGE` on."""
+        return _buffer_of(16 if call >= CHANGE else np.getbufsize())
+
+    _compare(lambda x: x.sum(dtype=np.float64), make, replayed=True, around=around)
+
+
+@contextlib.contextmanager
+def _buffer_of(size: int) -> Iterator[None]:
+    """Give NumPy a buffer of another size for a while.
+
+    Args:
+        size: Its size in elements.
+    """
+    before = np.setbufsize(size)
+    try:
+        yield
+    finally:
+        np.setbufsize(before)
+
+
 def test_ufunc_of_the_program_is_called_each_time() -> None:
     """A ufunc made with `np.frompyfunc` may have effects, so it is never called in a trace."""
     calls = []
@@ -371,6 +424,39 @@ def test_containers_tell_one_nan_from_another(fn: Callable[..., Any], make_nan: 
     one = make_nan()
     _compare(fn, lambda call: (np.ones(2) + call, one, one if call < CHANGE else make_nan()), replayed=None)
     _compare(lambda x, a, b: x * a + b, lambda call: (np.ones(2) + call, one, one), replayed=True)
+
+
+def test_a_new_nan_on_every_call_replays() -> None:
+    """Arithmetic does not show which object a NaN is, so a guard compares only that it is one."""
+    _compare(lambda x, a: x * a + x[0], lambda call: (np.ones(2) + call, float("nan")), replayed=True)
+    _compare(lambda x, a: _scaled(x, a), lambda call: (np.ones(2) + call, float("nan")), replayed=True)
+    _compare(lambda x, a: _scaled_if_listed(x, a), lambda call: (np.ones(2) + call, float("nan")), replayed=None)
+
+
+def _scaled(x: np.ndarray, factor: float) -> np.ndarray:
+    """Multiply an array by a number.
+
+    Args:
+        x: The array.
+        factor: The number.
+
+    Returns:
+        The product.
+    """
+    return x * factor
+
+
+def _scaled_if_listed(x: np.ndarray, factor: float) -> np.ndarray:
+    """Multiply by a number if it is the very NaN of this module.
+
+    Args:
+        x: The array.
+        factor: The number.
+
+    Returns:
+        The product, or the array plus one.
+    """
+    return x * factor if factor in (NAN,) else x + 1.0
 
 
 def test_global_nan_is_compared_by_identity(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -240,20 +240,25 @@ def test_magnitude_of_a_complex_scalar(dtype: str) -> None:
     assert _compare("def f(z):\n    return np.abs(z.sum())", calls) > 0
 
 
-@pytest.mark.parametrize("expression", ["x[0] * x[1]", "x[0] / x[1]", "x[0] * 1.1", "np.complex64(1 + 1j) * x[0]"])
+@pytest.mark.parametrize("expression", ["x[0] * x[1]", "x[0] * 1.1", "np.complex64(1 + 1j) * x[0]"])
 def test_product_of_complex_scalars(expression: str) -> None:
     """A product of complex scalars rounds differently from `np.multiply` on some processors."""
     calls = [(_random((2,), "complex128", seed),) for seed in range(CALLS)]
     assert _compare(f"def f(x):\n    return {expression}", calls) == 0
     assert _compare("def f(x):\n    return x[0] + x[1] - 1", calls) > 0
+    assert _compare("def f(x):\n    return x[0] / x[1] / 1.1", calls) > 0
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.parametrize("exponent", ["0.5", "-1", "-1.0", "2", "np.float32(0.5)", "x[1]"])
 def test_power_that_an_array_computes_in_another_way(exponent: str, dtype: str) -> None:
-    """`np.power` takes a square root for the exponent 0.5, and so on, where `**` of scalars calls `pow`."""
+    """`np.power` takes a square root for the exponent 0.5, and so on, where `**` of scalars calls `pow`.
+
+    The loop of `np.float_power` calls it too, so that a `float64` is replayed.
+    """
     calls = [(np.array([value, 0.5], dtype=dtype),) for value in (2.0, 2.0, -0.0, 0.1, 3.7, -0.0, 1e-30)]
-    assert _compare(f"def f(x):\n    return x[0] ** {exponent}", calls) == 0
+    hits = _compare(f"def f(x):\n    return x[0] ** {exponent}", calls)
+    assert (hits > 0) == (dtype == "float64" and not exponent.startswith("np."))
 
 
 def test_power_with_a_numpy_scalar_on_the_left() -> None:
@@ -263,12 +268,13 @@ def test_power_with_a_numpy_scalar_on_the_left() -> None:
 
 
 def test_ordinary_power_is_replayed() -> None:
-    """A power that both sides compute with `pow` stays on the tape, where NumPy has no vector loop for it."""
+    """A `float32` stays on the tape where NumPy has no vector loop for `pow`, and a `float64` always does."""
     from hotkernels.lazy import replay_array
 
-    calls = [(_random((8,), "float64", seed) ** 2,) for seed in range(CALLS)]
-    hits = _compare("def f(x):\n    return x.sum() ** 3 + x[0] ** 1.5", calls)
-    assert (hits > 0) == replay_array._power_is_libm()
+    for dtype, replayed in (("float64", True), ("float32", replay_array._power_is_libm())):
+        calls = [(_random((8,), dtype, seed) ** 2,) for seed in range(CALLS)]
+        hits = _compare("def f(x):\n    return x.sum() ** 3 + x[0] ** 1.5", calls)
+        assert (hits > 0) == replayed
 
 
 @pytest.mark.parametrize("operator", ["<", "<=", ">", ">="])
@@ -461,6 +467,47 @@ def test_masked_conversion_warns() -> None:
     x = np.array([[1.0, 1e300], [2.0, 3.0]])
     calls = [(np.ones((2, 2)), x != 1e300)] * 2 + [(x, x != 1e300)] * 4
     _compare("def f(x, m):\n    return np.sum(x, axis=1, where=m, dtype='float32')", calls)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+@pytest.mark.parametrize("expression", ["x.var(mean=x.mean(dtype=np.float64))", "x.var(mean=np.float64(0.1))"])
+def test_var_around_a_mean_of_a_wider_type(expression: str, dtype: str) -> None:
+    """The mean decides the type of the result, as an operand does."""
+    calls = [(_random((50,), dtype, seed),) for seed in range(CALLS)]
+    _compare(f"def f(x):\n    return {expression}", calls)
+    assert _compare("def f(x):\n    return x.var(mean=0.25)", calls) > 0
+
+
+@pytest.mark.parametrize("operation", ["max", "min"])
+def test_initial_value_of_a_wider_type_warns(operation: str) -> None:
+    """NumPy converts `initial` to the type of the elements, and tells of an overflow."""
+    calls = [(np.ones(6, np.float32), np.array([value])) for value in (1.0, 1.0, 2.0, 1e300, 3.0)]
+    _compare(f"def f(x, y):\n    return np.{operation}(x, initial=y[0])", calls)
+
+
+def test_initial_integer_that_does_not_fit() -> None:
+    """`initial=300` of an `int8` array is an `OverflowError`, not 44."""
+    calls = [(np.arange(6, dtype=np.int8), np.array([value])) for value in (1, 1, 2, 300, 3)]
+    _compare("def f(x, y):\n    return np.max(x, initial=y[0])", calls)
+    _compare("def f(x, y):\n    return np.max(x, initial=int(y.max()))", calls)
+    _compare("def f(x, y):\n    return np.max(x, initial=300)", calls)
+
+
+@pytest.mark.parametrize("ufunc", ["logical_and", "logical_or", "logical_xor"])
+@pytest.mark.parametrize("dtype", ["float16", "float32", "complex64", "float64"])
+def test_truth_of_a_number_too_small_for_the_array(ufunc: str, dtype: str) -> None:
+    """`1e-320` is not zero, but is as a `float32`."""
+    calls = [(np.array([0.0, 1.0, 2.0], dtype=dtype), np.array([value])) for value in (1.0, 1.0, 0.0, 1e-320, -0.0)]
+    _compare(f"def f(x, y):\n    return np.{ufunc}(x, float(y[0])), np.{ufunc}(y[0], x)", calls)
+    _compare(f"def f(x, y):\n    return np.{ufunc}(x, 1e-320), np.{ufunc}(1e-320, x)", calls)
+    assert _compare(f"def f(x, y):\n    return np.{ufunc}(x, x[::-1]), np.{ufunc}(x, True)", calls) > 0
+
+
+@pytest.mark.parametrize("function", ["float", "int", "np.float64", "np.float32"])
+def test_real_number_made_of_a_complex_argument(function: str) -> None:
+    """The conversion warns on every call that NumPy computes."""
+    calls = [(np.arange(3.0), np.complex128(1.5 + 2j)) for _ in range(CALLS)]
+    _compare(f"def f(x, z):\n    return x * {function}(z)", calls)
 
 
 def test_var_of_real_numbers_around_a_complex_mean() -> None:

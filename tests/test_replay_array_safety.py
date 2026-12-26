@@ -247,7 +247,7 @@ def test_one_view_returned_twice_is_one_object() -> None:
 
 @pytest.mark.filterwarnings("ignore:Setting the shape")
 def test_an_array_with_a_new_shape_still_owns_its_data() -> None:
-    """`x.shape = s` changes the array where it is, and warns on every call where the filters say so."""
+    """`x.shape = s` changes the array where it is. From version 2.5 on NumPy warns of it, which stops the trace."""
     _compare(_compile("b = a + 1.0\nb.shape = (4, 3)\nreturn b", "a, i"), _matrix, None)
     fn = _compile("b = a + 1.0\nb.shape = (4, 3)\nreturn b.sum(axis=0)", "a, i")
     want = [fn(*_matrix(call)) for call in range(CALLS)]
@@ -255,7 +255,7 @@ def test_an_array_with_a_new_shape_still_owns_its_data() -> None:
     replay.enable()
     for call in range(CALLS):
         assert np.array_equal(fn(*_matrix(call)), want[call])
-    assert replay.stats()["hits"] > 0
+    assert (replay.stats()["hits"] > 0) == (np.lib.NumpyVersion(np.__version__) < "2.5.0")
 
 
 @pytest.mark.parametrize("body", [
@@ -287,11 +287,17 @@ def test_an_axis_of_length_one_has_the_stride_that_numpy_gives_it(body: str) -> 
 @pytest.mark.parametrize("body", [
     "x[::2] = x[:5]",
     "x[1:6] = x[::2]",
-    "x[8:2:-2] = x[5:2:-1]",
+    "x[::-2] = x[4::-1]",
 ])
 def test_an_overlapping_copy_with_two_strides_reads_what_it_wrote(body: str) -> None:
     """NumPy makes no copy of a one-dimensional source that runs in the same direction as the target."""
     _compare(_compile(body + "\nreturn x", "x"), lambda call: (np.arange(9.0) + call,), False)
+
+
+@pytest.mark.parametrize("body", ["x[:5] = x[::2]", "x[:3] = x[::3]", "x[8:2:-2] = x[5:2:-1]", "x[4:] = x[::2]"])
+def test_an_overlapping_copy_that_reads_ahead_of_its_writes_is_replayed(body: str) -> None:
+    """Each element is read before it is written over, in the direction in which NumPy copies."""
+    _compare(_compile(body + "\nreturn x", "x"), lambda call: (np.arange(9.0) + call,), True)
 
 
 def test_every_pair_of_slices_of_one_array_is_copied_as_numpy_does() -> None:
@@ -312,7 +318,7 @@ def test_every_pair_of_slices_of_one_array_is_copied_as_numpy_does() -> None:
 @pytest.mark.parametrize("body", [
     "for k in range(6):\n    a[k] = a[:, 5 - k]",
     "for k in range(6):\n    r = a[k]\n    r[::2] = r[0:3]",
-    "a[2] = a[:, 1]",
+    "a[1] = a[:, 4]",
 ])
 def test_a_row_made_of_a_column_that_crosses_it_is_left_to_numpy(body: str) -> None:
     """In a loop the overlap may begin at an iteration that was not recorded."""
