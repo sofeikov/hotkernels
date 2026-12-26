@@ -18,6 +18,10 @@ check_ndarray(PyObject *obj, const InputSpec *in, void **out_data)
     if (PyArray_TYPE(arr) != in->typenum || PyArray_NDIM(arr) != in->ndim) {
         return 0;
     }
+    /* Views and copies keep the metadata of a dtype, and the results of a tape have none. */
+    if (PyDataType_METADATA(PyArray_DESCR(arr)) != NULL) {
+        return 0;
+    }
     int flags = PyArray_FLAGS(arr);
     if ((flags & in->required_flags) != in->required_flags || (flags & in->forbidden_flags) != 0 ||
         !PyArray_ISNOTSWAPPED(arr)) {
@@ -331,6 +335,18 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
         t->builtins_ver = ver;
     }
+    if (t->numpy_wd != NULL && t->numpy_wd->ver != t->numpy_ver) {
+        uint64_t ver = t->numpy_wd->ver;
+        if (!t->numpy_wd->alive || !replay_name_guards_match(t->numpy_guards, t->n_numpy_guards, t->numpy_wd->dict)) {
+            return 0;
+        }
+        t->numpy_ver = ver;
+    }
+    /* The trace raised one of these flags, perhaps in an operation between constants that left nothing
+     * on the tape. That was silent then, and would not be now. */
+    if (t->silent_flags != 0 && (t->silent_flags & replay_current_err_mask()) != 0) {
+        return 0;
+    }
 
     int globals_rebind = (t->globals_wd == NULL || !t->globals_wd->alive || f_globals != t->expected_globals);
     if (globals_rebind || t->globals_wd->ver != t->globals_ver) {
@@ -399,11 +415,25 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                     return 0;
                 }
                 break;
+            case GG_BOUND:
+                if (cur == NULL || cur == Py_None || PyBool_Check(cur) || cur == Py_Ellipsis) {
+                    return 0;
+                }
+                break;
             default:
                 return 0;
             }
         }
-        /* Pass 2: atomic rebind once all checks passed. */
+        /* Pass 2: atomic rebind once all checks passed. Until the new version is stored, a helper that
+         * cannot be noted only makes the next call compare everything again. */
+        t->globals_ver = t->globals_wd != NULL ? t->globals_wd->ver - 1 : 0;
+        for (int i = 0; i < t->n_helper_guards; i++) {
+            PyObject *cur = PyDict_GetItemWithError(f_globals, t->global_guards[i].key);
+            if (cur == NULL || !replay_helper_note_seen(&t->global_guards[i], cur)) {
+                if (PyErr_Occurred()) PyErr_Clear();
+                return 0;
+            }
+        }
         if (globals_rebind) {
             WatchedDict *new_wd = replay_watch_dict_acquire(f_globals);
             if (new_wd == NULL) {
@@ -432,6 +462,12 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                     return 0;
                 }
                 t->inputs[i].cached_lazy_obj = cur;
+            }
+        }
+    } else {
+        for (int i = 0; i < t->n_helper_guards; i++) {
+            if (!replay_helper_is_as_seen(&t->global_guards[i], f_globals)) {
+                return 0;
             }
         }
     }
@@ -596,7 +632,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
         case IN_SCALAR_FLOAT: {
             PyObject *v = frame_local_get(frame, in->arg_idx);
-            if (v == NULL || !PyFloat_CheckExact(v)) {
+            if (v == NULL || !PyFloat_CheckExact(v) || (in->same_object != NULL && v != in->same_object)) {
                 return 0;
             }
             double dv = PyFloat_AS_DOUBLE(v);
@@ -623,7 +659,8 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
         case IN_NP_FLOAT64: {
             PyObject *v = frame_local_get(frame, in->arg_idx);
-            if (v == NULL || Py_TYPE(v) != &PyDoubleArrType_Type) {
+            if (v == NULL || Py_TYPE(v) != &PyDoubleArrType_Type ||
+                (in->same_object != NULL && v != in->same_object)) {
                 return 0;
             }
             double dv = PyFloat_AsDouble(v);
@@ -651,7 +688,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
         case IN_SCALAR_COMPLEX: {
             PyObject *v = frame_local_get(frame, in->arg_idx);
-            if (v == NULL || !PyComplex_CheckExact(v)) {
+            if (v == NULL || !PyComplex_CheckExact(v) || (in->same_object != NULL && v != in->same_object)) {
                 return 0;
             }
             Py_complex z = PyComplex_AsCComplex(v);
@@ -669,7 +706,8 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
         case IN_NP_SCALAR: {
             PyObject *v = frame_local_get(frame, in->arg_idx);
-            if (v == NULL || (PyObject *)Py_TYPE(v) != in->expected_scalar_type) {
+            if (v == NULL || (PyObject *)Py_TYPE(v) != in->expected_scalar_type ||
+                (in->same_object != NULL && v != in->same_object)) {
                 return 0;
             }
             unsigned char buf[16] = {0};

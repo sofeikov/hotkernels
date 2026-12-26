@@ -304,7 +304,8 @@ def _dtype_to_typenum(dtype: np.dtype) -> int:
     """
     dt = np.dtype(dtype)
     tn = _DTYPE_TO_TYPENUM.get(dt)
-    if tn is None:
+    # Metadata does not count in the comparison of two dtypes, and the engine's results would lack it.
+    if tn is None or dt.metadata is not None:
         raise _TraceAbort(f"unsupported dtype {dt}")
     return tn
 

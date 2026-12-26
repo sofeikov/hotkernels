@@ -19,6 +19,7 @@ import pytest
 
 import hotkernels
 import hotkernels.replay as hk_replay
+from hotkernels.lazy import replay_admission
 
 pytestmark = pytest.mark.skipif(
     not hotkernels.replay.supported(),
@@ -431,6 +432,8 @@ def test_engine_computes_in_the_recorded_axis_order(
     a, b = rng.standard_normal((200, 5)), rng.standard_normal((200, 5))
     want = fn(a, b)
     monkeypatch.setattr(np, "ascontiguousarray", _keep_dense)
+    # A trace refuses a NumPy with a replaced function, unless it takes the replacement for NumPy's own.
+    monkeypatch.setitem(replay_admission.GENUINE_NUMPY, "ascontiguousarray", _keep_dense)
     with hotkernels.enabled(replay=True):
         _warm(fn, lambda: (a, b))
         before = _hits()
@@ -611,13 +614,18 @@ def test_write_that_numpy_warns_about_still_warns() -> None:
         """Add one in place."""
         x += 1.0
 
-    with hotkernels.enabled(replay=True):
+    # The kernel that `install()` puts in the place of `x += 1.0` does not give this warning, so only replay is on.
+    hotkernels.replay.enable()
+    try:
         a, _ = np.broadcast_arrays(np.zeros((2, 3)), np.zeros((1, 1, 1)))
         like = np.zeros((1, 2, 3))
         same_layout = np.lib.stride_tricks.as_strided(like, a.shape, a.strides)
         _warm(inc, lambda: (same_layout,))
-        with pytest.warns((DeprecationWarning, FutureWarning)):
+        with pytest.warns(DeprecationWarning) as caught:
             inc(a)
+        assert len(caught) == 1
+    finally:
+        hotkernels.replay.disable()
 
 
 def _swapped(values: np.ndarray) -> np.ndarray:

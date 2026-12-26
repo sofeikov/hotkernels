@@ -203,6 +203,10 @@ kb_const(KeyBuf *kb, PyObject *obj, int depth)
     if (PyFloat_CheckExact(obj)) {
         double dv = PyFloat_AS_DOUBLE(obj);
         uint64_t bits = 0;
+        if (dv != dv) {
+            kb->err = 1; /* `x in (nan,)` depends on which NaN object it is */
+            return;
+        }
         memcpy(&bits, &dv, sizeof(bits));
         kb_u8(kb, 'F');
         kb_write(kb, &bits, sizeof(bits));
@@ -211,6 +215,10 @@ kb_const(KeyBuf *kb, PyObject *obj, int depth)
     if (PyComplex_CheckExact(obj)) {
         Py_complex zv = ((PyComplexObject *)obj)->cval;
         uint64_t bits[2] = {0, 0};
+        if (zv.real != zv.real || zv.imag != zv.imag) {
+            kb->err = 1;
+            return;
+        }
         memcpy(&bits[0], &zv.real, sizeof(bits[0]));
         memcpy(&bits[1], &zv.imag, sizeof(bits[1]));
         kb_u8(kb, 'C');
@@ -469,6 +477,8 @@ replay_is_immutable_primitive(PyObject *obj, int depth)
     return 0;
 }
 
+/* 1 if no program can tell the two values apart. A NaN equals only itself, the same object, since
+ * `in` and the comparison of containers test identity before equality. */
 int
 replay_primitive_equal(PyObject *a, PyObject *b, int depth)
 {
@@ -495,7 +505,7 @@ replay_primitive_equal(PyObject *a, PyObject *b, int depth)
         uint64_t ba = 0, bb = 0;
         memcpy(&ba, &da, sizeof(ba));
         memcpy(&bb, &db, sizeof(bb));
-        return ba == bb;
+        return ba == bb && da == da;
     }
     if (PyComplex_CheckExact(a)) {
         Py_complex za = ((PyComplexObject *)a)->cval;
@@ -505,7 +515,7 @@ replay_primitive_equal(PyObject *a, PyObject *b, int depth)
         memcpy(&ba[1], &za.imag, sizeof(ba[1]));
         memcpy(&bb[0], &zb.real, sizeof(bb[0]));
         memcpy(&bb[1], &zb.imag, sizeof(bb[1]));
-        return ba[0] == bb[0] && ba[1] == bb[1];
+        return ba[0] == bb[0] && ba[1] == bb[1] && za.real == za.real && za.imag == za.imag;
     }
     if (PyUnicode_CheckExact(a)) {
         if (PyUnicode_GET_LENGTH(a) != PyUnicode_GET_LENGTH(b)) {
@@ -540,17 +550,15 @@ replay_primitive_equal(PyObject *a, PyObject *b, int depth)
     return 0;
 }
 
+/* 1 if the function `cur` does what the traced one did. The traced call could only call it, so its
+ * identity and its attributes do not matter. */
 int
 replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals)
 {
-    if (g == NULL || g->helper_key == NULL || cur == NULL || !PyFunction_Check(cur)) {
+    if (g == NULL || cur == NULL || !PyFunction_Check(cur)) {
         return 0;
     }
     if (PyFunction_GetClosure(cur) != NULL || PyFunction_GetGlobals(cur) != f_globals) {
-        return 0;
-    }
-    PyObject *fd = ((PyFunctionObject *)cur)->func_dict;
-    if (fd != NULL && (!PyDict_Check(fd) || PyDict_GET_SIZE(fd) != 0)) {
         return 0;
     }
     PyObject *defs = PyFunction_GetDefaults(cur);
@@ -583,6 +591,12 @@ replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_
         }
     }
     PyCodeObject *cur_code = (PyCodeObject *)PyFunction_GetCode(cur);
+    if (weakref_target(g->helper_code) == (PyObject *)cur_code) {
+        return 1;
+    }
+    if (g->helper_key == NULL) {
+        return 0;
+    }
     CodeKey *cur_key = replay_code_key_build(cur_code);
     if (cur_key == NULL) {
         return 0;
@@ -590,6 +604,49 @@ replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_
     int same = replay_code_key_equal(cur_key, g->helper_key);
     replay_code_key_free(cur_key);
     return same;
+}
+
+/* Remember the function that passed `replay_helper_snapshot_matches`. 0 if that is impossible. */
+int
+replay_helper_note_seen(GlobalGuard *g, PyObject *cur)
+{
+    PyFunctionObject *fn = (PyFunctionObject *)cur;
+    PyObject *code = PyWeakref_NewRef(fn->func_code, NULL);
+    if (code == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    WatchedDict *kwdefaults = NULL;
+    if (fn->func_kwdefaults != NULL) {
+        kwdefaults = replay_watch_dict_acquire(fn->func_kwdefaults);
+        if (kwdefaults == NULL) {
+            Py_DECREF(code);
+            return 0;
+        }
+    }
+    replay_watched_dict_decref(g->seen_kwdefaults);
+    g->seen_func = fn;
+    g->seen_kwdefaults = kwdefaults;
+    g->seen_kwdefaults_ver = kwdefaults != NULL ? kwdefaults->ver : 0;
+    Py_XSETREF(g->seen_code, code);
+    Py_XSETREF(g->seen_defaults, Py_XNewRef(fn->func_defaults));
+    return 1;
+}
+
+/* 1 if the helper still does what it did. Assigning its code or its defaults, or changing its keyword
+ * defaults, leaves the globals dictionary as it was, so each call asks this. Four comparisons when
+ * nothing changed. The caller has checked the version of the globals. */
+int
+replay_helper_is_as_seen(GlobalGuard *g, PyObject *f_globals)
+{
+    PyFunctionObject *fn = g->seen_func;
+    WatchedDict *kwd = g->seen_kwdefaults;
+    if (fn->func_code == weakref_target(g->seen_code) && fn->func_defaults == g->seen_defaults &&
+        (kwd == NULL ? fn->func_kwdefaults == NULL
+                     : kwd->alive && kwd->dict == fn->func_kwdefaults && kwd->ver == g->seen_kwdefaults_ver)) {
+        return 1;
+    }
+    return replay_helper_snapshot_matches(g, (PyObject *)fn, f_globals) && replay_helper_note_seen(g, (PyObject *)fn);
 }
 
 /* ------------------------------------------------------------------------- */

@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from .replay_admission import FailClosed, RecordedType, is_immutable_value
+from .replay_admission import GENUINE_NUMPY, FailClosed, RecordedType, is_immutable_value, is_numpy_ufunc
 from .replay_ir import (
     LEGACY_F64_BINARY_UFUNCS,
     LEGACY_F64_UNARY_UFUNCS,
@@ -5164,8 +5164,81 @@ def _refuse_call(*args: Any, **kwargs: Any) -> Any:
     raise _TraceAbort("unsupported call")
 
 
+# Functions of `numpy` that `_dispatch_traced_np_func` records.
+RECORDED_FUNCTIONS = frozenset({
+    "all", "amax", "amin", "any", "arange", "argmax", "argmin", "array", "asarray", "clip", "compress", "copy",
+    "count_nonzero", "dot", "empty", "empty_like", "flatnonzero", "full", "full_like", "imag", "linspace", "max",
+    "mean", "min", "ndindex", "nonzero", "ones", "ones_like", "real", "sum", "take", "tri", "var", "where", "zeros",
+    "zeros_like",
+})
+
+
+class _NumPyFunction(FailClosed):
+    """Recording form of one of NumPy's functions.
+
+    The guards fix which function a name refers to, so two of these can be
+    compared and looked up as the functions themselves can.
+    """
+
+    def __init__(self, tracer: _Tracer, func: Any) -> None:
+        """Wrap a function.
+
+        Args:
+            tracer: Active trace recorder.
+            func: NumPy's own function.
+        """
+        self._tracer = tracer
+        self._func = func
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Record a call of the function.
+
+        Args:
+            *args: Positional arguments.
+            **kwargs: Keyword arguments.
+
+        Returns:
+            What the recording form returns.
+        """
+        return _dispatch_traced_np_func(self._tracer, self._func, args, kwargs)
+
+    def __eq__(self, other: Any) -> bool:
+        """Compare as the functions do, by identity.
+
+        Args:
+            other: Another function or value of the traced call.
+
+        Returns:
+            True for the same function.
+        """
+        if type(other) is _NumPyFunction:
+            return self._func is other._func
+        if is_numpy_ufunc(other) or is_immutable_value(other):
+            return False
+        raise _TraceAbort(f"comparison of np.{self._func.__name__} with {type(other).__name__}")
+
+    def __ne__(self, other: Any) -> bool:
+        """Compare as `__eq__` does.
+
+        Args:
+            other: Another function or value of the traced call.
+
+        Returns:
+            False for the same function.
+        """
+        return not self == other
+
+    def __hash__(self) -> int:
+        """Give the hash of the function itself, so that a set has the same order as in the plain call."""
+        return hash(self._func)
+
+
 class _TracedNumPy(FailClosed):
-    """Recording form of the `numpy` module in the traced call."""
+    """Recording form of the `numpy` module in the traced call.
+
+    Attributes:
+        guards: What the traced call read from `numpy`, by name.
+    """
 
     def __init__(self, tracer: _Tracer) -> None:
         """Initialise the tracing NumPy proxy.
@@ -5174,31 +5247,44 @@ class _TracedNumPy(FailClosed):
             tracer: Active trace recorder.
         """
         self._tracer = tracer
+        self.guards: dict[str, Any] = {}
+        # One recording form for each name, so that an iteration of a loop finds what the one before found.
+        self._functions: dict[str, _NumPyFunction] = {}
+        self._array_type = RecordedType(np.ndarray, _refuse_call)
 
     def __getattr__(self, name: str) -> Any:
-        """Resolve NumPy attributes, wrapping factory/array functions to trace them."""
-        if self._tracer.current_mode() == "plain":
-            return getattr(np, name)
-        if not hasattr(np, name):
-            raise _TraceAbort(f"numpy has no attribute {name}")
-        attr = getattr(np, name)
-        if isinstance(attr, np.ufunc) or is_immutable_value(attr):
-            return attr
-        if attr is np.ndarray:
-            return RecordedType(np.ndarray, _refuse_call)
-        if attr in (np.dot, np.sum, np.mean, np.max, np.amax, np.min, np.amin, np.var,
-                    np.argmin, np.argmax, np.array, np.asarray, np.copy, np.zeros, np.zeros_like, np.empty, np.empty_like,
-                    np.ones, np.ones_like, np.full, np.full_like, np.arange, np.clip, np.tri,
-                    np.where, np.take, np.real, np.imag, np.ndindex,
-                    np.count_nonzero, np.any, np.all, np.flatnonzero, np.nonzero, np.compress, np.linspace):
-            tracer = self._tracer
+        """Resolve NumPy attributes, wrapping factory/array functions to trace them.
 
-            def _wrapper(*args: Any, **kwargs: Any) -> Any:
-                """Forward traced `np.<func>` calls through `_dispatch_traced_np_func`."""
-                return _dispatch_traced_np_func(tracer, attr, args, kwargs)
+        Args:
+            name: The attribute.
 
-            return _wrapper
+        Returns:
+            A constant, a type or a ufunc as it is, or the recording form of a function.
+        """
+        value = vars(np).get(name)
+        if name not in GENUINE_NUMPY or value is not GENUINE_NUMPY[name]:
+            raise _TraceAbort(f"np.{name} is not a plain attribute of NumPy")
+        self.guards[name] = value
+        if is_numpy_ufunc(value) or is_immutable_value(value):
+            return value
+        if value is np.ndarray:
+            return self._array_type
+        if name in RECORDED_FUNCTIONS:
+            return self.recording_function(name)
         if name == "mgrid":
-            return _TracedMGrid(self._tracer)
+            return value if self._tracer.current_mode() == "plain" else _TracedMGrid(self._tracer)
         raise _TraceAbort(f"unsupported np.{name} access")
 
+    def recording_function(self, name: str) -> _NumPyFunction:
+        """Give the recording form of a function, whether or not `numpy` still exports it.
+
+        Args:
+            name: The name under which NumPy itself exports the function.
+
+        Returns:
+            The recording form, always the same one for a name.
+        """
+        known = self._functions.get(name)
+        if known is None:
+            known = self._functions[name] = _NumPyFunction(self._tracer, GENUINE_NUMPY[name])
+        return known

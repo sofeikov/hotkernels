@@ -207,6 +207,16 @@ replay_dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject *ke
 /* Tape teardown                                                             */
 /* ------------------------------------------------------------------------- */
 
+static void
+name_guards_free(NameGuard *guards, int n)
+{
+    for (int i = 0; i < n; i++) {
+        Py_XDECREF(guards[i].key);
+        Py_XDECREF(guards[i].obj);
+    }
+    free(guards);
+}
+
 void
 replay_tape_free(Tape *t)
 {
@@ -220,20 +230,23 @@ replay_tape_free(Tape *t)
             Py_XDECREF(t->global_guards[i].key);
             Py_XDECREF(t->global_guards[i].obj);
             replay_code_key_free(t->global_guards[i].helper_key);
+            Py_XDECREF(t->global_guards[i].helper_code);
             Py_XDECREF(t->global_guards[i].helper_defaults);
             Py_XDECREF(t->global_guards[i].helper_kwdefaults);
+            Py_XDECREF(t->global_guards[i].seen_code);
+            Py_XDECREF(t->global_guards[i].seen_defaults);
+            replay_watched_dict_decref(t->global_guards[i].seen_kwdefaults);
         }
         free(t->global_guards);
     }
-    for (int i = 0; i < t->n_builtin_guards; i++) {
-        Py_XDECREF(t->builtin_guards[i].key);
-        Py_XDECREF(t->builtin_guards[i].obj);
-    }
-    free(t->builtin_guards);
+    name_guards_free(t->builtin_guards, t->n_builtin_guards);
+    name_guards_free(t->numpy_guards, t->n_numpy_guards);
+    replay_watched_dict_decref(t->numpy_wd);
     for (int i = 0; i < t->n_inputs; i++) {
         Py_XDECREF(t->inputs[i].key);
         Py_XDECREF(t->inputs[i].expected_module);
         Py_XDECREF(t->inputs[i].expected_scalar_type);
+        Py_XDECREF(t->inputs[i].same_object);
         Py_XDECREF(t->inputs[i].lazy_array_type);
         Py_XDECREF(t->inputs[i].lazy_cell_type);
         Py_XDECREF(t->inputs[i].lazy_graph_mod);
@@ -361,25 +374,30 @@ replay_tape_decref(Tape *t)
     }
 }
 
+/* 1 if each guarded name of the dictionary refers to the object it referred to at the trace. */
+int
+replay_name_guards_match(const NameGuard *guards, int n, PyObject *dict)
+{
+    for (int i = 0; i < n; i++) {
+        PyObject *cur = PyDict_GetItemWithError(dict, guards[i].key);
+        if (cur == NULL && PyErr_Occurred()) {
+            PyErr_Clear();
+            return 0;
+        }
+        if (cur != guards[i].obj) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* 1 if every builtin that the function uses is the object it was at the trace. A tape without the
  * list of its builtins matches nothing: it does not know which of the changes matters. */
 int
 replay_builtin_guards_match(const Tape *t, PyObject *builtins)
 {
-    if (!t->has_builtin_guards || builtins == NULL || !PyDict_Check(builtins)) {
-        return 0;
-    }
-    for (int i = 0; i < t->n_builtin_guards; i++) {
-        PyObject *cur = PyDict_GetItemWithError(builtins, t->builtin_guards[i].key);
-        if (cur == NULL && PyErr_Occurred()) {
-            PyErr_Clear();
-            return 0;
-        }
-        if (cur != t->builtin_guards[i].obj) {
-            return 0;
-        }
-    }
-    return 1;
+    return t->has_builtin_guards && builtins != NULL && PyDict_Check(builtins) &&
+           replay_name_guards_match(t->builtin_guards, t->n_builtin_guards, builtins);
 }
 
 int
@@ -1460,6 +1478,129 @@ tape_is_sound(Tape *t, const PyCodeObject *code)
     return rets_are_sound(t);
 }
 
+/* Fill the guards of a dictionary that are compared by identity.
+ *
+ * `list` holds `(name, object)` pairs, where Py_NotImplemented means that the name must be absent.
+ * Returns 0 when it has another form or memory runs out; the tape then frees what was filled. */
+static int
+parse_name_guards(PyObject *list, NameGuard **out, int *out_n)
+{
+    if (!PyList_Check(list)) {
+        return 0;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(list);
+    *out = (NameGuard *)calloc((size_t)(n ? n : 1), sizeof(NameGuard));
+    if (*out == NULL) {
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *pair = PyList_GET_ITEM(list, i);
+        if (!PyTuple_Check(pair) || PyTuple_GET_SIZE(pair) != 2 ||
+            !PyUnicode_CheckExact(PyTuple_GET_ITEM(pair, 0))) {
+            return 0;
+        }
+        PyObject *obj = PyTuple_GET_ITEM(pair, 1);
+        (*out)[i].key = Py_NewRef(PyTuple_GET_ITEM(pair, 0));
+        (*out)[i].obj = (obj == Py_NotImplemented) ? NULL : Py_NewRef(obj);
+        *out_n = (int)i + 1;
+    }
+    return 1;
+}
+
+/* Fill the guard of a function that the traced call ran a copy of, from the tuple
+ * `(name, code, defaults or None, keyword defaults or None)`. */
+static int
+parse_helper_guard(GlobalGuard *g, PyObject *row)
+{
+    PyObject *key, *code, *defaults, *kwdefaults;
+    if (!PyTuple_Check(row) || !PyArg_ParseTuple(row, "O!O!OO", &PyUnicode_Type, &key, &PyCode_Type, &code,
+                                                &defaults, &kwdefaults)) {
+        return 0;
+    }
+    g->kind = GG_HELPER;
+    g->key = Py_NewRef(key);
+    g->helper_code = PyWeakref_NewRef(code, NULL);
+    if (defaults != Py_None) {
+        g->helper_defaults = Py_NewRef(defaults);
+    }
+    if (kwdefaults != Py_None) {
+        if (!PyDict_CheckExact(kwdefaults)) {
+            return 0;
+        }
+        g->helper_kwdefaults = Py_NewRef(kwdefaults);
+    }
+    /* Without a key, the same code object is the only one that matches. */
+    g->helper_key = replay_code_key_build((PyCodeObject *)code);
+    return g->helper_code != NULL;
+}
+
+/* Fill the guard of a global that must refer to the same value, or be absent. */
+static int
+parse_value_guard(Tape *t, GlobalGuard *g, PyObject *pair)
+{
+    if (!PyTuple_Check(pair) || PyTuple_GET_SIZE(pair) != 2) {
+        return 0;
+    }
+    PyObject *v = PyTuple_GET_ITEM(pair, 1);
+    g->key = Py_NewRef(PyTuple_GET_ITEM(pair, 0));
+    if (v == Py_NotImplemented) {
+        g->kind = GG_ABSENT;
+        return 1;
+    }
+    if (!replay_is_immutable_primitive(v, 0)) {
+        g->obj = PyWeakref_NewRef(v, NULL);
+        if (g->obj != NULL) {
+            g->kind = GG_WEAKREF;
+            return 1;
+        }
+        PyErr_Clear();
+        t->cacheable = 0;
+    }
+    g->kind = GG_EXACT_REF;
+    g->obj = Py_NewRef(v);
+    return 1;
+}
+
+/* Fill the guards of the globals. The specification has three lists: the functions that the traced
+ * call ran a copy of, the values it read, and the names whose object it did not look at. A missing
+ * list is an empty one. Returns 0 when one has another form or memory runs out. */
+static int
+parse_global_guards(Tape *t, PyObject *spec)
+{
+    PyObject *helpers = PyDict_GetItemString(spec, "helper_guards");
+    PyObject *values = PyDict_GetItemString(spec, "global_guards");
+    PyObject *bound = PyDict_GetItemString(spec, "bound_guards");
+    if ((helpers != NULL && !PyList_Check(helpers)) || (values != NULL && !PyList_Check(values)) ||
+        (bound != NULL && !PyList_Check(bound))) {
+        return 0;
+    }
+    Py_ssize_t n_helpers = helpers != NULL ? PyList_GET_SIZE(helpers) : 0;
+    Py_ssize_t n_values = values != NULL ? PyList_GET_SIZE(values) : 0;
+    Py_ssize_t total = n_helpers + n_values + (bound != NULL ? PyList_GET_SIZE(bound) : 0);
+    t->global_guards = (GlobalGuard *)calloc((size_t)(total ? total : 1), sizeof(GlobalGuard));
+    if (t->global_guards == NULL) {
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < total; i++) {
+        GlobalGuard *g = &t->global_guards[i];
+        t->n_global_guards = (int)i + 1;
+        if (i < n_helpers) {
+            t->n_helper_guards = (int)i + 1;
+            if (!parse_helper_guard(g, PyList_GET_ITEM(helpers, i))) {
+                return 0;
+            }
+        } else if (i < n_helpers + n_values) {
+            if (!parse_value_guard(t, g, PyList_GET_ITEM(values, i - n_helpers))) {
+                return 0;
+            }
+        } else {
+            g->kind = GG_BOUND;
+            g->key = Py_NewRef(PyList_GET_ITEM(bound, i - n_helpers - n_values));
+        }
+    }
+    return 1;
+}
+
 PyObject *
 replay_py_register_tape(PyObject *self, PyObject *args)
 {
@@ -1502,101 +1643,24 @@ replay_py_register_tape(PyObject *self, PyObject *args)
      * store versions that do not match: the first call then compares every guard. */
     t->globals_ver = t->globals_wd->ver - 1;
     t->expected_globals = f_globals;
-    PyObject *gg = PyDict_GetItemString(spec, "global_guards");
-    if (gg != NULL && PyList_Check(gg)) {
-        t->n_global_guards = (int)PyList_GET_SIZE(gg);
-        if (t->n_global_guards > 0) {
-            t->global_guards = (GlobalGuard *)calloc((size_t)t->n_global_guards, sizeof(GlobalGuard));
-            if (!t->global_guards) goto oom;
-            for (int i = 0; i < t->n_global_guards; i++) {
-                PyObject *pair = PyList_GET_ITEM(gg, i);
-                PyObject *k = PyTuple_GET_ITEM(pair, 0);
-                PyObject *v = PyTuple_GET_ITEM(pair, 1);
-                GlobalGuard *g = &t->global_guards[i];
-                g->key = Py_NewRef(k);
-                /* Sentinel Py_NotImplemented means key must be absent from f_globals. */
-                if (v == Py_NotImplemented) {
-                    g->kind = GG_ABSENT;
-                    continue;
-                }
-                if (replay_is_immutable_primitive(v, 0)) {
-                    g->kind = GG_EXACT_REF;
-                    g->obj = Py_NewRef(v);
-                    continue;
-                }
-                if (PyFunction_Check(v) && PyFunction_GetGlobals(v) == f_globals &&
-                    PyFunction_GetClosure(v) == NULL) {
-                    PyObject *fd = ((PyFunctionObject *)v)->func_dict;
-                    int fd_empty = (fd == NULL || (PyDict_Check(fd) && PyDict_GET_SIZE(fd) == 0));
-                    PyObject *defs = PyFunction_GetDefaults(v);
-                    int defs_ok = (defs == NULL || replay_is_immutable_primitive(defs, 0));
-                    PyObject *kwdefs = PyFunction_GetKwDefaults(v);
-                    int kwdefs_ok = 1;
-                    if (kwdefs != NULL) {
-                        if (!PyDict_CheckExact(kwdefs)) {
-                            kwdefs_ok = 0;
-                        } else {
-                            Py_ssize_t pos = 0;
-                            PyObject *dk = NULL, *dv = NULL;
-                            while (PyDict_Next(kwdefs, &pos, &dk, &dv)) {
-                                if (!replay_is_immutable_primitive(dk, 0) ||
-                                    !replay_is_immutable_primitive(dv, 0)) {
-                                    kwdefs_ok = 0;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    CodeKey *hk = (fd_empty && defs_ok && kwdefs_ok)
-                        ? replay_code_key_build((PyCodeObject *)PyFunction_GetCode(v))
-                        : NULL;
-                    if (hk != NULL) {
-                        g->kind = GG_HELPER;
-                        g->helper_key = hk;
-                        g->helper_defaults = Py_XNewRef(defs);
-                        if (kwdefs != NULL) {
-                            g->helper_kwdefaults = PyDict_Copy(kwdefs);
-                            if (g->helper_kwdefaults == NULL) goto oom;
-                        }
-                        continue;
-                    }
-                }
-                PyObject *wr = PyWeakref_NewRef(v, NULL);
-                if (wr != NULL) {
-                    g->kind = GG_WEAKREF;
-                    g->obj = wr;
-                } else {
-                    PyErr_Clear();
-                    g->kind = GG_EXACT_REF;
-                    g->obj = Py_NewRef(v);
-                    t->cacheable = 0;
-                }
-            }
-        }
-    }
+    if (!parse_global_guards(t, spec)) goto fail;
     t->builtins_ver = t->builtins_wd->ver;
     t->expected_builtins = f_builtins;
     PyObject *bg = PyDict_GetItemString(spec, "builtin_guards");
     if (bg != NULL && bg != Py_None) {
-        if (!PyList_Check(bg)) goto fail;
         t->has_builtin_guards = 1;
         t->builtins_ver = t->builtins_wd->ver - 1;
-        Py_ssize_t n_bg = PyList_GET_SIZE(bg);
-        t->builtin_guards = (BuiltinGuard *)calloc((size_t)(n_bg ? n_bg : 1), sizeof(BuiltinGuard));
-        if (t->builtin_guards == NULL) goto oom;
-        for (Py_ssize_t i = 0; i < n_bg; i++) {
-            PyObject *pair = PyList_GET_ITEM(bg, i);
-            if (!PyTuple_Check(pair) || PyTuple_GET_SIZE(pair) != 2 ||
-                !PyUnicode_CheckExact(PyTuple_GET_ITEM(pair, 0))) {
-                goto fail;
-            }
-            /* Py_NotImplemented means that the name must be absent, as in global_guards. */
-            PyObject *obj = PyTuple_GET_ITEM(pair, 1);
-            t->builtin_guards[i].key = Py_NewRef(PyTuple_GET_ITEM(pair, 0));
-            t->builtin_guards[i].obj = (obj == Py_NotImplemented) ? NULL : Py_NewRef(obj);
-            t->n_builtin_guards = (int)i + 1;
-        }
+        if (!parse_name_guards(bg, &t->builtin_guards, &t->n_builtin_guards)) goto fail;
     }
+    PyObject *ng = PyDict_GetItemString(spec, "numpy_guards");
+    if (ng != NULL && ng != Py_None && PyObject_IsTrue(ng) == 1) {
+        if (!parse_name_guards(ng, &t->numpy_guards, &t->n_numpy_guards)) goto fail;
+        t->numpy_wd = replay_watch_dict_acquire(PyDict_GetItemString(spec, "numpy"));
+        if (t->numpy_wd == NULL) goto fail;
+        t->numpy_ver = t->numpy_wd->ver - 1;
+    }
+    PyObject *silent = PyDict_GetItemString(spec, "silent_flags");
+    if (silent != NULL) t->silent_flags = (unsigned int)PyLong_AsLong(silent);
     t->n_args = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_args"));
     t->n_scalars = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_scalars"));
     t->n_dyn_ints = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_dyn_ints"));
@@ -1768,6 +1832,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         in->kind = (int)PyLong_AsLong(PyDict_GetItemString(d, "kind"));
         in->arg_idx = (int)PyLong_AsLong(PyDict_GetItemString(d, "arg_idx"));
         in->dict_fast_idx = -1;
+        in->same_object = Py_XNewRef(PyDict_GetItemString(d, "same_object"));
         if (in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY
                 || in->kind == IN_LAZY_ARRAY || in->kind == IN_DICT_LAZY_ARRAY
                 || in->kind == IN_GLOBAL_LAZY_ARRAY) {
