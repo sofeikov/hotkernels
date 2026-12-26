@@ -1273,6 +1273,24 @@ static inline bool interp_holds_f64(PyArrayObject *array) {
     return PyArray_ITEMSIZE(array) >= (npy_intp)sizeof(double) || PyArray_SIZE(array) == 0;
 }
 
+// Replace `*array`, which interp_as_f64 returned, by the array that arr_interp
+// sees in it: its memory read as float64, of its number of elements and, when
+// `depth` is 0, of its shape. The two differ only if Python code has changed the
+// type or the shape since. Returns false with an exception set if there is no
+// memory for it.
+static bool interp_as_seen(PyArrayObject **array, int depth) {
+    PyObject *old = (PyObject *)*array;
+    if (depth == 0 ? hk_is_flat(old, NPY_DOUBLE) : hk_is_flat_1d(old, NPY_DOUBLE)) return true;
+    npy_intp size = PyArray_SIZE(*array);
+    PyArrayObject *seen = (PyArrayObject *)(depth == 0
+        ? PyArray_SimpleNewFromData(PyArray_NDIM(*array), PyArray_DIMS(*array), NPY_DOUBLE, PyArray_DATA(*array))
+        : PyArray_SimpleNewFromData(1, &size, NPY_DOUBLE, PyArray_DATA(*array)));
+    if (seen == NULL) return false;
+    PyArray_UpdateFlags(seen, NPY_ARRAY_UPDATE_ALL);
+    *array = seen;
+    return PyArray_SetBaseObject(seen, old) == 0;    // takes over the reference to `old`
+}
+
 // np.interp(x, xp, fp) for a contiguous array of queries and two
 // one-dimensional contiguous arrays of sample points, each of float64 or of a
 // type interp_operand names, with `left`, `right` and `period` left alone.
@@ -1349,8 +1367,11 @@ static HK_NOINLINE PyObject *try_interp(PyObject *callable, PyObject *const *arg
     }
     queries = PyArray_SIZE(arrays[X]);
     points = PyArray_SIZE(arrays[XP]);
-    if (points < 1 || points != PyArray_SIZE(arrays[FP]) || !interp_holds_f64(arrays[X]) ||
-        !interp_holds_f64(arrays[XP]) || !interp_holds_f64(arrays[FP])) goto pass;
+    if (!interp_holds_f64(arrays[X]) || !interp_holds_f64(arrays[XP]) || !interp_holds_f64(arrays[FP])) goto pass;
+    for (int i = 0; i < ARRAYS; i++) {
+        if (!interp_as_seen(&arrays[i], i == X ? 0 : 1)) goto done;
+    }
+    if (points < 1 || points != PyArray_SIZE(arrays[FP])) goto pass;
     result = PyArray_SimpleNew(PyArray_NDIM(arrays[X]), PyArray_DIMS(arrays[X]), NPY_DOUBLE);
     if (result == NULL) goto done;
     bool clean;

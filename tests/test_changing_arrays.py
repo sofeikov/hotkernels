@@ -167,7 +167,7 @@ INTERP_TWO_POINTS = """
 # NumPy converts fp, then xp, then x. A change reaches an argument that is not
 # converted yet. Of one that is, NumPy uses only the memory and the number of
 # elements, so a new type or shape makes no difference. `kernel` says whether
-# the changed call is one the kernel takes.
+# the kernel takes the changed call: not when xp holds a NaN.
 INTERP_HANDLER = """
     import warnings
     import numpy as np
@@ -231,9 +231,9 @@ INTERP_HANDLER = """
         "double_float32_xp": (True, lambda a, count: np.multiply(a["xp"], 2, out=a["xp"]), ["fp", "xp"]),
         "nan_in_int64_xp": (False, points_with_nan, ["fp"], ["xp"]),
         "fold_converted_xp": (True, fold("xp"), ["x"]),
-        "fold_converted_fp": (True, fold("fp"), ["xp"]),
+        "fold_converted_fp": (False, fold("fp"), ["xp"]),
         "retype_converted_xp": (True, retype("xp", np.int64), ["x"]),
-        "retype_converted_fp": (True, retype("fp", np.int64), ["xp"]),
+        "retype_converted_fp": (False, retype("fp", np.int64), ["xp"]),
         "swap_converted_fp": (True, retype("fp", ">f8"), ["x"]),
         "nan_in_xp_and_add": (False, nan_and_add, ["x"]),
         "interrupt_once": (False, interrupt_once, ["fp"]),

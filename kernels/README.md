@@ -96,11 +96,12 @@ The table lists the pairs whose `kernel.s` files, with registers, lane widths, n
 | Element width | `argmax_f32` and `argmax_f64`, `argmin_f32` and `argmin_f64` | x86-64 | `ps` and `pd`, the scale, the lane count |
 | Element width | `clip_f32` and `clip_f64`, `cumsum_f32` and `cumsum_f64` | both | Lane counts, shifts and the element size |
 | Element width | `fmax_reduce_f32` and `fmax_reduce_f64`, `fmin_reduce_f32` and `fmin_reduce_f64` | ARM64 | Lane counts and the across-lanes reduction |
+| Element width | `maskfill_f32` and `maskfill_f64` | ARM64 | The size and the register of the stores, the shift that makes an address |
 | Element type | `count_nonzero_f64` and `count_nonzero_i64`, `bincount_i16` and `bincount_i64` | x86-64 | The compare or the width of the load and the offsets |
 | Start index | `nonzero_bool` and `nonzero_from_bool` | both | The second takes the index of its first mask byte |
 
 The same name on the other architecture is not necessarily a copy: `searchsorted_f64` and `searchsorted_right_f64` on x86-64, `argmax_f32` and `argmax_f64` on ARM64, and the `fmax_reduce` and `fmin_reduce` pairs on ARM64 are separate designs.
 
-Some kernels serve one operation at several widths without being copies: `compress_f32`, `compress_f64`, `compress_i16` and `compress_u8`, `where_f32` and `where_f64`, `maskfill_f32` and `maskfill_f64`, `sum_f32` and `sum_f64`, `isin_i32` and `isin_i64`. Their assembly differs by more than a width (other block sizes, lookup tables or algorithms), so a change to one is an idea to try on the others, not an edit to copy.
+Some kernels serve one operation at several widths without being copies: `compress_f32`, `compress_f64`, `compress_i16` and `compress_u8`, `where_f32` and `where_f64`, `sum_f32` and `sum_f64`, `isin_i32` and `isin_i64`. Their assembly differs by more than a width (other block sizes, lookup tables or algorithms), so a change to one is an idea to try on the others, not an edit to copy.
 
 A change carried to a sibling is a change like any other: it is kept only if that sibling passes `check` and `compare` reports `significantly faster`, and the attempt is logged in the sibling's `attempts.md`. A sibling that does not gain from it records why.

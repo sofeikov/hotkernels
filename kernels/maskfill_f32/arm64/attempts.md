@@ -34,3 +34,11 @@ All runs on an Apple M1 Pro (macOS, ARM64), NumPy 2.5.5.
 - **compare:** against the blend on `main`: significantly slower, 0.741x [0.739 – 0.743]. half_selected 0.47x (0.55x at 16, 0.39x to 0.41x from 64 to 16,384, 0.50x to 0.54x from 65,536 to 4,194,304, 0.60x at 16,777,216); few_selected 1.16x (0.55x at 16, 1.20x at 64, 1.01x at 256, 1.30x at 4,096, 1.24x at 65,536, 1.50x at 1,048,576).
 - **Kept:** yes, for correctness, although the exemption for a required change asks for "not significantly slower". The maintainer decides on the pull request.
 - **Notes:** the blend stored 16 elements with 4 stores and this makes one for each selected element, so the loss on dense masks is larger than on float64. The 1-minute load average was about 120, so the figures are to be read as ratios.
+
+## 5. Skip steps with nothing selected, and store whole vectors to steps selected throughout
+
+- **Idea:** carried from `maskfill_f64` attempt 21, where it and the reason for it are described.
+- **check:** pass (103,706 cases)
+- **compare:** against the blend on `main`: significantly slower, 0.731x [0.725 – 0.737]. half_selected 0.48x (0.55x at 16, 0.40x to 0.42x from 64 to 4,096, 0.51x at 65,536, 0.52x at 1,048,576); few_selected 1.12x (0.55x at 16, 1.07x at 64, 0.99x at 256, 1.23x at 4,096, 1.17x at 65,536, 1.53x at 1,048,576).
+- **Kept:** yes, although no timed distribution reaches either path; see the sibling's attempt 21. The maintainer decides on the pull request.
+- **Notes:** from Python, `x[mask] = 0.0` against NumPy, this kernel and then `main`: nothing selected 5.9x and 2.7x at 4,096 elements, 2.9x and 1.7x at 1,048,576; everything selected 9.1x and 8.1x, 5.3x and 4.6x; runs of 300 6.1x and 7.1x, 3.8x and 4.0x. The load average was above 300, and about 720 for the comparison.

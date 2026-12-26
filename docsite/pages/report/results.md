@@ -139,7 +139,7 @@ Three choices were made provisionally, each with a recommendation the implementa
 
 | Question | Why it is a question | Current answer |
 |---|---|---|
-| May masked assignment rewrite unselected elements? | On ARM64 it is 1.3x to 2.1x faster on dense masks than storing only what is selected, and another process that shares the array can observe it | No, on either architecture. The ARM64 kernels did until [issue 674](https://github.com/sofeikov/hotkernels/issues/674) |
+| May masked assignment rewrite unselected elements? | On ARM64, with half the elements selected, it is 1.3x to 2.1x faster than storing only those, and another process that shares the array can observe it | No, on either architecture. The ARM64 kernels did until [issue 674](https://github.com/sofeikov/hotkernels/issues/674) |
 | May `clip` read and write the floating-point status register? | Without it the kernel is the compare-and-select loop, which ties the compiler in cache. It is more than "a pure function over its buffers" suggests | Yes, as a stated exception; flags are only ever added |
 | Should float `cumsum` test for overflow once per block instead of four times? | About 12% faster from 256 to 16,384 elements. The proof that infinities land where NumPy has them would no longer hold near the largest finite value | No |
 

@@ -1,5 +1,7 @@
 # maskfill_f64 attempts (arm64)
 
+Siblings: `maskfill_f32`, the same kernel but for the element's size since attempt 19.
+
 All timings were taken with `--unlocked` (the spec was not on `main` yet) while
 other agents were timing other kernels on the same machine, so intervals are
 wider than usual.
@@ -172,11 +174,19 @@ writable everywhere. The blend is not to come back, however much faster it is.
 - **Kept:** yes, for correctness, although the exemption for a required change asks for "not significantly slower". The maintainer decides on the pull request.
 - **Notes:** what is left is half selected, where the blend made 8 stores for 16 elements and this makes 8 stores, 8 loads of positions and the listing. Eight at a time and one in eight were chosen from a rough side-by-side timing outside the judge, since no timed distribution lies between 5% and 50%: six at a time and one in twelve were level at 5% selected and up to 5% slower from 7% to 9%. The 1-minute load average was about 120 for attempts 19 and 20, so the figures are to be read as ratios.
 
+## 21. Skip steps with nothing selected, and store whole vectors to steps selected throughout
+
+- **Idea:** give masks that are all False, all True or made of long runs back what the blend had for them. After eight steps of 64 in a row with nothing selected, or at once when the first has nothing, a short loop looks for the next step that has something. In list mode a step with all 64 selected is stored with `stp q, q` and not listed. Each element still has one store.
+- **check:** pass (103,706 cases)
+- **compare:** against the blend on `main`: significantly slower, 0.889x [0.878 – 0.901]. half_selected 0.76x (0.72x at 16, 0.59x at 64, 0.66x at 256, 0.73x at 4,096, 0.76x at 65,536, 0.80x at 1,048,576); few_selected 1.04x (0.72x at 16, 1.21x at 64, 0.97x at 256, 1.03x at 4,096, 1.23x at 1,048,576).
+- **Kept:** yes, although no timed distribution reaches either path, so the judge cannot say what they gain. Without them attempt 20 was slower than NumPy on a mask that selects nothing, which no installed call may be ([delivery-design.md](../../../docs/delivery-design.md), criterion 5), and slower than `main` on that mask and on a full one. They restore what the replaced kernel did and are not tuned further. The maintainer decides on the pull request.
+- **Notes:** from Python, `x[mask] = 0.0` against NumPy, this kernel and then `main`: nothing selected 5.9x and 2.7x at 4,096 elements, 2.9x and 1.7x at 1,048,576; everything selected 5.6x and 4.8x, 2.9x and 2.6x; runs of 300 4.6x and 4.3x, 3.0x and 2.5x. The machine was very busy (load average above 300, and about 730 for the comparison), so all figures are to be read as ratios. The counting copy of attempt 19 again showed one store for each selected element and none for any other, in about 40,000 cases that include all-False and all-True masks and long runs.
+
 ## Not tried, and why
 
 - **Wider or fewer stores in the blend.** The blend is at the core's limit of about three memory operations per cycle (attempt 6); NEON has no store wider than 16 bytes, and attempt 4 showed loop overhead is not the limit.
 - **Testing blocks at a finer grain than 16 elements** (four stores per block chosen per 4 elements): about 40 instructions per block, no faster than the blend.
-- **Whole vectors for a block that is selected throughout,** and a branch past a block with nothing selected: a mask of large connected regions would gain, and no timed distribution holds one, so `spec.py` needs that case first.
+- **Tuning for masks of connected regions,** beyond what attempt 21 does to stay ahead of NumPy: no timed distribution holds such a mask, so `spec.py` needs that case first.
 
 ## Result before attempt 18
 

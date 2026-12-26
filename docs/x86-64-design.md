@@ -241,7 +241,7 @@ The judge's design holds: it builds and tests whichever kernel directory matches
 | Wheels | cibuildwheel, macOS ARM64 | Also Linux x86-64. The compiler inside the build image has to be the one the judge timed with, or the C kernels in the wheel are not the ones that were judged |
 | CI | `judge selftest --no-speed` and `delivery check` on a macOS runner | The same two on a Linux x86-64 runner |
 | Which kernels are installed | One list | One per architecture, from the verdicts. The table `kernels.json` is already generated per build |
-| Binding constraints | The table "What a caller must know" in kernel-findings.md | A column per architecture. The `clip` status-register constraint may be ARM64 only; the `maskfill` rewrite is ([issue 70](https://github.com/sofeikov/hotkernels/issues/70)) |
+| Binding constraints | The table "What a caller must know" in kernel-findings.md | A column per architecture. The `clip` status-register constraint may be ARM64 only; the `maskfill` rewrite was ([issue 70](https://github.com/sofeikov/hotkernels/issues/70)), until [issue 674](https://github.com/sofeikov/hotkernels/issues/674) ended it |
 | `uv run delivery time` | One results file per machine | Unchanged. The timing thread is pinned as in the judge |
 
 `uv run delivery check` must pass on x86-64 before anything is installed there, as on ARM64.
