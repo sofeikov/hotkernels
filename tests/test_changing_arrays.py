@@ -18,8 +18,8 @@ import pytest
 SCRIPT_TIMEOUT_S = 120
 
 # Memory whose second half is read-only holds arrays that cross from one to
-# the other: of every length below 100 with the crossing at each place, for the
-# paths of short arrays and of leftovers, and long ones. The mask selects
+# the other: of every length below 100 with the crossing at up to 16 places, for
+# the paths of short arrays and of leftovers, and long ones. The mask selects
 # elements of the first half only, so NumPy writes nothing in the second. A
 # kernel that stores an unselected element back dies of it.
 MASKED_FILL = """
@@ -72,11 +72,13 @@ FILL_ONCE = """
     child = os.fork()
     if child == 0:
         element = memoryview(memory).cast("{code}")
-        answers = 0
+        answers, end = 0, time.monotonic() + 60  # ends by itself if the parent fails
         while (now := element[PLACE]) != STOP:
             if now == FILLED:
                 element[PLACE] = ANSWER
                 answers += 1
+            elif time.monotonic() > end:
+                break
         count[:8] = answers.to_bytes(8, "little")
         os._exit(0)
 
@@ -160,10 +162,12 @@ INTERP_TWO_POINTS = """
     assert largest < 100.0, largest
 """
 
-# The handler of a floating-point error changes the queries, or a table, while
-# np.interp converts its float32 arguments. NumPy converts fp, then xp, then x,
-# so a change made while fp is converted reaches the other two. `kernel` says
-# whether the changed call is one the kernel takes.
+# The handler of a floating-point error changes an argument while np.interp
+# converts another one, the first of `converted`, which holds a signalling NaN.
+# NumPy converts fp, then xp, then x. A change reaches an argument that is not
+# converted yet. Of one that is, NumPy uses only the memory and the number of
+# elements, so a new type or shape makes no difference. `kernel` says whether
+# the changed call is one the kernel takes.
 INTERP_HANDLER = """
     import warnings
     import numpy as np
@@ -180,41 +184,68 @@ INTERP_HANDLER = """
             arrays[name] = arrays[name].astype(np.float32)
         for name in integers:
             arrays[name] = arrays[name].astype(np.int64)
-        arrays["fp"].view(np.uint32)[5] = 0x7F800001         # a signalling NaN
-        np.seterrcall(lambda kind, flag: change(arrays))
+        arrays[converted[0]].view(np.uint32)[5] = 0x7F800001     # a signalling NaN
+        handled = []
+
+        def handler(kind, flag):
+            handled.append(kind)
+            change(arrays, len(handled))
+        np.seterrcall(handler)
         with np.errstate(invalid="call"):
             try:
-                return np.interp(**arrays)
-            except ValueError as error:
-                return str(error)
+                result = np.interp(**arrays)
+            except (ValueError, KeyboardInterrupt) as error:
+                result = repr(error)
+        return result, len(handled)
 
     def retype(name, dtype):
-        def change(arrays):
+        def change(arrays, count):
             arrays[name].dtype = dtype
         return change
 
-    def points_with_nan(arrays):
+    def fold(name):
+        def change(arrays, count):
+            arrays[name].shape = (2, 5)
+        return change
+
+    def points_with_nan(arrays, count):
         arrays["xp"].dtype = np.float64
         arrays["xp"][:] = np.arange(10.0)
         arrays["xp"][3] = np.nan
 
+    def nan_and_add(arrays, count):
+        arrays["xp"][3] = np.nan
+        arrays["fp"] += 1
+
+    def interrupt_once(arrays, count):
+        if count == 1:
+            raise KeyboardInterrupt
+
     changes = {{
-        "shrink_x": (True, lambda a: a["x"].resize(16, refcheck=False), ["fp"]),
-        "fold_x": (True, lambda a: a["x"].resize((4, 4), refcheck=False), ["fp"]),
-        "shrink_xp": (False, lambda a: a["xp"].resize(3, refcheck=False), ["fp"]),
-        "fold_xp": (False, lambda a: a["xp"].resize((2, 5), refcheck=False), ["fp"]),
+        "shrink_x": (True, lambda a, count: a["x"].resize(16, refcheck=False), ["fp"]),
+        "fold_x": (True, lambda a, count: a["x"].resize((4, 4), refcheck=False), ["fp"]),
+        "shrink_xp": (False, lambda a, count: a["xp"].resize(3, refcheck=False), ["fp"]),
+        "fold_xp": (False, fold("xp"), ["fp"]),
         "retype_x": (True, retype("x", np.int64), ["fp"]),
-        "shrink_float32_x": (True, lambda a: a["x"].resize(16, refcheck=False), ["fp", "x"]),
-        "double_float32_xp": (True, lambda a: np.multiply(a["xp"], 2, out=a["xp"]), ["fp", "xp"]),
+        "shrink_float32_x": (True, lambda a, count: a["x"].resize(16, refcheck=False), ["fp", "x"]),
+        "double_float32_xp": (True, lambda a, count: np.multiply(a["xp"], 2, out=a["xp"]), ["fp", "xp"]),
         "nan_in_int64_xp": (False, points_with_nan, ["fp"], ["xp"]),
+        "fold_converted_xp": (True, fold("xp"), ["x"]),
+        "fold_converted_fp": (True, fold("fp"), ["xp"]),
+        "retype_converted_xp": (True, retype("xp", np.int64), ["x"]),
+        "retype_converted_fp": (True, retype("fp", np.int64), ["xp"]),
+        "swap_converted_fp": (True, retype("fp", ">f8"), ["x"]),
+        "nan_in_xp_and_add": (False, nan_and_add, ["x"]),
+        "interrupt_once": (False, interrupt_once, ["fp"]),
     }}
     kernel, *arguments = changes["{change}"]
-    with_kernels = call(*arguments)
+    with_kernels, calls = call(*arguments)
     taken = sum(row.calls for row in hotkernels.report().kernels if row.name == "interp_f64")
     hotkernels.uninstall()
-    alone = call(*arguments)
+    alone, calls_alone = call(*arguments)
     assert type(with_kernels) is type(alone), (with_kernels, alone)
     np.testing.assert_array_equal(with_kernels, alone)
+    assert calls == calls_alone, (calls, calls_alone)
     assert (taken > 0) == kernel, taken
 """
 
@@ -247,6 +278,41 @@ HISTOGRAM_HANDLER = """
     hotkernels.uninstall()
     alone = call()
     assert alone[2] > 0, "the handler never ran"
+    for ours, theirs in zip(with_kernels, alone):
+        np.testing.assert_array_equal(ours, theirs)
+    assert taken == 1, taken
+"""
+
+# A profiler gives the array another type while np.histogram looks for its
+# minimum. A signal handler or another thread can do so too. NumPy takes the
+# minimum, the maximum and the counts from the view it made before.
+HISTOGRAM_RANGE = """
+    import sys, warnings
+    import numpy as np
+    import hotkernels
+
+    warnings.simplefilter("ignore")              # NumPy 2.5 deprecates setting a dtype
+    hotkernels.install()
+
+    def call():
+        a = np.random.default_rng(1).normal(size=100_000)
+        seen = []
+
+        def retype(frame, event, arg):
+            if not seen and frame.f_code.co_name == "_amin":
+                seen.append(event)
+                a.dtype = np.int8
+        sys.setprofile(retype)
+        try:
+            return *np.histogram(a), len(seen)
+        finally:
+            sys.setprofile(None)
+
+    with_kernels = call()
+    taken = sum(row.calls for row in hotkernels.report().kernels if row.name == "histogram_f64")
+    hotkernels.uninstall()
+    alone = call()
+    assert with_kernels[2] == alone[2] == 1, "the profiler never saw the minimum"
     for ours, theirs in zip(with_kernels, alone):
         np.testing.assert_array_equal(ours, theirs)
     assert taken == 1, taken
@@ -291,12 +357,15 @@ def test_interp_of_points_another_thread_moves(nans: bool) -> None:
 
 
 @pytest.mark.parametrize("change", ["shrink_x", "fold_x", "shrink_xp", "fold_xp", "retype_x", "shrink_float32_x",
-                                    "double_float32_xp", "nan_in_int64_xp"])
+                                    "double_float32_xp", "nan_in_int64_xp", "fold_converted_xp", "fold_converted_fp",
+                                    "retype_converted_xp", "retype_converted_fp", "swap_converted_fp",
+                                    "nan_in_xp_and_add", "interrupt_once"])
 def test_interp_whose_error_handler_changes_an_argument(change: str) -> None:
-    """`np.interp` gives NumPy's result when converting `fp` runs Python code that changes another argument."""
+    """`np.interp` gives NumPy's result when converting an argument runs Python code that changes another, or raises."""
     _run(INTERP_HANDLER, change=change)
 
 
-def test_histogram_whose_error_handler_changes_the_type() -> None:
-    """`np.histogram` counts the array it was given when working out the edges changes its type."""
-    _run(HISTOGRAM_HANDLER)
+@pytest.mark.parametrize("script", [HISTOGRAM_HANDLER, HISTOGRAM_RANGE], ids=["edges", "minimum"])
+def test_histogram_of_an_array_given_another_type(script: str) -> None:
+    """`np.histogram` counts the array it was given when its type changes while the edges or the range are found."""
+    _run(script)

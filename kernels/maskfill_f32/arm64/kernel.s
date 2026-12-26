@@ -9,12 +9,14 @@
 // stored whole. maskfill_f64 is the same kernel for the other size.
 //
 // The mask is packed to one bit per element, 64 at a time, and the stores are
-// made in one of three ways. None has a branch per element, and the choice
-// between them affects the speed alone.
+// made in one of three ways. None has a branch that depends on one element, and
+// the choice between them affects the speed alone.
 //
 // Few (Lfew): at most TAKE of the 64 are selected. Their positions are taken
 // from the bits one after another, always TAKE times. When no bit is left the
-// store goes to a slot on the stack.
+// store goes to a slot on the stack. After EMPTY steps in a row with nothing
+// selected, or when nothing is in the first, Lempty looks for the next step
+// that has something, which costs less.
 //
 // List (Llist): more are selected, and at least LIST_MIN_N elements are left.
 // The positions in a block of elements are listed first, and then stored to one
@@ -25,7 +27,8 @@
 // says. The list is on the stack. It holds BLOCK elements' positions, counted
 // from the block's first element, and those of a leftover of up to 63. The first
 // block after Lfew is FIRST steps of 64. When fewer than one element in SHARE of
-// a block is selected, Lfew goes on.
+// a block is selected, Lfew goes on. A step with all 64 selected is not listed but
+// stored to at once in whole vectors (Lfull).
 //
 // One store per element (Lone), for fewer elements than that and for n below 64:
 // a selected element's store goes to the element, any other's to the slot.
@@ -37,6 +40,8 @@
 .set TAKE, 8
 .set BLOCK, 1024                 // elements listed before they are stored to
 .set FIRST, 4
+.set EMPTY_SHIFT, 3           // log2 of EMPTY
+.set EMPTY, 1 << EMPTY_SHIFT
 .set SHARE, 8
 .set LIST_MIN_N, 256
 .set LIST_BYTES, 2 * (BLOCK + 64)
@@ -414,12 +419,12 @@ _maskfill_f32:
     add     x9, x3, #4096           // Lbits: Lpack is 256 rows of 16 bytes
     ldr     q16, [x9]
 
-Lfew_start:                         // x2 elements left, at least 1
+Lfew_start:                         // x2 elements left, at least 64
     add     x15, sp, #SLOT
     sub     x15, x15, #(64 << SHIFT)
     mov     x14, #(1 << 63)
-    subs    x2, x2, #64
-    b.lo    Lfew_last
+    mov     w13, #(EMPTY - 1)       // steps in a row with nothing selected
+    sub     x2, x2, #64
 Lfew:                               // x2 = elements left, less 64
     BITS
     cnt     v1.8b, v0.8b
@@ -427,8 +432,10 @@ Lfew:                               // x2 = elements left, less 64
     fmov    w8, s1
     cmp     w8, #TAKE
     b.hi    Lmany
+    cmp     w8, #0
+    csinc   w13, wzr, w13, ne
+    tbnz    w13, #EMPTY_SHIFT, Lempty
     rbit    x7, x7
-    cmp     x7, #0
     .rept TAKE
     TAKE1
     .endr
@@ -436,6 +443,21 @@ Lfew:                               // x2 = elements left, less 64
     add     x0, x0, #(64 << SHIFT)
     subs    x2, x2, #64
     b.hs    Lfew
+    b       Lfew_last
+Lempty:                             // skip these 64 and all that are like them
+    add     x1, x1, #64
+    add     x0, x0, #(64 << SHIFT)
+    subs    x2, x2, #64
+    b.lo    Lfew_last
+    ldp     q0, q1, [x1]
+    ldp     q2, q3, [x1, #32]
+    orr     v0.16b, v0.16b, v1.16b
+    orr     v2.16b, v2.16b, v3.16b
+    orr     v0.16b, v0.16b, v2.16b
+    umaxp   v0.16b, v0.16b, v0.16b
+    fmov    x8, d0
+    cbz     x8, Lempty
+    b       Lfew
 Lfew_last:
     adds    x2, x2, #64
     b.eq    Ldone
@@ -471,6 +493,8 @@ Llist:
     ldp     q22, q23, [x9, #16]     // Lfirst
     ldp     q24, q25, [x9, #48]
     movi    v18.8h, #32
+    movi    v26.8h, #64
+    dup     v31.4s, v31.s[0]
     mov     x17, #0x0101010101010101
     mov     x12, #FIRST
     // x12 steps of 64 in a block at most; x6 elements not listed yet, x11 steps
@@ -478,6 +502,7 @@ Llist:
     // of the next four rows
 Lblock:
     mov     x5, sp
+    mov     x14, #0                 // twice the elements stored to without a list
     mov     v17.16b, v22.16b
     mov     v19.16b, v23.16b
     mov     v20.16b, v24.16b
@@ -490,9 +515,12 @@ Lblock:
 Lstep:
     BITS
     add     x1, x1, #64
+    cmn     x7, #1
+    b.eq    Lfull
     LIST
     subs    x11, x11, #1
     b.ne    Lstep
+Lstep_done:
     sub     x12, x6, #1
     cmp     x12, #63
     b.hs    Lstore                  // nothing left, or another block
@@ -515,11 +543,28 @@ Lstep:
     LIST
     mov     x6, #0
 
+    b       Lstore
+Lfull:                              // all 64 are selected: whole vectors
+    sub     x9, x13, x11, lsl #6    // position of the first of the 64
+    add     x9, x0, x9, lsl #SHIFT
+    .rept 2 << SHIFT
+    stp     q31, q31, [x9], #32
+    .endr
+    add     x14, x14, #128
+    add     v17.8h, v17.8h, v26.8h
+    add     v19.8h, v19.8h, v26.8h
+    add     v20.8h, v20.8h, v26.8h
+    add     v21.8h, v21.8h, v26.8h
+    subs    x11, x11, #1
+    b.ne    Lstep
+    b       Lstep_done
+
 Lstore:                             // to the elements listed from sp to x5
     mov     x4, sp
     sub     x7, x5, x4              // twice their number
     mov     x9, #(SHARE / 2)
-    mul     x9, x7, x9
+    add     x10, x7, x14
+    mul     x9, x10, x9
     cmp     x9, x13
     cset    w2, hs                  // 1: go on with lists after this block
     add     x3, x0, x13, lsl #SHIFT // the next block of x
