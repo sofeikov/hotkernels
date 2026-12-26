@@ -663,6 +663,341 @@ op_output_kind(const TapeOp *op)
     }
 }
 
+static int
+same_shape(const BufSpec *a, const BufSpec *b)
+{
+    return a->ndim == b->ndim && memcmp(a->dims, b->dims, (size_t)a->ndim * sizeof(npy_intp)) == 0;
+}
+
+/* 1 if `in` broadcasts to the shape of `out` without changing that shape. */
+static int
+broadcasts_to(const BufSpec *in, const BufSpec *out)
+{
+    int shift = out->ndim - in->ndim;
+    for (int d = 0; d < in->ndim; d++) {
+        if (in->dims[d] == 1) {
+            continue;
+        }
+        if (d + shift < 0 || in->dims[d] != out->dims[d + shift]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int
+is_index_buf(const BufSpec *b)
+{
+    return b->typenum == NPY_INT32 || b->typenum == NPY_INT64;
+}
+
+/* 1 if `b` holds at least `n` contiguous elements of `typenum`, all of them always valid. */
+static int
+holds_row(const BufSpec *b, int typenum, npy_intp n)
+{
+    return b->typenum == typenum && b->len_dyn_idx < 0 && n >= 0 && b->nelems >= n && buf_is_c_contiguous(b);
+}
+
+/* 1 if element `row * k + m` is inside a buffer of `nelems` elements for each row below `n`. */
+static int
+affine_rows_inside(npy_intp n, npy_intp k, npy_intp m, npy_intp nelems)
+{
+    npy_intp last;
+    return n >= 0 && k >= 0 && m >= 0 && !__builtin_mul_overflow(n > 0 ? n - 1 : 0, k, &last) &&
+           !__builtin_add_overflow(last, m, &last) && last < nelems;
+}
+
+/* Check input `j` of an elementwise operation that writes `out`: a scalar (buffer id -1), or a
+ * buffer of the type the loop reads that broadcasts to the output. */
+static int
+elementwise_input_is_sound(const Tape *t, const TapeOp *op, int j, int typenum, const BufSpec *out)
+{
+    if (op->in_bufs[j] < 0) {
+        return 1;
+    }
+    const BufSpec *in = &t->bufs[op->in_bufs[j]];
+    return in->typenum == typenum && in->len_dyn_idx == out->len_dyn_idx && broadcasts_to(in, out);
+}
+
+static int
+reduce_is_sound(const Tape *t, const TapeOp *op, const BufSpec *in, const BufSpec *out)
+{
+    if (in->typenum != op->in_typenums[0]) {
+        return 0;
+    }
+    if (out == NULL) {
+        return in->len_dyn_idx < 0 || op->fast_kind == FAST_RED_DYN_ALL;
+    }
+    if (in->len_dyn_idx >= 0 || out->len_dyn_idx >= 0 || out->typenum != op->out_typenum) {
+        return 0;
+    }
+    if (op->in_bufs[1] >= 0) {
+        const BufSpec *where = &t->bufs[op->in_bufs[1]];
+        if (where->typenum != NPY_BOOL || where->len_dyn_idx >= 0 || !broadcasts_to(where, in)) {
+            return 0;
+        }
+    }
+    switch (op->fast_kind) {
+    case FAST_RED_SUM_AXIS0_F64:
+        return out->nelems == op->k;
+    case FAST_RED_SUM_AXIS1_F64:
+    case FAST_RED_MAX_AXIS1_F64:
+        return out->nelems == op->n;
+    case FAST_RED_LAST:
+        return op->m > 0 && out->nelems == in->nelems / op->m;
+    default:
+        break;
+    }
+    /* The output keeps the axes that the mask `n` does not name (all of them with keepdims). */
+    int od = 0;
+    for (int d = 0; d < in->ndim; d++) {
+        int reduced = (int)((op->n >> d) & 1);
+        if (reduced && !((int)op->k & RED_FLAG_KEEPDIMS)) {
+            continue;
+        }
+        if (od >= out->ndim || out->dims[od] != (reduced ? 1 : in->dims[d])) {
+            return 0;
+        }
+        od++;
+    }
+    return od == out->ndim;
+}
+
+static int
+argmin_is_sound(const TapeOp *op, const BufSpec *in, const BufSpec *out)
+{
+    if (in->len_dyn_idx >= 0 || in->typenum != op->in_typenums[0]) {
+        return 0;
+    }
+    if (out == NULL) {
+        return 1;
+    }
+    if (out->typenum != NPY_INT64 || out->len_dyn_idx >= 0) {
+        return 0;
+    }
+    if (op->n < 0) {
+        return out->nelems == 1;
+    }
+    if (op->n >= in->ndim) {
+        return 0;
+    }
+    int od = 0;
+    for (int d = 0; d < in->ndim; d++) {
+        if (d == op->n) {
+            od += (out->ndim == in->ndim);
+        } else if (od >= out->ndim || out->dims[od++] != in->dims[d]) {
+            return 0;
+        }
+    }
+    return od == out->ndim;
+}
+
+static int
+matmul_is_sound(const TapeOp *op, const BufSpec *a, const BufSpec *b, const BufSpec *c)
+{
+    if (op->fast_kind != FAST_GENERIC) {
+        return a->len_dyn_idx < 0 && b->len_dyn_idx < 0 && c->len_dyn_idx < 0;
+    }
+    int nd = c->ndim;
+    if (nd < 2 || a->ndim != nd || b->ndim != nd ||
+        a->typenum != op->in_typenums[0] || b->typenum != op->in_typenums[1] || c->typenum != op->out_typenum) {
+        return 0;
+    }
+    for (int d = 0; d < nd - 2; d++) {
+        if (a->dims[d] != c->dims[d] || b->dims[d] != c->dims[d]) {
+            return 0;
+        }
+    }
+    return a->dims[nd - 2] == c->dims[nd - 2] && a->dims[nd - 1] == b->dims[nd - 2] &&
+           b->dims[nd - 1] == c->dims[nd - 1];
+}
+
+static int
+take_is_sound(const TapeOp *op, const BufSpec *src, const BufSpec *idx, const BufSpec *out)
+{
+    if (op->m < 0 || op->m >= src->ndim || src->typenum != out->typenum || !is_index_buf(idx) ||
+        src->len_dyn_idx >= 0 || idx->len_dyn_idx >= 0 || out->len_dyn_idx >= 0 || !buf_is_c_contiguous(out)) {
+        return 0;
+    }
+    npy_intp n = idx->nelems;
+    for (int d = 0; d < src->ndim; d++) {
+        if (d != op->m && __builtin_mul_overflow(n, src->dims[d], &n)) {
+            return 0;
+        }
+    }
+    return out->nelems == n;
+}
+
+static int
+gather_is_sound(const Tape *t, const TapeOp *op, const BufSpec *src, const BufSpec *out)
+{
+    if (src->ndim != 2 || out->ndim != 1 || src->typenum != out->typenum || !buf_is_c_contiguous(out) ||
+        src->len_dyn_idx >= 0 || out->len_dyn_idx >= 0) {
+        return 0;
+    }
+    for (int j = 1; j <= 2; j++) {
+        if (op->in_bufs[j] < 0) {
+            continue;
+        }
+        const BufSpec *idx = &t->bufs[op->in_bufs[j]];
+        if (idx->ndim != 1 || !is_index_buf(idx) || idx->len_dyn_idx >= 0 || idx->dims[0] != out->nelems) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int
+scatter_is_sound(const Tape *t, const TapeOp *op, const BufSpec *idx, const BufSpec *dst)
+{
+    if (dst->len_dyn_idx >= 0 || idx->len_dyn_idx >= 0) {
+        return 0;
+    }
+    if (op->subop == SCATTER_ADD_2D_ARANGE) {
+        npy_intp total;
+        return op->in_scalar0 < 0 && op->n >= 0 && op->k >= 0 && !__builtin_mul_overflow(op->n, op->k, &total) &&
+               holds_row(dst, NPY_DOUBLE, total) && holds_row(idx, NPY_INT64, op->n);
+    }
+    if (dst->ndim < 1 || idx->ndim != 1 || !is_index_buf(idx)) {
+        return 0;
+    }
+    if (op->in_bufs[1] < 0) {
+        return 1;
+    }
+    const BufSpec *val = &t->bufs[op->in_bufs[1]];
+    BufSpec target = *dst;
+    target.dims[0] = idx->dims[0];
+    return val->typenum == dst->typenum && val->len_dyn_idx < 0 && broadcasts_to(val, &target);
+}
+
+/* Paired row and column indices, and an optional value for each pair, of OP_SCATTER_2D and
+ * OP_BM_SCATTER_2D. The kernels compare the active lengths on every call. */
+static int
+scatter_2d_is_sound(const Tape *t, int rows, int cols, int vals, const BufSpec *dst)
+{
+    if (rows < 0 || cols < 0 || !is_index_buf(&t->bufs[rows]) || !is_index_buf(&t->bufs[cols]) ||
+        dst->len_dyn_idx >= 0) {
+        return 0;
+    }
+    return vals < 0 || t->bufs[vals].typenum == dst->typenum;
+}
+
+static int
+mask_assign_is_sound(const TapeOp *op, const BufSpec *mask, const BufSpec *dst)
+{
+    if (op->subop == MASK_ZERO_LE) {
+        return op->in_scalar0 < 0 && op->in_scalar1 < 0 && holds_row(dst, NPY_DOUBLE, op->n) &&
+               holds_row(mask, NPY_DOUBLE, op->n);
+    }
+    if (mask->typenum != NPY_BOOL || mask->len_dyn_idx != dst->len_dyn_idx || mask->ndim > dst->ndim) {
+        return 0;
+    }
+    if (op->subop == MASK_UFUNC && (op->in_typenums[0] != dst->typenum || op->out_typenum != dst->typenum)) {
+        return 0;
+    }
+    /* A mask covers the leading axes of the array. */
+    for (int d = 0; d < mask->ndim; d++) {
+        if (mask->dims[d] != dst->dims[d]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int
+elem_index_is_sound(const Tape *t, const TapeOp *op, const BufSpec *b)
+{
+    if (b->len_dyn_idx >= 0 || op->idx_ndim != b->ndim) {
+        return 0;
+    }
+    for (int d = 0; d < op->idx_ndim; d++) {
+        for (int k = 0; k < op->idx_nterms[d]; k++) {
+            if (op->idx_slots[d][k] < 0 || op->idx_slots[d][k] >= t->n_dyn_ints) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int
+elem_op_is_sound(const Tape *t, const TapeOp *op, const BufSpec *b)
+{
+    switch (op->fast_kind) {
+    case FAST_SET_ELEM_STATIC:
+        return b->len_dyn_idx < 0 && op->m >= 0 && op->m < b->nelems && (op->m == 0 || buf_is_c_contiguous(b));
+    case FAST_SET_ELEM_1D_AFFINE:
+    case FAST_SET_ELEM_ADD_1D_AFFINE:
+        /* These two write the constant c0 to a float64 row. */
+        if (op->in_scalar0 >= 0 || b->typenum != NPY_DOUBLE) {
+            return 0;
+        }
+        break;
+    case FAST_GET_ELEM_1D_AFFINE:
+        break;
+    default:
+        return elem_index_is_sound(t, op, b);
+    }
+    return op->dyn_idx >= 0 && op->dyn_idx < t->n_dyn_ints && b->len_dyn_idx < 0 && buf_is_c_contiguous(b) &&
+           affine_rows_inside(op->n, op->k, op->m, b->nelems);
+}
+
+static int
+fused_row_is_sound(const Tape *t, const TapeOp *op, int typenum, int max_vecs, int max_scalars)
+{
+    if (op->n < 0 || op->n_vecs < 1 || op->n_vecs > max_vecs || op->n_scalars < 0 || op->n_scalars > max_scalars) {
+        return 0;
+    }
+    for (int j = 0; j < op->n_vecs; j++) {
+        if (op->in_bufs[j] < 0 || !holds_row(&t->bufs[op->in_bufs[j]], typenum, op->n)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 1 if a fused program that works in `typenum` may take buffer `id` as an operand. The program
+ * compares shapes and strides on every call, but it is not told the element types. */
+static int
+fused_operand_is_sound(const Tape *t, int id, int typenum)
+{
+    if (id < 0 || id >= t->n_bufs) {
+        return 0;
+    }
+    const BufSpec *b = &t->bufs[id];
+    return b->kind != BUF_UNUSED && b->kind != BUF_BITMASK && b->len_dyn_idx < 0 && b->typenum == typenum;
+}
+
+static int
+fused_program_is_sound(const Tape *t, const TapeOp *op, const BufSpec *out)
+{
+    const FusedProgSpec *fp = &t->fused_progs[op->fused_prog_idx];
+    if (out->len_dyn_idx >= 0 || (out->typenum != NPY_DOUBLE && out->typenum != NPY_FLOAT)) {
+        return 0;
+    }
+    for (int j = 0; j < fp->n_arrays; j++) {
+        if (!fused_operand_is_sound(t, fp->array_bufs[j], out->typenum)) {
+            return 0;
+        }
+    }
+    for (int j = 0; j < fp->n_scalars; j++) {
+        int slot = fp->scalar_slots[j];
+        switch (fp->scalar_kinds[j]) {
+        case FUSED_SCALAR_CONST:
+            break;
+        case FUSED_SCALAR_SLOT:
+            if (slot < 0 || slot >= t->n_scalars) return 0;
+            break;
+        case FUSED_SCALAR_ARRAY:
+            if (!fused_operand_is_sound(t, slot, out->typenum)) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* 1 if the tape may write to `b`: an input array is written through the copy that makes a call
  * transactional, and only an input marked as mutated has one. */
 static int
@@ -670,6 +1005,40 @@ buf_is_writable(const Tape *t, const BufSpec *b)
 {
     const BufSpec *root = &t->bufs[b->root];
     return root->kind != BUF_INPUT || root->mutated;
+}
+
+static int
+scalar_loop_is_sound(const Tape *t, const TapeOp *op)
+{
+    const FlapProgram *p = &t->flaps[op->flap_index];
+    for (int r = 0; r < p->n_regs; r++) {
+        if (p->reg_slots[r] >= t->n_scalars) {
+            return 0;
+        }
+    }
+    for (int s = 0; s < p->n_steps; s++) {
+        const FlapStep *st = &p->steps[s];
+        if (st->src0_reg >= p->n_regs || st->src1_reg >= p->n_regs) {
+            return 0;
+        }
+        if (st->kind != FLAP_STORE && (st->dst_reg < 0 || st->dst_reg >= p->n_regs)) {
+            return 0;
+        }
+        if (st->kind != FLAP_LOAD && st->kind != FLAP_STORE) {
+            continue;
+        }
+        const BufSpec *b = &t->bufs[st->buf_id];
+        if (b->kind == BUF_UNUSED || b->kind == BUF_BITMASK || b->typenum != NPY_DOUBLE || b->len_dyn_idx >= 0 ||
+            (st->kind == FLAP_STORE && !buf_is_writable(t, b))) {
+            return 0;
+        }
+        for (int k = 0; k < st->nterms; k++) {
+            if (st->term_slots[k] < 0 || st->term_slots[k] >= t->n_dyn_ints) {
+                return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 /* Check the parts of `op` that its opcode does not decide, and note what kind of slot it writes. */
@@ -704,6 +1073,145 @@ op_slots_are_sound(const Tape *t, TapeOp *op)
     const BufSpec *b = &t->bufs[op->out_buf];
     return b->kind != BUF_UNUSED && (b->kind == BUF_BITMASK) == ((bitmasks & OUT_IS_BITMASK) != 0) &&
            buf_is_writable(t, b);
+}
+
+/* 1 if `op`, at position `pc`, stays inside its buffers and reads them in their own type. */
+static int
+op_is_sound(const Tape *t, TapeOp *op, int pc)
+{
+    if (!op_slots_are_sound(t, op)) {
+        return 0;
+    }
+    const BufSpec *in[MAX_FUSED_VECS];
+    for (int j = 0; j < MAX_FUSED_VECS; j++) {
+        in[j] = op->in_bufs[j] >= 0 ? &t->bufs[op->in_bufs[j]] : NULL;
+    }
+    const BufSpec *out = op->writes_buf ? &t->bufs[op->out_buf] : NULL;
+    npy_intp total;
+
+    switch (op->opcode) {
+    case OP_MATMUL:
+        return in[0] != NULL && in[1] != NULL && matmul_is_sound(op, in[0], in[1], out);
+    case OP_UFUNC_UNARY:
+    case OP_UFUNC_BINARY:
+    case OP_UFUNC_TERNARY: {
+        if (op->fast_kind == FAST_CLIP_INPLACE_F64) {
+            return holds_row(out, NPY_DOUBLE, op->n) && op->in_scalar0 < 0 && op->in_scalar1 < 0;
+        }
+        int nin = op->opcode == OP_UFUNC_UNARY ? 1 : (op->opcode == OP_UFUNC_BINARY ? 2 : 3);
+        if (nin == 1 && in[0] == NULL) {
+            return 0;
+        }
+        for (int j = 0; j < nin; j++) {
+            if (!elementwise_input_is_sound(t, op, j, op->in_typenums[j], out)) {
+                return 0;
+            }
+        }
+        return out->typenum == op->out_typenum;
+    }
+    case OP_WHERE:
+        return in[0] != NULL && out->typenum == op->out_typenum &&
+               elementwise_input_is_sound(t, op, 0, NPY_BOOL, out) &&
+               elementwise_input_is_sound(t, op, 1, op->out_typenum, out) &&
+               elementwise_input_is_sound(t, op, 2, op->out_typenum, out);
+    case OP_UFUNC_SCALAR:
+        return op->subop == 1 || op->subop == 2;
+    case OP_REDUCE:
+        return reduce_is_sound(t, op, in[0], out);
+    case OP_ARGMIN:
+        return argmin_is_sound(op, in[0], out);
+    case OP_COPY:
+        return in[0]->typenum == out->typenum && in[0]->len_dyn_idx == out->len_dyn_idx &&
+               (op->fast_kind != FAST_GENERIC || broadcasts_to(in[0], out));
+    case OP_CAST:
+        return in[0] != NULL && in[0]->typenum == op->in_typenums[0] && out->typenum == op->out_typenum &&
+               in[0]->len_dyn_idx == out->len_dyn_idx && in[0]->nelems == out->nelems &&
+               (buf_is_c_contiguous(out) || same_shape(in[0], out));
+    case OP_CONST_BYTES:
+        return op->const_bytes != NULL && out->len_dyn_idx < 0 &&
+               PyBytes_GET_SIZE(op->const_bytes) == (Py_ssize_t)(out->nelems * dtype_itemsize(out->typenum));
+    case OP_BUF_TO_SCALAR:
+        return in[0] != NULL && in[0]->nelems >= 1 && in[0]->len_dyn_idx < 0;
+    case OP_GET_ELEM:
+        return elem_op_is_sound(t, op, in[0]);
+    case OP_SET_ELEM:
+        return elem_op_is_sound(t, op, out);
+    case OP_TAKE_AXIS:
+        return in[0] != NULL && in[1] != NULL && take_is_sound(op, in[0], in[1], out);
+    case OP_GATHER_2D:
+        return gather_is_sound(t, op, in[0], out);
+    case OP_SCATTER:
+        return in[0] != NULL && scatter_is_sound(t, op, in[0], out);
+    case OP_SCATTER_2D:
+        return scatter_2d_is_sound(t, op->in_bufs[0], op->in_bufs[1], op->in_bufs[2], out);
+    case OP_BM_SCATTER_2D:
+        return scatter_2d_is_sound(t, op->in_bufs[1], op->in_bufs[2], op->in_bufs[3], out);
+    case OP_MASK_ASSIGN:
+        return in[0] != NULL && mask_assign_is_sound(op, in[0], out);
+    case OP_CHECK_COUNT:
+        return holds_row(in[0], NPY_INT64, in[0]->nelems);
+    case OP_SET_DYN_CONST:
+        return op->dyn_idx >= 0 && op->dyn_idx < t->n_dyn_ints;
+    case OP_LOOP_BEGIN:
+        return op->dyn_idx >= 0 && op->dyn_idx < t->n_dyn_ints && op->k > pc && op->k < t->n_ops &&
+               t->ops[op->k].opcode == OP_LOOP_END && t->ops[op->k].k == pc &&
+               t->ops[op->k].dyn_idx == op->dyn_idx;
+    case OP_LOOP_END:
+        return op->k >= 0 && op->k < pc && t->ops[op->k].opcode == OP_LOOP_BEGIN && t->ops[op->k].k == pc;
+    case OP_LOOP_BREAK_IF_ZERO:
+        return op->k > pc;
+    case OP_FUSED_ELEM:
+        return (out->typenum == NPY_DOUBLE || out->typenum == NPY_FLOAT) && holds_row(out, out->typenum, op->n) &&
+               fused_row_is_sound(t, op, out->typenum, MAX_FUSED_VECS, MAX_FUSED_SCALARS);
+    case OP_FUSED_REDUCE:
+        return fused_row_is_sound(t, op, NPY_DOUBLE, 2, 1);
+    case OP_FUSED_PROGRAM:
+        return fused_program_is_sound(t, op, out);
+    case OP_FUSED_SCALAR_LOOP:
+        return scalar_loop_is_sound(t, op);
+    case OP_OUTER_ADD_K1:
+        return in[0] != NULL && in[1] != NULL && op->n >= 0 && op->m >= 0 &&
+               !__builtin_mul_overflow(op->n, op->m, &total) && holds_row(out, NPY_DOUBLE, total) &&
+               holds_row(in[0], NPY_DOUBLE, op->n) && holds_row(in[1], NPY_DOUBLE, op->m);
+    case OP_FILL:
+    case OP_ROTATE:
+    case OP_DYN_TO_SCALAR:
+    case OP_COPY_DYN:
+        return 1;
+    case OP_MGRID_2D:
+        return out->len_dyn_idx < 0;
+    case OP_BM_WHERE:
+        /* bm_where reads one value per element of the mask, so nothing broadcasts here. */
+        for (int j = 1; j <= 2; j++) {
+            if (in[j] != NULL && (in[j]->typenum != out->typenum || in[j]->len_dyn_idx != in[0]->len_dyn_idx ||
+                                  !same_shape(in[j], out))) {
+                return 0;
+            }
+        }
+        return out->len_dyn_idx == in[0]->len_dyn_idx && in[0]->ndim == out->ndim && same_shape(in[0], out);
+    case OP_BM_MASKFILL:
+        if (op->subop == BM_VAL_FULL) {
+            return in[1]->typenum == out->typenum && in[1]->len_dyn_idx == in[0]->len_dyn_idx &&
+                   same_shape(in[1], out);
+        }
+        /* The compressed values are counted against the mask on every call. */
+        return op->subop != BM_VAL_COMPRESSED || in[1]->typenum == out->typenum;
+    case OP_BM_PACK:
+    case OP_BM_UNPACK:
+    case OP_BM_CMP_SCALAR:
+    case OP_BM_CMP_ARRAY:
+    case OP_BM_CMP_RANGE:
+    case OP_BM_UNARY_PRED:
+    case OP_BM_BINOP:
+    case OP_BM_NOT:
+    case OP_BM_REDUCE:
+    case OP_BM_NONZERO:
+    case OP_BM_COMPRESS:
+        /* The parser checked the capacities, and the kernels compare the active lengths. */
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 /* Find the root of view `i`, decide whether it moves, and check that a view that does not move
@@ -860,7 +1368,62 @@ inputs_are_sound(Tape *t, const PyCodeObject *code)
     return 1;
 }
 
-/* 1 if the buffers, inputs and slot numbers of the tape fit together. Also
+static int
+rets_are_sound(const Tape *t)
+{
+    if (t->ret_root < 0 || t->ret_root >= t->n_rets) {
+        return 0;
+    }
+    for (int i = 0; i < t->n_rets; i++) {
+        const RetNode *r = &t->rets[i];
+        switch (r->kind) {
+        case RET_ARRAY: {
+            if (r->slot < 0 || r->slot >= t->n_bufs) {
+                return 0;
+            }
+            int kind = t->bufs[r->slot].kind;
+            if (kind != BUF_OUTPUT && kind != BUF_LARGE_SCRATCH && kind != BUF_SCRATCH) {
+                return 0;
+            }
+            break;
+        }
+        case RET_INPUT_ARRAY:
+        case RET_VIEW:
+            if (r->slot < 0 || r->slot >= t->n_bufs || t->bufs[r->slot].kind == BUF_UNUSED) {
+                return 0;
+            }
+            break;
+        case RET_FLOAT:
+        case RET_NP_FLOAT64:
+        case RET_NP_SCALAR:
+            if (r->slot < 0 || r->slot >= t->n_scalars) {
+                return 0;
+            }
+            break;
+        case RET_DYN_INT:
+            if (r->slot < 0 || r->slot >= t->n_dyn_ints) {
+                return 0;
+            }
+            break;
+        case RET_CONST:
+            break;
+        case RET_TUPLE:
+        case RET_LIST:
+        case RET_DICT:
+            for (int j = 0; j < r->n_children; j++) {
+                if (r->children[j] < 0 || r->children[j] >= t->n_rets || r->children[j] == i) {
+                    return 0;
+                }
+            }
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 1 if no call can make the tape read or write outside its buffers, or in the wrong type. Also
  * fills the fields that the engine derives from the specification. */
 static int
 tape_is_sound(Tape *t, const PyCodeObject *code)
@@ -869,11 +1432,11 @@ tape_is_sound(Tape *t, const PyCodeObject *code)
         return 0;
     }
     for (int i = 0; i < t->n_ops; i++) {
-        if (!op_slots_are_sound(t, &t->ops[i])) {
+        if (!op_is_sound(t, &t->ops[i], i)) {
             return 0;
         }
     }
-    return 1;
+    return rets_are_sound(t);
 }
 
 PyObject *
