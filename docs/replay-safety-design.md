@@ -83,13 +83,15 @@ A loop that is not accepted is unrolled when its trip count is fixed: each itera
 
 | Limit or fix | What it prevents |
 |---|---|
-| A fused kernel that finishes with an overlapping block writes to a temporary when its output is also an input | An update applied twice to the last elements |
+| A fused kernel whose output is also an input is called twice, for the whole blocks and for the few elements left over, so that its last block does not overlap the one before | An update applied twice to the last elements |
 | A scalar is converted to the type of the loop before the loop reads it | An integer read as the bits of a double |
 | Setting a loop index recomputes the views that depend on it | The first iteration reading the last row |
 | A returned array is made with the strides that were recorded, and a result that NumPy lays out in another order than C stops the trace | Scrambled elements, and sums that differ in the last bits |
 | A bit mask that is needed across a loop keeps its memory for the whole loop | A mask overwritten by another one |
-| A selection by bit mask is used only when both branches have the shape of the result | A read past a row that should be repeated |
-| An operation that can raise a floating-point flag is kept even if nothing reads its result | A lost warning or `FloatingPointError` |
+| A selection by bit mask is used only when both branches have the shape and the element type of the result | A read past a row that should be repeated |
+| An operation that can raise a floating-point flag, or fail on an index, is kept even if nothing reads its result | A lost warning, `FloatingPointError` or `IndexError` |
+| A loop is turned into array operations only when no scalar of its last iteration is read after it | A value left over from before the loop |
+| A selection whose length is known only at run time keeps its memory to the end of the tape | A returned selection overwritten by a later temporary |
 | `**` is recorded as the operation that NumPy's operator chooses, and stops the trace where that is not known; `**=` writes in place | A different type or last bit, or a lost update |
 | The guards compare byte order, alignment and, for an array that is written, the writeable flag | A misread array, or a write to a read-only one |
 | The guards compare the builtins that the function uses, not the whole dictionary | A new trace for each result that a prompt displays |
