@@ -139,26 +139,6 @@ kb_str_tuple(KeyBuf *kb, PyObject *tup)
     }
 }
 
-typedef struct {
-    uint8_t *data;
-    size_t len;
-} FrozenSlice;
-
-static int
-cmp_frozen_slice(const void *pa, const void *pb)
-{
-    const FrozenSlice *a = (const FrozenSlice *)pa;
-    const FrozenSlice *b = (const FrozenSlice *)pb;
-    size_t m = a->len < b->len ? a->len : b->len;
-    int c = m > 0 ? memcmp(a->data, b->data, m) : 0;
-    if (c != 0) {
-        return c;
-    }
-    if (a->len < b->len) return -1;
-    if (a->len > b->len) return 1;
-    return 0;
-}
-
 static void kb_code(KeyBuf *kb, PyCodeObject *code, int depth);
 
 static void
@@ -259,56 +239,24 @@ kb_const(KeyBuf *kb, PyObject *obj, int depth)
         if (n == 0) {
             return;
         }
-        FrozenSlice *slices = (FrozenSlice *)calloc((size_t)n, sizeof(FrozenSlice));
-        if (slices == NULL) {
-            kb->err = 1;
-            return;
-        }
+        /* In the order of iteration, which depends on how the set was made: `for k in {16, 8, 0}` and
+         * `for k in {0, 8, 16}` are two programs, though their sets are equal. */
         PyObject *iter = PyObject_GetIter(obj);
         if (iter == NULL) {
             PyErr_Clear();
-            free(slices);
             kb->err = 1;
             return;
         }
-        Py_ssize_t count = 0;
         PyObject *item;
-        while ((item = PyIter_Next(iter)) != NULL) {
-            if (count >= n) {
-                Py_DECREF(item);
-                kb->err = 1;
-                break;
-            }
-            KeyBuf sub;
-            kb_init(&sub);
-            kb_const(&sub, item, depth + 1);
+        while (!kb->err && (item = PyIter_Next(iter)) != NULL) {
+            kb_const(kb, item, depth + 1);
             Py_DECREF(item);
-            if (sub.err) {
-                kb_free(&sub);
-                kb->err = 1;
-                break;
-            }
-            slices[count].data = sub.data;
-            slices[count].len = sub.len;
-            count++;
         }
         if (PyErr_Occurred()) {
             PyErr_Clear();
             kb->err = 1;
         }
         Py_DECREF(iter);
-        if (!kb->err && count == n) {
-            qsort(slices, (size_t)count, sizeof(FrozenSlice), cmp_frozen_slice);
-            for (Py_ssize_t i = 0; i < count && !kb->err; i++) {
-                kb_bytes(kb, slices[i].data, slices[i].len);
-            }
-        } else {
-            kb->err = 1;
-        }
-        for (Py_ssize_t i = 0; i < count; i++) {
-            free(slices[i].data);
-        }
-        free(slices);
         return;
     }
     if (PyCode_Check(obj)) {
@@ -553,12 +501,14 @@ replay_primitive_equal(PyObject *a, PyObject *b, int depth)
 /* 1 if the function `cur` does what the traced one did. The traced call could only call it, so its
  * identity and its attributes do not matter. */
 int
-replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals)
+replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals, PyObject *f_builtins)
 {
     if (g == NULL || cur == NULL || !PyFunction_Check(cur)) {
         return 0;
     }
-    if (PyFunction_GetClosure(cur) != NULL || PyFunction_GetGlobals(cur) != f_globals) {
+    if (PyFunction_GetClosure(cur) != NULL || PyFunction_GetGlobals(cur) != f_globals ||
+        ((PyFunctionObject *)cur)->func_builtins != f_builtins ||
+        code_is_monitored((PyCodeObject *)PyFunction_GetCode(cur))) {
         return 0;
     }
     PyObject *defs = PyFunction_GetDefaults(cur);
@@ -637,16 +587,20 @@ replay_helper_note_seen(GlobalGuard *g, PyObject *cur)
  * defaults, leaves the globals dictionary as it was, so each call asks this. Four comparisons when
  * nothing changed. The caller has checked the version of the globals. */
 int
-replay_helper_is_as_seen(GlobalGuard *g, PyObject *f_globals)
+replay_helper_is_as_seen(GlobalGuard *g, PyObject *f_globals, PyObject *f_builtins)
 {
     PyFunctionObject *fn = g->seen_func;
+    if (code_is_monitored((PyCodeObject *)fn->func_code)) {
+        return 0;
+    }
     WatchedDict *kwd = g->seen_kwdefaults;
     if (fn->func_code == weakref_target(g->seen_code) && fn->func_defaults == g->seen_defaults &&
         (kwd == NULL ? fn->func_kwdefaults == NULL
                      : kwd->alive && kwd->dict == fn->func_kwdefaults && kwd->ver == g->seen_kwdefaults_ver)) {
         return 1;
     }
-    return replay_helper_snapshot_matches(g, (PyObject *)fn, f_globals) && replay_helper_note_seen(g, (PyObject *)fn);
+    return replay_helper_snapshot_matches(g, (PyObject *)fn, f_globals, f_builtins) &&
+           replay_helper_note_seen(g, (PyObject *)fn);
 }
 
 /* ------------------------------------------------------------------------- */

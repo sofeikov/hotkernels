@@ -575,3 +575,54 @@ def test_reductions_over_layouts(operation: str, dtype: str) -> None:
             source = f"def f(x, m):\n    return np.{operation}(x, axis={axis}, where=m{initial})"
             hits += _compare(source, masked)
     assert hits > 0
+
+
+# ---- Arguments that NumPy refuses, `clip` with a bound for each row, and `argmax` of one number.
+
+
+@pytest.mark.parametrize("call", [
+    "x.var(correction=1)",
+    "x.max(axis=0, keepdims=np.True_)",
+    "x.min(axis=0, keepdims=None)",
+    "x.mean(axis=0, keepdims=1.0)",
+    "x.sum(axis=0, keepdims=[])",
+    "x.var(axis=0, keepdims=None)",
+    "(x > 0).any(keepdims=None)",
+    "np.argmax(x, 0, None, True)",
+    "x.astype(np.float32, False)",
+    "x.swapaxes(axis1=0, axis2=1)",
+    "np.full((2, 2), 1.0, None, 'C', 3) + x.sum()",
+    "np.mean(x, axes=0)",
+])
+def test_call_that_numpy_refuses_keeps_raising(call: str) -> None:
+    """A call with arguments that NumPy does not take raises on every call, also once it is hot."""
+    source = f"def f(x):\n    return {call}"
+    calls = [(_random((4, 4), "f8", seed),) for seed in range(CALLS)]
+    assert _compare(source, calls) == 0
+    with pytest.raises(TypeError):
+        _function(source)(*calls[0])
+
+
+@pytest.mark.parametrize("call", ["np.var(x, correction=1)", "np.var(x, axis=0, ddof=1)", "x.max(axis=0, keepdims=1)",
+                                  "np.argmax(x, axis=0, keepdims=True)", "x.astype(np.float32, copy=False)"])
+def test_call_with_other_spellings_replays(call: str) -> None:
+    """The forms beside the refused ones are on the tape."""
+    assert _compare(f"def f(x):\n    return {call}", [(_random((4, 4), "f8", seed),) for seed in range(CALLS)]) > 0
+
+
+@pytest.mark.parametrize("dtype", ["f2", "f4", "f8"])
+@pytest.mark.parametrize("body", ["np.clip(x, 0, high)", "np.clip(x, -high, high)", "np.clip(x, -high, high, out=x)"])
+@pytest.mark.parametrize("shape", [(6, 1), (1, 6), (6,), (6, 6)])
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_clip_picks_the_zero_that_numpy_picks(dtype: str, body: str, shape: tuple[int, ...], order: str) -> None:
+    """Of two zeros with different signs, `clip` takes one that depends on how its elements are divided into runs."""
+    random = np.random.default_rng(3)
+    calls = [(np.asarray(np.round(random.normal(size=(6, 6))), dtype, order=order),
+              random.integers(0, 2, shape).astype(dtype)) for _ in range(CALLS)]
+    assert _compare(f"def f(x, high):\n    return {body}", calls) > 0
+
+
+@pytest.mark.parametrize("name", ["argmax", "argmin"])
+def test_position_in_an_array_of_no_dimensions(name: str) -> None:
+    """`argmax(keepdims=True)` of an array without dimensions is a scalar."""
+    assert _compare(f"def f(x):\n    return x.{name}(keepdims=True)", [(np.array(2.5),)] * CALLS) > 0

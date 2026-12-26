@@ -34,6 +34,7 @@ from .replay_ir import (
     _same_op,
     _set_frame_locals,
     _shadow_array,
+    _typenum_to_dtype,
 )
 from .replay_state import LoopState, check_same_state, retire_locals
 
@@ -249,6 +250,10 @@ class _Tracer:
     input_buf_ids: set[int] = field(default_factory=set)
     # Private tracing copy for each BUF_INPUT root, keyed by buffer ID.
     input_shadows: dict[int, np.ndarray] = field(default_factory=dict)
+    # Arguments that are a NaN, by identity, each with the description of its guard.
+    nan_inputs: dict[int, tuple[Any, dict[str, Any]]] = field(default_factory=dict)
+    # Selections `x[mask]` that no operation of the tape has made.
+    masked_slices: list[Any] = field(default_factory=list)
     # Whether counted `range` loops may be captured as loop nodes.
     capture_loops: bool = True
     # Stack of active captured loops (innermost last).
@@ -793,6 +798,22 @@ class _Tracer:
             else:
                 frame.trip.loop_ids.add(frame.loop_id)
 
+    def keep_nan(self, value: Any) -> None:
+        """Make sure that every call of the tape has the same NaN object as the traced call.
+
+        A NaN is equal to nothing, itself included, but a container finds it by its identity.
+
+        Args:
+            value: A NaN that the function returns, or may put into a container.
+
+        Raises:
+            _TraceAbort: When the function made the NaN itself, so that each call has another one.
+        """
+        if id(value) in self.nan_inputs:
+            self.nan_inputs[id(value)][1]["same_object"] = value
+        elif value is not np.nan and not any(value is known for known in self.f_globals.values()):
+            raise _TraceAbort("returning a NaN that is neither an argument nor a global")
+
     def new_buf(self, kind: int, arr: np.ndarray, origin_obj: Any = None) -> int:
         """Allocate a buffer slot for an array.
 
@@ -1079,12 +1100,14 @@ class _Tracer:
         if root in self.lazy_inputs and root not in self.mutable_lazy_inputs:
             raise _TraceAbort("in-place mutation of lazy input unsupported")
         if root in self.input_buf_ids:
+            if _overlaps_itself(info.shape, info.strides, _typenum_to_dtype(info.typenum).itemsize):
+                # NumPy computes all elements before it stores the first. The engine would read what it has written.
+                raise _TraceAbort("in-place mutation of an array whose elements share memory")
             if not info.contiguous:
                 for dim, stride in zip(info.shape, info.strides):
                     if stride == 0 and dim > 1:
                         raise _TraceAbort("in-place mutation of broadcast zero-stride input unsupported")
                 if info.shape and info.strides:
-                    from .replay_ir import _typenum_to_dtype
                     itemsize = _typenum_to_dtype(info.typenum).itemsize
                     min_off = 0
                     max_off = 0
@@ -1113,6 +1136,26 @@ class _Tracer:
         self.bufs[buf_id].mutated = True
         self.root_writes[root] = self.root_writes.get(root, 0) + 1
         self.mutation_epoch += 1
+
+
+def _overlaps_itself(shape: tuple[int, ...], strides: tuple[int, ...], itemsize: int) -> bool:
+    """Say whether two elements of an array may share memory, as those of a sliding window do.
+
+    Args:
+        shape: Length of each axis.
+        strides: Bytes from one element to the next along each axis.
+        itemsize: Bytes of one element.
+
+    Returns:
+        False when each axis steps over all that the axes with smaller steps cover. True may be wrong for an
+        array with an unusual pattern of gaps.
+    """
+    extent = itemsize
+    for stride, dim in sorted((abs(stride), dim) for stride, dim in zip(strides, shape) if dim > 1):
+        if stride < extent:
+            return True
+        extent += (dim - 1) * stride
+    return False
 
 
 # A loop whose first iteration is kept as a prologue needs a template and one more iteration to compare.

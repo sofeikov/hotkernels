@@ -184,8 +184,8 @@ args_or_globals_suggest_numpy(PyCodeObject *code, struct _PyInterpreterFrame *fr
 }
 
 /* Trace the call that `frame` starts, and return its result. The caller has counted the call in
- * `entry->calls`. The tracer works on state of the whole process (it patches the globals of the
- * traced function, for instance), so only one thread traces at a time: while another one does, the
+ * `entry->calls`. The tracer works on state of the whole process (it adds a filter to the
+ * warnings, for instance), so only one thread traces at a time: while another one does, the
  * call runs in plain Python and is taken out of the count, so that a later call traces instead. */
 static PyObject *
 invoke_trace_callback(PyThreadState *tstate, struct _PyInterpreterFrame *frame, CodeEntry *entry)
@@ -510,6 +510,22 @@ py_is_enabled(PyObject *self, PyObject *Py_UNUSED(ignored))
     return PyBool_FromLong(replay_replay_enabled);
 }
 
+/* Say whether a tool of `sys.monitoring` watches a code object by itself, as `set_local_events` asks. */
+static PyObject *
+py_code_is_monitored(PyObject *self, PyObject *code)
+{
+    (void)self;
+    if (!PyCode_Check(code)) {
+        PyErr_SetString(PyExc_TypeError, "a code object is needed");
+        return NULL;
+    }
+#if REPLAY_SUPPORTED
+    return PyBool_FromLong(code_is_monitored((PyCodeObject *)code));
+#else
+    Py_RETURN_FALSE;
+#endif
+}
+
 static PyObject *
 py_supported(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
@@ -565,6 +581,7 @@ static PyMethodDef replay_methods[] = {
     {"supported", py_supported, METH_NOARGS, "supported() -> bool"},
     {"register_tape", replay_py_register_tape, METH_VARARGS, "register_tape(code, spec) -> bool"},
     {"reject_code", replay_py_reject_code, METH_VARARGS, "reject_code(code, permanent=False) -> None"},
+    {"code_is_monitored", py_code_is_monitored, METH_O, "code_is_monitored(code) -> bool"},
     {"make_view", replay_py_make_view, METH_VARARGS, "make_view(base, shape, strides, offset, typenum) -> ndarray"},
     {"stats", py_stats, METH_NOARGS, "stats() -> dict"},
     {NULL, NULL, 0, NULL},

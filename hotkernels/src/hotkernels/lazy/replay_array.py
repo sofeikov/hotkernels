@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 import operator
 from typing import Any
@@ -1133,6 +1134,19 @@ class _TracedMask(RecordedValue):
         return _dispatch_traced_np_func(self._tracer, func, args, kwargs)
 
 
+def _check_keepdims(keepdims: Any) -> None:
+    """Stop the trace for a `keepdims` that NumPy may refuse, such as `None` or `np.True_`.
+
+    Args:
+        keepdims: What the function passed.
+
+    Raises:
+        _TraceAbort: When it is neither a Python boolean nor an integer.
+    """
+    if type(keepdims) not in (bool, int):
+        raise _TraceAbort("keepdims that is not a boolean")
+
+
 def _record_masked_update(target: TracedArray, mask: TracedArray, ufunc: Any, other: Any) -> bool:
     """Record `target[mask] op= scalar` as one instruction.
 
@@ -1202,6 +1216,8 @@ class _TracedMaskedSlice(RecordedValue):
         self._mask = mask
         self._writes = (self._tracer.writes_to(target._buf_id), self._tracer.writes_to(mask._buf_id))
         self._pending: tuple[Any, Any] | None = None
+        # Whether the operation is on the tape.
+        self._stored = False
 
     def _state(self) -> tuple:
         """Name the selection, for the comparison of two iterations."""
@@ -1227,8 +1243,22 @@ class _TracedMaskedSlice(RecordedValue):
             return self
         if self._pending is not None:
             raise _TraceAbort("two operations on a masked selection")
+        # On a copy, for the errors and warnings only: the selection may never be assigned back.
+        ufunc(self._val, _unwrap_plain(other), out=self._val.copy())
         self._pending = (ufunc, other)
+        self._tracer.masked_slices.append(self)
         return self
+
+    def check_stored(self) -> None:
+        """Stop the trace if the changed selection was dropped.
+
+        The tape would do nothing, and NumPy may warn or raise for the data of a later call.
+
+        Raises:
+            _TraceAbort: When the operation waits for an assignment that never came.
+        """
+        if not self._stored:
+            raise _TraceAbort("an operation on a masked selection that is not assigned back")
 
     def __iadd__(self, other: Any) -> _TracedMaskedSlice:
         """Record `arr[mask] += scalar`."""
@@ -1938,7 +1968,7 @@ class TracedArray(RecordedValue):
             return self._val.copy()
         return self._copy_contiguous()
 
-    def astype(self, dtype: Any, copy: bool = True) -> TracedArray:
+    def astype(self, dtype: Any, *, copy: bool = True) -> TracedArray:
         """Record `arr.astype(dtype, copy=...)` with exact checked cast semantics.
 
         Args:
@@ -1992,7 +2022,7 @@ class TracedArray(RecordedValue):
         view_val = src._val.reshape(*shape)
         return src._typed_view(view_val)
 
-    def swapaxes(self, axis1: int, axis2: int) -> TracedArray:
+    def swapaxes(self, axis1: int, axis2: int, /) -> TracedArray:
         """Record `arr.swapaxes(axis1, axis2)` as a strided view.
 
         Args:
@@ -3081,13 +3111,8 @@ class TracedArray(RecordedValue):
         keepdims: bool = False,
         where: Any = True,
         mean: Any = _NO_VALUE,
-        correction: Any = _NO_VALUE,
     ) -> TracedArray | _TracedScalar:
         """Compute typed `var` matching `numpy._core._methods._var` exactly."""
-        if correction is not _NO_VALUE:
-            if ddof != 0:
-                raise _TraceAbort("var cannot specify both ddof and correction")
-            ddof = correction
         if isinstance(ddof, bool) or not isinstance(ddof, (int, float, np.integer, np.floating)):
             raise _TraceAbort(f"unsupported var ddof type {type(ddof)}")
         ddof_f = float(ddof)
@@ -3306,6 +3331,7 @@ class TracedArray(RecordedValue):
             if out is not None:
                 kw["out"] = _unwrap_plain(out)
             return func(self._val, **kw)
+        _check_keepdims(keepdims)
         src = self._as_view()
         if src._val.ndim > MAX_DIMS:
             raise _TraceAbort("argmin input exceeds MAX_DIMS")
@@ -3385,7 +3411,8 @@ class TracedArray(RecordedValue):
                 })
             out_ta._val[...] = dummy_out
             return out_ta
-        return _in_numpy_order(TracedArray(ref_arr, self._tracer, dst_buf), ref_val)
+        res = _in_numpy_order(TracedArray(ref_arr, self._tracer, dst_buf), ref_val)
+        return _scalar_or_array_return(self._tracer, res, isinstance(ref_val, np.generic))
 
     def argmin(self, axis: Any = None, out: Any = None, *, keepdims: bool = False) -> _TracedInt | TracedArray:
         """Record `arr.argmin(axis=..., out=..., keepdims=...)`."""
@@ -3428,6 +3455,7 @@ class TracedArray(RecordedValue):
             if where is not True:
                 kw["where"] = _unwrap_plain(where)
             return self._val.sum(**kw)
+        _check_keepdims(keepdims)
         if (self._len_dyn_idx >= 0 and axis is None and not keepdims
                 and dtype is None and out is None and initial is _NO_VALUE and where is True):
             in_t = _dtype_to_typenum(self._val.dtype)
@@ -3513,6 +3541,7 @@ class TracedArray(RecordedValue):
             if where is not True:
                 kw["where"] = _unwrap_plain(where)
             return self._val.mean(**kw)
+        _check_keepdims(keepdims)
         if (self._len_dyn_idx >= 0 and axis is None and not keepdims
                 and dtype is None and out is None and where is True
                 and self._val.dtype in (np.float64, np.float32)):
@@ -3571,6 +3600,7 @@ class TracedArray(RecordedValue):
             if where is not True:
                 kw["where"] = _unwrap_plain(where)
             return self._val.max(**kw)
+        _check_keepdims(keepdims)
         if (self._len_dyn_idx >= 0 and axis is None and not keepdims
                 and out is None and initial is _NO_VALUE and where is True):
             if self._val.size == 0:
@@ -3609,6 +3639,7 @@ class TracedArray(RecordedValue):
             if where is not True:
                 kw["where"] = _unwrap_plain(where)
             return self._val.min(**kw)
+        _check_keepdims(keepdims)
         if (self._len_dyn_idx >= 0 and axis is None and not keepdims
                 and out is None and initial is _NO_VALUE and where is True):
             if self._val.size == 0:
@@ -3641,7 +3672,6 @@ class TracedArray(RecordedValue):
         *,
         where: Any = True,
         mean: Any = _NO_VALUE,
-        correction: Any = _NO_VALUE,
     ) -> TracedArray | _TracedScalar:
         """Record `arr.var(axis=..., dtype=..., out=..., ddof=..., keepdims=..., ...)`."""
         dtype = _dtype_of(dtype)
@@ -3651,15 +3681,14 @@ class TracedArray(RecordedValue):
                 kw["where"] = _unwrap_plain(where)
             if mean is not _NO_VALUE:
                 kw["mean"] = _unwrap_plain(mean)
-            if correction is not _NO_VALUE:
-                kw["correction"] = correction
             return self._val.var(**kw)
+        _check_keepdims(keepdims)
         if (dtype is not None or out is not None or ddof != 0 or where is not True
-                or mean is not _NO_VALUE or correction is not _NO_VALUE):
-            return self._var_gen(axis, dtype, out, ddof, keepdims, where, mean, correction)
+                or mean is not _NO_VALUE):
+            return self._var_gen(axis, dtype, out, ddof, keepdims, where, mean)
         if self._can_use_legacy_reduce_last(axis):
             return self._generic_reduce(_replay.RED_VAR, axis, keepdims)
-        return self._var_gen(axis, dtype, out, ddof, keepdims, where, mean, correction)
+        return self._var_gen(axis, dtype, out, ddof, keepdims, where, mean)
 
     def __le__(self, other: Any) -> Any:
         """Record `arr <= scalar` as a symbolic mask, or a bool comparison for other dtypes."""
@@ -4016,7 +4045,7 @@ class TracedArray(RecordedValue):
         # Boolean mask indexing -> OP_BM_COMPRESS with dynamic active length.
         if isinstance(key, _TracedMask):
             mask_ta = key._materialize()
-            if mask_ta._val.shape != src._val.shape:
+            if mask_ta._val.shape != src._val.shape or src._len_dyn_idx != mask_ta._len_dyn_idx:
                 raise _TraceAbort("boolean mask shape mismatch")
             if (src._val.flags.c_contiguous and mask_ta._val.flags.c_contiguous
                     and mask_ta._val.shape == src._val.shape
@@ -4026,7 +4055,9 @@ class TracedArray(RecordedValue):
             return _TracedMaskedSlice(src._val[mask_ta._val], src, mask_ta)
         if isinstance(key, TracedArray) and key._val.dtype == np.bool_:
             mask_ta = key._as_view()
-            if mask_ta._val.ndim == 0 or mask_ta._val.shape != src._val.shape:
+            if (mask_ta._val.ndim == 0 or mask_ta._val.shape != src._val.shape
+                    or src._len_dyn_idx != mask_ta._len_dyn_idx):
+                # Two lengths that depend on the data may be equal in this call only.
                 raise _TraceAbort("boolean mask shape mismatch")
             if (src._val.flags.c_contiguous and mask_ta._val.flags.c_contiguous
                     and mask_ta._val.shape == src._val.shape
@@ -4346,6 +4377,7 @@ class TracedArray(RecordedValue):
             if value._pending is not None:
                 if not same or not _record_masked_update(self, value._mask, *value._pending):
                     raise _TraceAbort("unsupported operation on a masked selection")
+                value._stored = True
                 return
             if same:
                 self._require_writable()
@@ -4848,6 +4880,7 @@ class TracedArray(RecordedValue):
         """Record `arr.any()` for contiguous boolean arrays (axis=None)."""
         if self._tracer.current_mode() == "plain":
             return self._val.any(axis=axis, out=_unwrap_plain(out), keepdims=keepdims, where=_unwrap_plain(where))
+        _check_keepdims(keepdims)
         if (axis is None and out is None and not keepdims and where is True
                 and self._val.dtype == np.dtype(np.bool_) and self._val.flags.c_contiguous):
             return self._emit_bool_reduce(_replay.BM_RED_ANY, np.dtype(np.bool_))
@@ -4857,6 +4890,7 @@ class TracedArray(RecordedValue):
         """Record `arr.all()` for contiguous boolean arrays (axis=None)."""
         if self._tracer.current_mode() == "plain":
             return self._val.all(axis=axis, out=_unwrap_plain(out), keepdims=keepdims, where=_unwrap_plain(where))
+        _check_keepdims(keepdims)
         if (axis is None and out is None and not keepdims and where is True
                 and self._val.dtype == np.dtype(np.bool_) and self._val.flags.c_contiguous):
             return self._emit_bool_reduce(_replay.BM_RED_ALL, np.dtype(np.bool_))
@@ -5040,13 +5074,17 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
     if func is np.var:
         if len(args) < 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.var arguments")
+        # The function has a second name for `ddof`, which the method does not know.
+        if "correction" in kwargs:
+            if "ddof" in kwargs or len(args) > 4:
+                raise _TraceAbort("np.var with both ddof and correction")
+            kwargs["ddof"] = kwargs.pop("correction")
         return args[0].var(*args[1:], **kwargs)
 
     if func is np.argmin or func is np.argmax:
         if len(args) < 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.argmin arguments")
-        subop = _replay.ARG_MIN if func is np.argmin else _replay.ARG_MAX
-        return args[0]._argmin(subop, *args[1:], **kwargs)
+        return args[0].argmin(*args[1:], **kwargs) if func is np.argmin else args[0].argmax(*args[1:], **kwargs)
 
     if func is np.count_nonzero:
         axis = kwargs.pop("axis", None)
@@ -5558,6 +5596,42 @@ RECORDED_FUNCTIONS = frozenset({
 })
 
 
+@functools.cache
+def _signature(func: Any) -> inspect.Signature | None:
+    """Read the signature of one of NumPy's functions, once.
+
+    Args:
+        func: The function.
+
+    Returns:
+        The signature, or None for a function written in C that does not give one.
+    """
+    try:
+        return inspect.signature(func)
+    except (TypeError, ValueError):
+        return None
+
+
+def _check_signature(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    """Stop the trace where a call does not fit the function, which NumPy answers with a `TypeError`.
+
+    Args:
+        func: One of NumPy's functions.
+        args: Positional arguments.
+        kwargs: Keyword arguments.
+
+    Raises:
+        _TraceAbort: When there are too many arguments, or one that the function does not know.
+    """
+    signature = _signature(func)
+    if signature is None:
+        return
+    try:
+        signature.bind(*args, **kwargs)
+    except TypeError as exc:
+        raise _TraceAbort(f"np.{func.__name__}: {exc}") from None
+
+
 class _NumPyFunction(FailClosed):
     """Recording form of one of NumPy's functions.
 
@@ -5585,6 +5659,8 @@ class _NumPyFunction(FailClosed):
         Returns:
             What the recording form returns.
         """
+        if self._tracer.current_mode() != "plain":
+            _check_signature(self._func, args, kwargs)
         return _dispatch_traced_np_func(self._tracer, self._func, args, kwargs)
 
     def __eq__(self, other: Any) -> bool:

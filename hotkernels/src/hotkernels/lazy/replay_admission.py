@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 
 from .namespace import LazyNumPy
-from .replay_ir import _TraceAbort
+from .replay_ir import _replay, _TraceAbort
 
 # Bytecode instructions that a traced function may contain. An instruction that
 # is not here, such as one added by a later Python, refuses the function.
@@ -77,9 +77,9 @@ CONTAINER_INSTRUCTIONS = frozenset({
 ATTRIBUTE_LOADS = frozenset({"LOAD_ATTR", "LOAD_METHOD"})
 # Methods that search a list or a tuple.
 SEARCHING_METHODS = frozenset({"count", "index", "remove"})
-# Builtins that make a container or search one.
+# Builtins that make a container or search one. Two slices are compared as tuples are.
 CONTAINER_BUILTINS = frozenset({"dict", "enumerate", "filter", "frozenset", "list", "map", "reversed", "set",
-                                "sorted", "tuple", "zip"})
+                                "slice", "sorted", "tuple", "zip"})
 # Loads of a constant that may be the start of a `range`.
 CONST_LOADS = frozenset({"LOAD_CONST", "LOAD_SMALL_INT"})
 
@@ -683,8 +683,11 @@ class TraceNamespace:
             False when the object is not a function that can be copied.
         """
         if (type(value) is not types.FunctionType or value.__globals__ is not self._globals
+                or value.__builtins__ is not self._builtins
                 or value.__closure__ is not None or not _has_plain_defaults(value)):
             return False
+        if _replay.code_is_monitored(value.__code__):
+            raise _TraceAbort(f"{name} is watched by a tool of sys.monitoring")
         code, defaults = value.__code__, value.__defaults__
         kwdefaults = None if value.__kwdefaults__ is None else dict(value.__kwdefaults__)
         facts = code_facts(code)

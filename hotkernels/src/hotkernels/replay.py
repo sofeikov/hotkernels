@@ -179,6 +179,8 @@ class _ReturnTemplate:
             children = tuple([self.add(item) for item in val.values()])
             return self._add(kind=_replay.RET_DICT, keys=tuple(val), children=children)
         if is_immutable_value(val):
+            if val != val:
+                self._tracer.keep_nan(val)
             return self._add(kind=_replay.RET_CONST, value=val)
         raise _TraceAbort(f"unsupported return type {type(val).__name__}")
 
@@ -432,9 +434,11 @@ def _wrap_scalar(tracer: _Tracer, arg: Any, arg_idx: int, uses_containers: bool)
         }
     else:
         raise _TraceAbort(f"unsupported scalar type {type(arg).__name__} at pos {arg_idx}")
-    if arg != arg and uses_containers:
-        # `a in (b,)` is true for one NaN object and false for two.
-        spec["same_object"] = arg
+    if arg != arg:
+        tracer.nan_inputs[id(arg)] = (arg, spec)
+        if uses_containers:
+            # `a in (b,)` is true for one NaN object and false for two.
+            tracer.keep_nan(arg)
     tracer.inputs.append(spec)
     return arg
 
@@ -574,6 +578,8 @@ def _release(tracer: _Tracer, surroundings: Surroundings) -> None:
     tracer.loop_frames.clear()
     tracer.inputs.clear()
     tracer.input_shadows.clear()
+    tracer.nan_inputs.clear()
+    tracer.masked_slices.clear()
     tracer.bufs.clear()
     tracer.ops.clear()
     surroundings.private.clear()
@@ -611,6 +617,8 @@ def _record(func: types.FunctionType, args: tuple[Any, ...], tracer: _Tracer,
     result = namespace.rebind(func)(*wrapped)
     if tracer.loop_frames:
         raise _LoopCaptureFailed("loop exited through break/return")
+    for selection in tracer.masked_slices:
+        selection.check_stored()
     template = _ReturnTemplate(tracer)
     ret_root = template.add(result)
     if not tracer.ops and not template.view_bufs:

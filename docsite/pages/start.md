@@ -340,20 +340,22 @@ print(hotkernels.replay.stats())  # hits: calls that ran from a recording; trace
 
 **Replay leaves alone** functions that
 
-- print, log, draw random numbers, or change a global, a list, a dictionary or an object;
+- print, log, draw random numbers, assign to a global, or change a list, a dictionary or an object that exists outside the call (writing into an array is fine);
 - catch exceptions or use `with`;
 - choose a branch by the data, such as `if x.sum() > 0`;
-- use a value from the data for anything but arithmetic, such as `math.sqrt(x.sum())`, `f"{x.mean()}"` or `table[int(x.argmax())]`;
+- use a value from the data for anything but arithmetic, such as `math.sqrt(x.sum())`, `f"{x.mean()}"` or `table[int(x.argmax())]` where `table` is a list;
+- have an argument that is `None`, a string, a tuple or another object, also if it is a default that they do not use. Arrays, numbers, dictionaries of arrays and lists of integers are fine;
+- have keyword-only parameters, `*args` or `**kwargs`;
 - pass arrays to another library, SciPy and pandas included.
 
 To let replay take part of such a function, move the array work into a function of its own.
 
 **What to know:**
 
-- **Each recording runs the function's body once more,** on copies of its arrays, and compiles what it found. The call that records is slower than the others.
+- **Each recording runs the function's body once more,** or twice when it cannot summarise a loop, on copies of its arrays, and compiles what it found. The call that records is slower than the others.
 - **A new shape, element type or scalar argument needs a new recording.** There are at most four for each function; calls that fit none of them run as plain NumPy.
 - **A call that gives a warning runs as plain NumPy,** so that the warning is not lost. That includes the `DeprecationWarning` that NumPy gives from version 2.5 on for `x.shape = s`; write `x = x.reshape(s)` to let replay take the function.
-- **pandas does not give its `ChainedAssignmentError` warning while replay is on.** It counts references to find a chained assignment, and Python holds one more while a hook like this is installed. The data are the same. For the same reason `x.resize(n)` raises `ValueError` in a function that was called with a temporary array, as in `grow(np.arange(4.0))`.
+- **pandas does not give its `ChainedAssignmentError` warning for a method that works in place on a selection,** such as `df["a"].fillna(0, inplace=True)`, while replay is on. It counts references to find a chained assignment, and Python holds one more while a hook like this is installed. An assignment such as `df["a"][0] = 5` still gives the warning. The data are the same. For the same reason `x.resize(n)` raises `ValueError` in a function that was called with a temporary array, as in `grow(np.arange(4.0))`.
 
 ## Whole expressions, fused
 

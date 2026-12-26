@@ -24,6 +24,15 @@ from .replay_ir import (
 
 # Minimum element count for emitting `OP_FUSED_PROGRAM` (matches `_fused.c`'s `SHORTEST_RUN = 32`).
 MIN_FUSED_PROGRAM_ELEMS = 32
+# The most ops that are planned as one expression. A loop such as `for i in range(500): y = y * 0.5 + x` is
+# unrolled into one chain, and planning takes time for each op below a root, so without a limit the time would
+# grow with the square of the length.
+MOST_DAG_OPS = 64
+# The same for arrays too small for a fused program: a single kernel computes a few ops at most.
+MOST_SMALL_DAG_OPS = 8
+# After this many expressions of one straight line of ops that no kernel or program takes, the rest is left as
+# single ops.
+MOST_FAILED_PLANS = 100
 # Constants mirrored from `_fused.c` so `replay_opt` rejects layouts `exec_program_raw` declines.
 FUSED_MOST_DIMENSIONS = 8
 FUSED_LONGEST_PERIOD = 8192
@@ -659,7 +668,10 @@ def _fuse_elementwise_dags(
         replacements: dict[int, list[dict[str, Any]]] = {}
 
         # Walk backwards from potential root ops to build maximal fusable DAGs.
+        plans_tried = 0
         for root_idx in range(len(seg) - 1, -1, -1):
+            if plans_tried - len(replacements) >= MOST_FAILED_PLANS:
+                break
             if root_idx in consumed:
                 continue
             root_op = seg[root_idx]
@@ -723,10 +735,20 @@ def _fuse_elementwise_dags(
                 slot_first_use[slot] = min(use_idx, slot_first_use.get(slot, use_idx))
                 return _alloc_placeholder(slot)
 
+            most_ops = (MOST_DAG_OPS if int(np.prod(bufs[out_b].shape)) >= MIN_FUSED_PROGRAM_ELEMS
+                        else MOST_SMALL_DAG_OPS)
+            # Ops of the DAG so far, by index.
+            started: list[int] = []
+
+            def _inlines(bid: int, idx: int) -> bool:
+                """Say whether the op that makes `bid` joins the DAG, which has room for a limited number."""
+                return len(started) < most_ops and _can_inline(bid, idx) and def_pos[bid] not in consumed
+
             def _build_node(idx: int) -> Any:
                 """Recursively build a `fuse.Node` for `seg[idx]` and inline eligible producers."""
                 if idx in op_idx_to_node:
                     return op_idx_to_node[idx]
+                started.append(idx)
                 op = seg[idx]
                 oc = op["opcode"]
                 shape = bufs[op["out"]].shape
@@ -734,7 +756,7 @@ def _fuse_elementwise_dags(
                 args: list[Any] = []
                 if oc == _replay.OP_UFUNC_UNARY:
                     in_b = op["in_bufs"][0]
-                    if _can_inline(in_b, idx) and def_pos[in_b] not in consumed:
+                    if _inlines(in_b, idx):
                         args.append(_build_node(def_pos[in_b]))
                     else:
                         args.append(_make_leaf(in_b, idx))
@@ -745,20 +767,20 @@ def _fuse_elementwise_dags(
                     if sub == _replay.BCAST_SCALAR_L or in_bufs[0] < 0:
                         args.append(_scalar_arg(op, 0, idx))
                         in_b = in_bufs[1]
-                        if _can_inline(in_b, idx) and def_pos[in_b] not in consumed:
+                        if _inlines(in_b, idx):
                             args.append(_build_node(def_pos[in_b]))
                         else:
                             args.append(_make_leaf(in_b, idx))
                     elif sub == _replay.BCAST_SCALAR_R or in_bufs[1] < 0:
                         in_b = in_bufs[0]
-                        if _can_inline(in_b, idx) and def_pos[in_b] not in consumed:
+                        if _inlines(in_b, idx):
                             args.append(_build_node(def_pos[in_b]))
                         else:
                             args.append(_make_leaf(in_b, idx))
                         args.append(_scalar_arg(op, 1, idx))
                     else:
                         for b in in_bufs[:2]:
-                            if _can_inline(b, idx) and def_pos[b] not in consumed:
+                            if _inlines(b, idx):
                                 args.append(_build_node(def_pos[b]))
                             else:
                                 args.append(_make_leaf(b, idx))
@@ -766,14 +788,14 @@ def _fuse_elementwise_dags(
                 else:
                     # OP_WHERE
                     cond_b, x_b, y_b = op["in_bufs"][:3]
-                    if _can_inline(cond_b, idx) and def_pos[cond_b] not in consumed:
+                    if _inlines(cond_b, idx):
                         args.append(_build_node(def_pos[cond_b]))
                     else:
                         args.append(_make_leaf(cond_b, idx))
                     for side, b in ((0, x_b), (1, y_b)):
                         if b < 0:
                             args.append(_scalar_arg(op, side, idx))
-                        elif _can_inline(b, idx) and def_pos[b] not in consumed:
+                        elif _inlines(b, idx):
                             args.append(_build_node(def_pos[b]))
                         else:
                             args.append(_make_leaf(b, idx))
@@ -838,6 +860,7 @@ def _fuse_elementwise_dags(
             if blocked:
                 continue
 
+            plans_tried += 1
             planned = fuse.plan_for_outer(todo, inexact=inexact)
             if planned is None or len(planned.groups) != 1:
                 continue
@@ -1981,7 +2004,7 @@ def _runs_matter(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
     Returns:
         False only for ops whose results are correctly rounded, or exact, for each element.
     """
-    if op["opcode"] not in (_replay.OP_UFUNC_UNARY, _replay.OP_UFUNC_BINARY):
+    if op["opcode"] not in (_replay.OP_UFUNC_UNARY, _replay.OP_UFUNC_BINARY, _replay.OP_UFUNC_TERNARY):
         return False
     types = [int(t) for t in op.get("in_typenums", ()) if int(t) >= 0]
     kinds = {_typenum_to_dtype(t).kind for t in (*types, bufs[op["out"]].typenum)}

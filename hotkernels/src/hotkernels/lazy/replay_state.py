@@ -104,6 +104,9 @@ class LoopState:
             _LoopCaptureFailed: When the object has state that cannot be read.
         """
         kind = type(value)
+        if (kind in (float, complex) or isinstance(value, np.generic)) and value != value:
+            # A container finds a NaN by its identity, so another NaN is another state.
+            return ("nan", id(value))
         if kind is float:
             return ("float", struct.pack("=d", value))
         if kind is complex:
@@ -155,7 +158,8 @@ class LoopState:
             return (name, self._identity(value),
                     *((self._token(k, seen), self._token(v, seen)) for k, v in value.items()))
         if isinstance(value, (set, frozenset)):
-            return (name, self._identity(value), frozenset(self._token(item, seen) for item in value))
+            # In the order of iteration, which two equal sets need not share.
+            return (name, self._identity(value), *(self._token(item, seen) for item in value))
         if type(value) is np.ndarray:
             return (name, self._identity(value), value.dtype.str, value.shape, value.strides, value.tobytes())
         if isinstance(value, types.FunctionType):

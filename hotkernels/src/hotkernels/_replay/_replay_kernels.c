@@ -241,9 +241,9 @@ int
 replay_exec_with_iterator(const BufSpec *const *in, const void *const *scalar, const int *types, int nin,
                           BufSpec *out, PyUFuncGenericFunction fn, void *data)
 {
-    enum { MAX_OPERANDS = 3, UFUNC_BUFFER_ELEMS = 8192 };
-    PyArrayObject *ops[MAX_OPERANDS] = {NULL, NULL, NULL}, *target = NULL;
-    PyArray_Descr *dtypes[MAX_OPERANDS] = {NULL, NULL, NULL};
+    enum { MAX_OPERANDS = 4, UFUNC_BUFFER_ELEMS = 8192 };
+    PyArrayObject *ops[MAX_OPERANDS] = {NULL}, *target = NULL;
+    PyArray_Descr *dtypes[MAX_OPERANDS] = {NULL};
     npy_uint32 op_flags[MAX_OPERANDS];
     NpyIter *iter = NULL;
     int ok = 0, nop = nin + 1;
@@ -277,7 +277,8 @@ replay_exec_with_iterator(const BufSpec *const *in, const void *const *scalar, c
         npy_intp *count = NpyIter_GetInnerLoopSizePtr(iter);
         do {
             /* The loop of a ufunc may advance the pointers it is given. */
-            char *args[MAX_OPERANDS] = {pointers[0], pointers[1], nop > 2 ? pointers[2] : NULL};
+            char *args[MAX_OPERANDS];
+            memcpy(args, pointers, (size_t)nop * sizeof(char *));
             fn(args, count, steps, data);
         } while (next(iter));
         if (PyErr_Occurred()) goto done;
@@ -2390,7 +2391,6 @@ replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int 
     if (axis < 0 || axis >= src->ndim) return 0;
     npy_intp dim_ax = src->dims[axis];
     if (dim_ax <= 0 && idx->nelems > 0) return 0;
-    if (out->nelems == 0) return 1;
 
     size_t es = (size_t)dtype_itemsize(src->typenum);
     const char *sp = (const char *)src->base_ptr;
@@ -2415,6 +2415,7 @@ replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int 
         if (ix < 0) ix += dim_ax;
         if (ix < 0 || ix >= dim_ax) return 0;
     }
+    if (out->nelems == 0) return 1;
 
     npy_intp out_idx_stride = n_post * (npy_intp)es;
     npy_intp out_pre_stride = n_idx * out_idx_stride;

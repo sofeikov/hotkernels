@@ -432,3 +432,99 @@ def test_an_integer_that_does_not_fit_raises_or_wraps_as_in_numpy(body: str, tar
             np.zeros(3, dtype=target), np.array([large if call >= LATE else 7, 0, 0])), True)
     _compare(_compile(body, "a, s"), lambda call: (
         np.zeros(3, dtype=target), np.array([2**63 + 5 if call >= LATE else 7, 0, 0], dtype=np.uint64)), True)
+
+
+# ---- Arrays whose own elements share memory, selections that are dropped, and indices of nothing.
+
+
+def _windows(call: int) -> tuple[np.ndarray]:
+    """Make the overlapping windows of a vector."""
+    return (np.lib.stride_tricks.sliding_window_view(np.arange(8.0) + call, 3, writeable=True),)
+
+
+def _frames(call: int) -> tuple[np.ndarray]:
+    """Make overlapping frames whose rows are in reverse, over a vector."""
+    base = np.arange(12.0) + call
+    return (np.lib.stride_tricks.as_strided(base, (4, 4), (16, 8))[::-1],)
+
+
+@pytest.mark.parametrize("make", [_windows, _frames])
+@pytest.mark.parametrize(("body", "replayed"), [
+    ("x += 1.0; return x", False),
+    ("x *= x * 0.5 + 1; return x", False),
+    ("np.sqrt(x, out=x); return x", False),
+    ("x[1:] += x[:-1]; return x", False),
+    ("x[0] = 5.0; return x", False),
+    ("x -= x.mean(axis=0); return x", False),
+    ("for i in range(3): x *= 1.5\nreturn x", False),
+    ("return x * 2.0 + x.sum(axis=1, keepdims=True)", True),
+])
+def test_an_array_whose_elements_share_memory(make: Arguments, body: str, replayed: bool) -> None:
+    """NumPy computes every element before it stores one. Such an array can be read in a tape, not written."""
+    _compare(_compile(body, "x"), make, replayed=replayed)
+
+
+def test_ordinary_views_can_be_written() -> None:
+    """The columns, the rows in reverse and the transpose of an array share no memory among their elements."""
+    for view in (np.s_[:, ::2], np.s_[::-1], np.s_[::2, 1:3]):
+        _compare(_compile("x += 1.0; return x", "x"), lambda call, view=view: (_matrix(call)[0][view],), replayed=True)
+    _compare(_compile("x += 1.0; return x", "x"), lambda call: (_matrix(call)[0].T,), replayed=True)
+
+
+@pytest.mark.parametrize(("body", "dtype"), [
+    ("t = x[x > 0]; t *= 0.5; return x[1:]", "i8"),
+    ("t = x[x > 0]; t += 300; return x[1:]", "i1"),
+    ("t = x[x > 0]; t /= 0; return x[1:]", "f8"),
+    ("t = x[x > 0]; t *= 1e200; return x[1:]", "f8"),
+    ("t = x[x > 0]; t -= 1.0; return x.sum(), t", "f8"),
+])
+def test_changed_selection_that_is_dropped(body: str, dtype: str) -> None:
+    """The error or warning of an operation on `x[mask]` is given also if the selection is not stored back."""
+    def make(call: int) -> tuple[np.ndarray]:
+        """Make an array with gaps, whose last calls overflow."""
+        x = (np.arange(24.0).reshape(4, 6) - 3 + call).astype(dtype)
+        if call >= LATE and dtype == "f8":
+            x[2, 2] = 1e200
+        return (x[:, ::2],)
+
+    _compare(_compile(body, "x"), make, replayed=False)
+
+
+def test_changed_selection_that_is_stored_replays() -> None:
+    """`x[mask] *= s` is on the tape."""
+    _compare(_compile("x[x > 3] *= 0.5; return x", "x"), lambda call: (_matrix(call)[0][:, ::2],), replayed=True)
+
+
+@pytest.mark.parametrize("body", [
+    "q = x[x > 0][y[y > 0] > 1]; return x * 2",
+    "j = np.flatnonzero(y > 0); q = x[j > 1]; x[0] = 5.0; return x",
+])
+def test_mask_of_another_length_than_its_target(body: str) -> None:
+    """Two selections that have one length in the traced call need not have it later."""
+    def make(call: int) -> tuple[np.ndarray, np.ndarray]:
+        """Make two vectors with as many positive elements, until the late calls."""
+        x, y = np.array([1.0, 2.0, 3.0, 4.0]), np.array([1.0, 2.0, 3.0, 4.0])
+        if call >= LATE:
+            y[0] = -1.0
+        return x, y
+
+    _compare(_compile(body, "x, y"), make, replayed=False)
+
+
+@pytest.mark.parametrize(("body", "shape"), [
+    ("return np.take(x, i, axis=0)", (3, 0)),
+    ("return x[i]", (3, 0, 2)),
+    ("return x[:, i]", (0, 3)),
+])
+def test_index_out_of_range_in_an_empty_array(body: str, shape: tuple[int, ...]) -> None:
+    """An index is checked also where it selects no elements."""
+    _compare(_compile(body, "x, i"), lambda call: (np.ones(shape), np.array([0, 1, 2 if call < LATE else 7])),
+             replayed=True)
+
+
+def test_small_view_of_a_large_table_is_not_recorded() -> None:
+    """A recording copies the gaps of a view as well, so it refuses one that spans too much memory."""
+    # Pages that nothing touches take no memory.
+    table = np.zeros((1000, 40_000))
+    _compare(_compile("return x[:, 3] * 2.0", "x"), lambda call: (table[:, :8],), replayed=False)
+    _compare(_compile("return x[:, 3] * 2.0", "x"), lambda call: (table[:100, :8],), replayed=True)

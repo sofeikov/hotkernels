@@ -1556,15 +1556,10 @@ frame_can_pop_fast(PyThreadState *tstate, struct _PyInterpreterFrame *frame)
     return (PyObject **)frame > &chunk->data[0] && (PyObject **)frame < tstate->datastack_top;
 }
 
+/* Say whether a tool of `sys.monitoring` watches this code object, or one nested in it, by itself. */
 static inline int
-monitoring_is_active(PyThreadState *tstate, PyCodeObject *code)
+code_is_monitored(PyCodeObject *code)
 {
-    const uint8_t *global_tools = tstate->interp->monitors.tools;
-    for (size_t i = 0; i < sizeof(tstate->interp->monitors.tools); i++) {
-        if (global_tools[i] != 0) {
-            return 1;
-        }
-    }
     _PyCoMonitoringData *mon = code->_co_monitoring;
     if (mon != NULL) {
         const uint8_t *local_tools = mon->local_monitors.tools;
@@ -1574,7 +1569,26 @@ monitoring_is_active(PyThreadState *tstate, PyCodeObject *code)
             }
         }
     }
+    PyObject *consts = code->co_consts;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(consts); i++) {
+        PyObject *item = PyTuple_GET_ITEM(consts, i);
+        if (PyCode_Check(item) && code_is_monitored((PyCodeObject *)item)) {
+            return 1;
+        }
+    }
     return 0;
+}
+
+static inline int
+monitoring_is_active(PyThreadState *tstate, PyCodeObject *code)
+{
+    const uint8_t *global_tools = tstate->interp->monitors.tools;
+    for (size_t i = 0; i < sizeof(tstate->interp->monitors.tools); i++) {
+        if (global_tools[i] != 0) {
+            return 1;
+        }
+    }
+    return code_is_monitored(code);
 }
 
 static inline int
@@ -1620,6 +1634,33 @@ frame_clear_and_pop_fast(PyThreadState *tstate, struct _PyInterpreterFrame *fram
     Py_DECREF(frame->f_code);
 #endif
     tstate->datastack_top = (PyObject **)frame;
+}
+
+/* What waits for the interpreter while a tape runs a long loop. */
+enum { WAITING_NOTHING = 0, WAITING_THREAD, WAITING_EVENT };
+
+/* Ask what the interpreter would do at a backward jump: give the lock to another thread, or run a
+ * signal handler or raise an exception that another thread has sent. */
+static inline int
+interpreter_waits_for(PyThreadState *tstate)
+{
+#if PY_VERSION_HEX >= 0x030D0000
+    uintptr_t bits = _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker);
+    if (bits & (_PY_SIGNALS_PENDING_BIT | _PY_ASYNC_EXCEPTION_BIT)) {
+        return WAITING_EVENT;
+    }
+    return (bits & _PY_GIL_DROP_REQUEST_BIT) ? WAITING_THREAD : WAITING_NOTHING;
+#else
+    PyInterpreterState *interp = tstate->interp;
+    if (!_Py_atomic_load_relaxed(&interp->ceval.eval_breaker)) {
+        return WAITING_NOTHING;
+    }
+    if (tstate->async_exc != NULL ||
+        (_Py_atomic_load_relaxed(&_PyRuntime.ceval.signals_pending) && _Py_ThreadCanHandleSignals(interp))) {
+        return WAITING_EVENT;
+    }
+    return _Py_atomic_load_relaxed(&interp->ceval.gil_drop_request) ? WAITING_THREAD : WAITING_NOTHING;
+#endif
 }
 
 #else /* !REPLAY_SUPPORTED */
@@ -1774,9 +1815,9 @@ void replay_code_key_free(CodeKey *k);
 int replay_code_key_equal(const CodeKey *a, const CodeKey *b);
 int replay_is_immutable_primitive(PyObject *obj, int depth);
 int replay_primitive_equal(PyObject *a, PyObject *b, int depth);
-int replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals);
+int replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals, PyObject *f_builtins);
 int replay_helper_note_seen(GlobalGuard *g, PyObject *cur);
-int replay_helper_is_as_seen(GlobalGuard *g, PyObject *f_globals);
+int replay_helper_is_as_seen(GlobalGuard *g, PyObject *f_globals, PyObject *f_builtins);
 size_t replay_cache_size(void);
 void replay_cache_insert(PyCodeObject *code, Tape *t);
 int replay_cache_attach(PyCodeObject *code, CodeEntry *entry);

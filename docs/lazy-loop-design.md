@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: implemented through Phase 6 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#547](https://github.com/sofeikov/hotkernels/issues/547)). A full polyhedral tiling/skewing scheduler and speculative runtime conflict checking remain optional future backends.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: implemented through Phase 6 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#547](https://github.com/sofeikov/hotkernels/issues/547)). A full polyhedral tiling/skewing scheduler and speculative runtime conflict checking remain optional future backends.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). The package ships it as part of `hotkernels.install(replay=True)`; the lazy graph around it is developed in [`prototypes/lazy/`](../prototypes/lazy/).
 
 ## Summary
 
@@ -680,8 +680,8 @@ and optimizer.
 
 ### Capture, validation and fallback invariants
 
-- **Instrumented `range`.** During tracing only, `range` is shadowed in the
-  function globals and yields affine `_TracedInt` induction values for counted
+- **Instrumented `range`.** During tracing only, `range` is replaced in the
+  private namespace that the traced copy of the function runs in, and yields affine `_TracedInt` induction values for counted
   loops with step 1 and at least two iterations. Iteration 0 is recorded as a
   template (ops, canonical buffers, scalar slots and dynamic slots), iteration
   1 is validated against the template with the exact same canonical IDs and

@@ -12,7 +12,9 @@ from __future__ import annotations
 import contextlib
 import gc
 import signal
+import sys
 import threading
+import time
 import types
 import warnings
 import weakref
@@ -25,6 +27,7 @@ import pytest
 
 import replay_programs
 from hotkernels import lazy, replay
+from hotkernels.lazy import fuse
 from hotkernels.lazy.replay_surroundings import Surroundings
 
 pytestmark = pytest.mark.skipif(not replay.supported(), reason="replay needs a supported CPython build")
@@ -35,6 +38,10 @@ CALLS = 8
 CHANGE = 4
 # Seconds after which the alarm of a test goes off. The functions it interrupts run longer.
 ALARM_SECONDS = 0.02
+# Iterations of a loop that a tape runs for about a tenth of a second.
+LONG_TRIPS = 1_000_000
+# Number of the tool that a test registers with `sys.monitoring`. Debuggers, coverage and profilers use others.
+MONITORING_TOOL = 3
 # NumPy's version as numbers, for what later versions deprecate.
 NUMPY_VERSION = tuple(int(part) for part in np.__version__.split(".")[:2])
 # Globals that the functions below read. Tests that change one restore it with `monkeypatch`.
@@ -784,3 +791,260 @@ def test_lazy_stand_in_of_a_submodule_is_not_numpy() -> None:
         x, = _vector(call)
         assert np.array_equal(np.asarray(scope["f"](x)), np.outer(x, x))
     assert replay.stats()["hits"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Order, identity and surroundings that equal values can hide
+# ---------------------------------------------------------------------------
+
+def _run_calls(source: str, arguments: Callable[[int], tuple[Any, ...]], **names: Any) -> tuple[list[Any], int]:
+    """Call the function `f` of a new module, with and without replay, and check that nothing differs.
+
+    Args:
+        source: Source of the module.
+        arguments: Makes the arguments of a call from its number.
+        **names: Other globals of the module.
+
+    Returns:
+        The results, and how many of the calls were replayed.
+    """
+    results = []
+    for replayed in (False, True):
+        scope = {"np": np, **names}
+        exec(source, scope)  # noqa: S102 - the source is written in this file
+        results.append([_outcome(scope["f"], arguments(call), replayed) for call in range(CALLS)])
+    assert results[0] == results[1]
+    return results[0], replay.stats()["hits"]
+
+
+SET_LOOP = "def {name}(x):\n    for k in {{{items}}}:\n        x = x * 0.5 + k\n    return x\n"
+
+
+def test_two_modules_whose_sets_differ_in_order() -> None:
+    """Equal set literals that are iterated in another order make another function."""
+    (first, _), (second, hits) = (_run_calls(SET_LOOP.format(name="f", items=items), _vector)
+                                  for items in ("0, 8, 16", "16, 8, 0"))
+    assert hits > 0
+    assert first != second, "the test needs two sets with another order"
+
+
+def test_helper_defined_again_with_its_set_in_another_order() -> None:
+    """A helper with the same set in another order is another helper."""
+    results = []
+    for replayed in (False, True):
+        scope: dict[str, Any] = {"np": np}
+        exec(SET_LOOP.format(name="h", items="0, 8, 16") + "def f(x): return h(x * 1.0)", scope)  # noqa: S102
+        outcomes = []
+        for call in range(CALLS):
+            if call == CHANGE:
+                exec(SET_LOOP.format(name="h", items="16, 8, 0"), scope)  # noqa: S102
+            outcomes.append(_outcome(scope["f"], _vector(call), replayed))
+        results.append(outcomes)
+    assert results[0] == results[1]
+    assert replay.stats()["hits"] > 0
+
+
+def test_loop_that_turns_a_set_round() -> None:
+    """A loop is not recorded once when each iteration sees the same set in another order."""
+    source = """
+def f(x):
+    s = {0, 8, 16}
+    for i in range(12):
+        x[:] = x * 0.5 + (1.0 if list(s)[0] == 16 else 2.0)
+        s = set(list(s)[1:] + list(s)[:1])
+    return x
+"""
+    _, hits = _run_calls(source, _vector)
+    assert hits > 0
+
+
+def test_loop_in_which_nan_objects_change_places() -> None:
+    """Two NaNs with the same bits are two states of a loop that looks for them in a container."""
+    source = """
+def f(x):
+    a, b, c = NANS
+    third = c
+    for i in range(12):
+        x[:] = x * 0.5 + (1.0 if a in (third,) else 2.0)
+        a, b, c = b, c, a
+    return x
+"""
+    _, hits = _run_calls(source, _vector, NANS=tuple(float("nan") for _ in range(3)))
+    assert hits > 0
+
+
+@pytest.mark.parametrize("result", ["fill", "min(fill, 2.0)", "h(fill)"])
+def test_returned_nan_is_the_argument(result: str) -> None:
+    """A NaN that a function hands back is the object of this call, which `in` finds in a list."""
+    fresh = [float("nan") for _ in range(CALLS)]
+    source = f"def h(v): return v\ndef f(x, fill, known):\n    x += 1.0\n    return {result}"
+    for objects, replayed in ((fresh, False), ([NAN] * CALLS, True)):
+        replay.clear()
+        scope: dict[str, Any] = {"np": np}
+        exec(source, scope)  # noqa: S102 - the source is written in this file
+        replay.enable()
+        got = [scope["f"](*_vector(call), objects[call], 1.0) in [objects[call]] for call in range(CALLS)]
+        replay.disable()
+        assert got == [True] * CALLS
+        assert (replay.stats()["hits"] > 0) == replayed
+
+
+def test_returned_nan_that_the_function_made() -> None:
+    """A function that makes a NaN makes another one on each call."""
+    scope: dict[str, Any] = {"np": np}
+    exec("def f(x, v):\n    x += 1.0\n    return -v", scope)  # noqa: S102 - the source is written in this file
+    replay.enable()
+    results = [scope["f"](*_vector(call), NAN) for call in range(CALLS)]
+    replay.disable()
+    assert len({id(value) for value in results}) == CALLS
+    # The usual constant stays one object.
+    exec("def g(x):\n    x += 1.0\n    return np.nan", scope)  # noqa: S102 - the source is written in this file
+    replay.enable()
+    assert all(scope["g"](*_vector(call)) is np.nan for call in range(CALLS))
+    replay.disable()
+    assert replay.stats()["hits"] > 0
+
+
+def test_slices_with_a_nan() -> None:
+    """Python compares two slices as tuples, and so finds one NaN object equal to itself."""
+    source = "def f(x, a, b): return x * (1.0 if slice(a) == slice(b) else 2.0)"
+    other = float("nan")
+    _, hits = _run_calls(source, lambda call: (*_vector(call), NAN, NAN if call < CHANGE else other))
+    assert hits > 0
+
+
+def test_helper_with_other_builtins_than_its_caller() -> None:
+    """A helper that was made under other builtins uses those."""
+    results = []
+    for replayed in (False, True):
+        names = {"abs": abs, "float": float}
+        scope: dict[str, Any] = {"np": np, "__builtins__": names}
+        helper = "def h(x): return x * float(abs(-2.0))\n"
+        exec(helper + "def f(x): return h(x) + 1.0", scope)  # noqa: S102 - the source is written in this file
+        outcomes = []
+        for call in range(CALLS):
+            if call == CHANGE:
+                scope["__builtins__"] = {**names, "abs": lambda value: 5.0}
+                exec(helper, scope)  # noqa: S102 - the source is written in this file
+            outcomes.append(_outcome(scope["f"], _vector(call), replayed))
+        results.append(outcomes)
+    assert results[0] == results[1]
+    assert results[0][0] != results[0][-1]
+    assert replay.stats()["hits"] > 0
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("first", [0, CHANGE])
+def test_monitoring_of_one_function(first: int, nested: bool) -> None:
+    """A tool that watches only a helper, or a function inside the hot one, gets each event once."""
+    monitoring = sys.monitoring
+    source = ("def f(x):\n    h = lambda v: v * 2.0\n    return h(x) + 1.0" if nested else
+              "def h(x): return x * 2.0\ndef f(x): return h(x) + 1.0")
+    counts = []
+    for replayed in (False, True):
+        scope: dict[str, Any] = {"np": np}
+        exec(source, scope)  # noqa: S102 - the source is written in this file
+        watched = (next(c for c in scope["f"].__code__.co_consts if isinstance(c, types.CodeType)) if nested
+                   else scope["h"].__code__)
+        seen: list[str] = []
+        monitoring.use_tool_id(MONITORING_TOOL, "test")
+        try:
+            monitoring.register_callback(MONITORING_TOOL, monitoring.events.PY_START,
+                                         lambda code, offset: seen.append(code.co_name))
+            for call in range(CALLS):
+                if call == first:
+                    monitoring.set_local_events(MONITORING_TOOL, watched, monitoring.events.PY_START)
+                _outcome(scope["f"], _vector(call), replayed)
+            monitoring.set_local_events(MONITORING_TOOL, watched, 0)
+        finally:
+            monitoring.free_tool_id(MONITORING_TOOL)
+        counts.append(len(seen))
+    assert counts == [CALLS - first] * 2
+
+
+def _long_loop(x: np.ndarray, n: int) -> np.ndarray:
+    """Update two elements many times, which a tape does without running Python."""
+    for _ in range(n):
+        x[0] = x[0] * 0.5 + 1.0
+        x[1] = x[0] + x[1] * 0.5
+    return x
+
+
+def _time_of_long_loop() -> float:
+    """Record `_long_loop` and give the seconds of one replayed call."""
+    replay.enable()
+    for _ in range(3):
+        started = time.perf_counter()
+        _long_loop(np.ones(8), LONG_TRIPS)
+    assert replay.stats()["hits"] > 0
+    return time.perf_counter() - started
+
+
+def test_signal_handler_ends_a_long_loop_of_a_tape() -> None:
+    """A handler runs while a tape is in a loop, and what it raises ends the call."""
+    whole = _time_of_long_loop()
+    previous = signal.signal(signal.SIGALRM, _on_alarm)
+    x = np.ones(8)
+    try:
+        started = time.perf_counter()
+        signal.setitimer(signal.ITIMER_REAL, whole / 20)
+        with pytest.raises(Timeout):
+            _long_loop(x, LONG_TRIPS)
+        took = time.perf_counter() - started
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert took < whole / 2
+
+
+def test_other_threads_run_during_a_long_loop_of_a_tape() -> None:
+    """A tape in a loop gives the interpreter lock to a thread that waits for it."""
+    whole = _time_of_long_loop()
+    ticks: list[float] = []
+    done = threading.Event()
+
+    def tick() -> None:
+        """Note the time again and again."""
+        while not done.is_set():
+            ticks.append(time.perf_counter())
+            time.sleep(whole / 200)
+
+    thread = threading.Thread(target=tick)
+    thread.start()
+    hits = replay.stats()["hits"]
+    started = time.perf_counter()
+    _long_loop(np.ones(8), LONG_TRIPS)
+    ended = time.perf_counter()
+    done.set()
+    thread.join()
+    assert replay.stats()["hits"] == hits + 1
+    assert sum(started < tick < ended for tick in ticks) >= 3
+
+
+def test_planning_grows_with_the_length_of_a_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The work of planning an unrolled loop does not grow with the square of its length."""
+    source = """
+def f(w, g):
+    lr = 0.1
+    for t in range(STEPS):
+        lr = lr * 0.99
+        w = w * 0.999 - lr * g
+    return w
+"""
+    planned: list[int] = []
+    plan = fuse.plan_for_outer
+
+    def count(todo: list[Any], **options: Any) -> Any:
+        """Note how many operations are planned together, and plan them."""
+        planned.append(len(todo))
+        return plan(todo, **options)
+
+    monkeypatch.setattr(fuse, "plan_for_outer", count)
+    work = {}
+    for size in (4, 100):
+        for steps in (60, 240):
+            planned.clear()
+            _, hits = _run_calls(source, lambda call, size=size: (np.ones(size) + call, np.ones(size)), STEPS=steps)
+            assert hits > 0
+            work[steps] = sum(planned)
+        assert 0 < work[240] <= 5 * work[60]

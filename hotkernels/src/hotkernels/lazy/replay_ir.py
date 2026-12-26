@@ -421,6 +421,9 @@ def _shadow_array(arr: np.ndarray) -> np.ndarray:
     Returns:
         A writable ndarray over private storage with the same shape, dtype and
         byte strides as `arr`.
+
+    Raises:
+        _TraceAbort: When the array spans more than `MAX_SHADOW_SPAN_BYTES`, gaps included.
     """
     itemsize = arr.dtype.itemsize
     min_off = 0
@@ -433,6 +436,9 @@ def _shadow_array(arr: np.ndarray) -> np.ndarray:
         else:
             max_off += (dim - 1) * stride
     span = max(max_off - min_off, 0) + itemsize
+    if span > MAX_SHADOW_SPAN_BYTES:
+        # The copy keeps the gaps: a few columns of a large table would need the memory of the whole table.
+        raise _TraceAbort("an array that lies scattered over too much memory")
     storage = bytearray(span)
     shadow = np.ndarray(arr.shape, dtype=arr.dtype, buffer=storage, offset=-min_off, strides=arr.strides)
     if arr.size:

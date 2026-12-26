@@ -415,7 +415,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                 }
                 break;
             case GG_HELPER:
-                if (!replay_helper_snapshot_matches(g, cur, f_globals)) {
+                if (!replay_helper_snapshot_matches(g, cur, f_globals, f_builtins)) {
                     return 0;
                 }
                 break;
@@ -470,7 +470,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
     } else {
         for (int i = 0; i < t->n_helper_guards; i++) {
-            if (!replay_helper_is_as_seen(&t->global_guards[i], f_globals)) {
+            if (!replay_helper_is_as_seen(&t->global_guards[i], f_globals, f_builtins)) {
                 return 0;
             }
         }
@@ -1200,6 +1200,7 @@ int
 replay_tape_execute(Tape *t, PyObject **out_result)
 {
     unsigned int err_mask = t->err_mask;
+    PyThreadState *tstate = PyThreadState_Get();
 
     int may_race = other_threads_exist();
 
@@ -1295,6 +1296,15 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             npy_intp cur = dyn[op->dyn_idx];
             npy_intp trip = (op->count_dyn_idx >= 0) ? dyn[op->count_dyn_idx] : op->n;
             if (cur - op->m + 1 < trip) {
+                /* A plain loop lets signal handlers and other threads run at each backward jump. The tape
+                 * holds its arrays and is marked as in use, so another thread may run here. A handler may
+                 * raise, so the call starts again as plain Python, with the arrays as they were. */
+                int waiting = interpreter_waits_for(tstate);
+                if (waiting == WAITING_EVENT) goto runtime_fallback;
+                if (waiting == WAITING_THREAD) {
+                    Py_BEGIN_ALLOW_THREADS
+                    Py_END_ALLOW_THREADS
+                }
                 set_dyn_int(t, op->dyn_idx, cur + 1);
                 pc = (int)op->k + 1;
                 continue;
@@ -2040,6 +2050,17 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (scalar2) {
                 const ScalarVal *sv = op->in_scalar2 >= 0 ? &scalars[op->in_scalar2] : &op->c2v;
                 if (!load_scalar(sv, op->in_typenums[2], s2buf, &acc_fp_flags)) goto runtime_fallback;
+            }
+            if (op->runs_matter && t->bufs[op->out_buf].ndim > 1 &&
+                !((scalar0 || replay_same_memory_order(in0, &t->bufs[op->out_buf])) &&
+                  (scalar1 || replay_same_memory_order(in1, &t->bufs[op->out_buf])) &&
+                  (scalar2 || replay_same_memory_order(in2, &t->bufs[op->out_buf])))) {
+                const BufSpec *in[3] = {in0, in1, in2};
+                const void *scalar[3] = {s0buf, s1buf, s2buf};
+                if (!replay_exec_with_iterator(in, scalar, op->in_typenums, 3, &t->bufs[op->out_buf], fn, data)) {
+                    goto runtime_fallback;
+                }
+                break;
             }
             replay_exec_ternary_gen(in0, in1, in2, &t->bufs[op->out_buf],
                                     s0buf, s1buf, s2buf, scalar0, scalar1, scalar2,
