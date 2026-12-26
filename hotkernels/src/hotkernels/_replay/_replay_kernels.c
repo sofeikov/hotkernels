@@ -913,6 +913,46 @@ typedef struct {
     int is_red;
 } ReduceAxis;
 
+/* Compare the steps of two axes as NumPy's iterator does. An operand that stays in place along either
+ * axis says nothing. Any other wants the larger step outside, and the order of the axes in the array
+ * wins where two operands disagree.
+ *
+ * Returns 1 if the inner axis belongs outside the outer one, 0 if not, and -1 if no operand says. */
+static int
+reduce_axes_out_of_order(const ReduceAxis *outer, const ReduceAxis *inner, int has_mask)
+{
+    npy_intp steps[3][2] = {
+        {outer->out_st, inner->out_st}, {outer->in_st, inner->in_st}, {outer->w_st, inner->w_st},
+    };
+    int swap = -1;
+    for (int k = 0; k < (has_mask ? 3 : 2); k++) {
+        npy_intp a = steps[k][0] < 0 ? -steps[k][0] : steps[k][0];
+        npy_intp b = steps[k][1] < 0 ? -steps[k][1] : steps[k][1];
+        if (a == 0 || b == 0) continue;
+        if (b <= a) return 0;
+        swap = 1;
+    }
+    return swap;
+}
+
+/* Put the axes of a reduction, given in the order of the array, in the order in which NumPy visits them.
+ * A sum of floats depends on it in its last bits. */
+static void
+sort_reduce_axes(ReduceAxis *axes, int nax, int has_mask)
+{
+    for (int i = nax - 2; i >= 0; i--) {
+        ReduceAxis key = axes[i];
+        int to = i;
+        for (int j = i + 1; j < nax; j++) {
+            int swap = reduce_axes_out_of_order(&key, &axes[j], has_mask);
+            if (swap == 0) break;
+            if (swap == 1) to = j;
+        }
+        for (int j = i; j < to; j++) axes[j] = axes[j + 1];
+        axes[to] = key;
+    }
+}
+
 static void
 replay_fill_buf_bytes(BufSpec *out, const unsigned char *val, npy_intp es)
 {
@@ -1030,7 +1070,8 @@ replay_reduce_inner_seg(const char *in_p, char *out_p, npy_intp len,
             return 0;
         }
         char *op = inner_is_red ? out_p : (out_p + off * out_st);
-        if (first_init && off == 0) {
+        /* Along a kept axis each element starts its own result; along a reduced one only the first does. */
+        if (first_init && (off == 0 || !inner_is_red)) {
             if (inner_is_red) {
                 memcpy(op, cast_buf, (size_t)acc_es);
                 if (cnt > 1) {
@@ -1142,7 +1183,7 @@ replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out
         return 1;
     }
 
-    /* Build KEEPORDER axis schedule: drop size-1, stable-sort descending by |in_st| (0 first). */
+    /* The axes in the order in which NumPy's iterator visits them, without those of length 1. */
     int nd = in->ndim;
     if (nd > MAX_DIMS) return 0;
     ReduceAxis axes[MAX_DIMS];
@@ -1174,23 +1215,7 @@ replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out
         nax = 1;
     }
 
-    /* Stable insertion sort descending by |in_st|; treat in_st == 0 as largest (outermost). */
-    for (int i = 1; i < nax; i++) {
-        ReduceAxis key = axes[i];
-        uint64_t key_mag = (key.in_st == 0) ? UINT64_MAX : (uint64_t)(key.in_st < 0 ? -key.in_st : key.in_st);
-        int j = i - 1;
-        while (j >= 0) {
-            npy_intp js = axes[j].in_st;
-            uint64_t j_mag = (js == 0) ? UINT64_MAX : (uint64_t)(js < 0 ? -js : js);
-            if (j_mag < key_mag) {
-                axes[j + 1] = axes[j];
-                j--;
-            } else {
-                break;
-            }
-        }
-        axes[j + 1] = key;
-    }
+    sort_reduce_axes(axes, nax, where_buf != NULL);
 
     /* Coalesce adjacent axes sharing is_red with contiguous strides. */
     int c_nax = 1;

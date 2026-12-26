@@ -1104,6 +1104,25 @@ keep_flags(unsigned int *acc, int raises_no_flag)
     }
 }
 
+/* Convert a scalar operand to the type that an operation reads. NumPy reports the flags of this conversion,
+ * such as "overflow" of 1e300 beside a float32 array, also where it reports none of the operation itself.
+ * Some loops, such as those of the comparisons, clear the flags, so they are read before the loop runs.
+ *
+ *   acc  flags of the call so far
+ *
+ * Returns 0 if there is no such conversion. */
+static inline int
+load_scalar(const ScalarVal *src, int typenum, void *dst, unsigned int *acc)
+{
+    if (!scalar_to_bytes(src, typenum, dst)) return 0;
+    if (src->typenum != typenum) {
+        /* The compiler must not move the conversion behind the reading of the flags. */
+        __asm__ __volatile__("" : : "r"(dst) : "memory");
+        *acc |= fp_flags_read();
+    }
+    return 1;
+}
+
 /* Say whether another thread could write to an array while a tape runs. The tape holds the
  * interpreter lock, but a loop of NumPy that another thread is in may have released it. */
 static int
@@ -1412,7 +1431,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 if (cur_n > 0) {
                     unsigned char s1b[16];
                     const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
-                    if (!scalar_to_bytes(sv, op->in_typenums[1], s1b)) goto runtime_fallback;
+                    if (!load_scalar(sv, op->in_typenums[1], s1b, &acc_fp_flags)) goto runtime_fallback;
                     char *args[3] = {
                         (char *)ptrs[op->in_bufs[0]],
                         (char *)s1b,
@@ -1433,7 +1452,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 if (cur_n > 0) {
                     unsigned char s0b[16];
                     const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
-                    if (!scalar_to_bytes(sv, op->in_typenums[0], s0b)) goto runtime_fallback;
+                    if (!load_scalar(sv, op->in_typenums[0], s0b, &acc_fp_flags)) goto runtime_fallback;
                     char *args[3] = {
                         (char *)s0b,
                         (char *)ptrs[op->in_bufs[1]],
@@ -1546,11 +1565,11 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             const BufSpec *in1 = scalar1 ? NULL : &t->bufs[op->in_bufs[1]];
             if (scalar0) {
                 const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
-                if (!scalar_to_bytes(sv, op->in_typenums[0], s0buf)) goto runtime_fallback;
+                if (!load_scalar(sv, op->in_typenums[0], s0buf, &acc_fp_flags)) goto runtime_fallback;
             }
             if (scalar1) {
                 const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
-                if (!scalar_to_bytes(sv, op->in_typenums[1], s1buf)) goto runtime_fallback;
+                if (!load_scalar(sv, op->in_typenums[1], s1buf, &acc_fp_flags)) goto runtime_fallback;
             }
             if (op->runs_matter && t->bufs[op->out_buf].ndim > 1 &&
                 !((scalar0 || replay_same_memory_order(in0, &t->bufs[op->out_buf])) &&
@@ -1819,14 +1838,14 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             char *args[3] = {NULL, NULL, NULL};
             if (nin == 1) {
                 const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
-                if (!scalar_to_bytes(sv, op->in_typenums[0], inbuf[0])) goto runtime_fallback;
+                if (!load_scalar(sv, op->in_typenums[0], inbuf[0], &acc_fp_flags)) goto runtime_fallback;
                 args[0] = (char *)inbuf[0];
                 args[1] = (char *)outbuf;
             } else {
                 const ScalarVal *sv0 = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
                 const ScalarVal *sv1 = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
-                if (!scalar_to_bytes(sv0, op->in_typenums[0], inbuf[0])) goto runtime_fallback;
-                if (!scalar_to_bytes(sv1, op->in_typenums[1], inbuf[1])) goto runtime_fallback;
+                if (!load_scalar(sv0, op->in_typenums[0], inbuf[0], &acc_fp_flags)) goto runtime_fallback;
+                if (!load_scalar(sv1, op->in_typenums[1], inbuf[1], &acc_fp_flags)) goto runtime_fallback;
                 args[0] = (char *)inbuf[0];
                 args[1] = (char *)inbuf[1];
                 args[2] = (char *)outbuf;
@@ -1948,15 +1967,15 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             const BufSpec *in2 = scalar2 ? NULL : &t->bufs[op->in_bufs[2]];
             if (scalar0) {
                 const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
-                if (!scalar_to_bytes(sv, op->in_typenums[0], s0buf)) goto runtime_fallback;
+                if (!load_scalar(sv, op->in_typenums[0], s0buf, &acc_fp_flags)) goto runtime_fallback;
             }
             if (scalar1) {
                 const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
-                if (!scalar_to_bytes(sv, op->in_typenums[1], s1buf)) goto runtime_fallback;
+                if (!load_scalar(sv, op->in_typenums[1], s1buf, &acc_fp_flags)) goto runtime_fallback;
             }
             if (scalar2) {
                 const ScalarVal *sv = op->in_scalar2 >= 0 ? &scalars[op->in_scalar2] : &op->c2v;
-                if (!scalar_to_bytes(sv, op->in_typenums[2], s2buf)) goto runtime_fallback;
+                if (!load_scalar(sv, op->in_typenums[2], s2buf, &acc_fp_flags)) goto runtime_fallback;
             }
             replay_exec_ternary_gen(in0, in1, in2, &t->bufs[op->out_buf],
                                     s0buf, s1buf, s2buf, scalar0, scalar1, scalar2,
@@ -2024,7 +2043,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             unsigned char sbuf[16];
             if (is_scalar) {
                 const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
-                if (!scalar_to_bytes(sv, db->typenum, sbuf)) goto runtime_fallback;
+                if (!load_scalar(sv, db->typenum, sbuf, &acc_fp_flags)) goto runtime_fallback;
             }
             if (!replay_exec_scatter_2d(rb, cb, vb, db, sbuf, is_scalar, lr)) {
                 goto runtime_fallback;
@@ -2055,25 +2074,25 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             switch (sb->typenum) {
             case NPY_DOUBLE: {
                 double c;
-                if (!scalar_to_bytes(sv, NPY_DOUBLE, &c)) goto runtime_fallback;
+                if (!load_scalar(sv, NPY_DOUBLE, &c, &acc_fp_flags)) goto runtime_fallback;
                 bm_cmp_scalar_f64((const double *)src, dst, (size_t)n, op->subop, c);
                 break;
             }
             case NPY_FLOAT: {
                 float c;
-                if (!scalar_to_bytes(sv, NPY_FLOAT, &c)) goto runtime_fallback;
+                if (!load_scalar(sv, NPY_FLOAT, &c, &acc_fp_flags)) goto runtime_fallback;
                 bm_cmp_scalar_f32((const float *)src, dst, (size_t)n, op->subop, c);
                 break;
             }
             case NPY_INT64: {
                 int64_t c;
-                if (!scalar_to_bytes(sv, NPY_INT64, &c)) goto runtime_fallback;
+                if (!load_scalar(sv, NPY_INT64, &c, &acc_fp_flags)) goto runtime_fallback;
                 bm_cmp_scalar_i64((const int64_t *)src, dst, (size_t)n, op->subop, c);
                 break;
             }
             case NPY_INT32: {
                 int32_t c;
-                if (!scalar_to_bytes(sv, NPY_INT32, &c)) goto runtime_fallback;
+                if (!load_scalar(sv, NPY_INT32, &c, &acc_fp_flags)) goto runtime_fallback;
                 bm_cmp_scalar_i32((const int32_t *)src, dst, (size_t)n, op->subop, c);
                 break;
             }
@@ -2111,25 +2130,25 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             switch (sb->typenum) {
             case NPY_DOUBLE: {
                 double c1, c2;
-                if (!scalar_to_bytes(sv0, NPY_DOUBLE, &c1) || !scalar_to_bytes(sv1, NPY_DOUBLE, &c2)) goto runtime_fallback;
+                if (!load_scalar(sv0, NPY_DOUBLE, &c1, &acc_fp_flags) || !load_scalar(sv1, NPY_DOUBLE, &c2, &acc_fp_flags)) goto runtime_fallback;
                 bm_cmp_range_f64((const double *)src, dst, (size_t)n, op->subop, c1, op->bm_op2, c2, op->bm_combine);
                 break;
             }
             case NPY_FLOAT: {
                 float c1, c2;
-                if (!scalar_to_bytes(sv0, NPY_FLOAT, &c1) || !scalar_to_bytes(sv1, NPY_FLOAT, &c2)) goto runtime_fallback;
+                if (!load_scalar(sv0, NPY_FLOAT, &c1, &acc_fp_flags) || !load_scalar(sv1, NPY_FLOAT, &c2, &acc_fp_flags)) goto runtime_fallback;
                 bm_cmp_range_f32((const float *)src, dst, (size_t)n, op->subop, c1, op->bm_op2, c2, op->bm_combine);
                 break;
             }
             case NPY_INT64: {
                 int64_t c1, c2;
-                if (!scalar_to_bytes(sv0, NPY_INT64, &c1) || !scalar_to_bytes(sv1, NPY_INT64, &c2)) goto runtime_fallback;
+                if (!load_scalar(sv0, NPY_INT64, &c1, &acc_fp_flags) || !load_scalar(sv1, NPY_INT64, &c2, &acc_fp_flags)) goto runtime_fallback;
                 bm_cmp_range_i64((const int64_t *)src, dst, (size_t)n, op->subop, c1, op->bm_op2, c2, op->bm_combine);
                 break;
             }
             case NPY_INT32: {
                 int32_t c1, c2;
-                if (!scalar_to_bytes(sv0, NPY_INT32, &c1) || !scalar_to_bytes(sv1, NPY_INT32, &c2)) goto runtime_fallback;
+                if (!load_scalar(sv0, NPY_INT32, &c1, &acc_fp_flags) || !load_scalar(sv1, NPY_INT32, &c2, &acc_fp_flags)) goto runtime_fallback;
                 bm_cmp_range_i32((const int32_t *)src, dst, (size_t)n, op->subop, c1, op->bm_op2, c2, op->bm_combine);
                 break;
             }

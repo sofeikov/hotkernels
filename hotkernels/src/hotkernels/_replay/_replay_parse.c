@@ -579,6 +579,23 @@ bufs_are_one_row(const BufSpec *a, const BufSpec *b)
     return 1;
 }
 
+/* 1 if the strides of `b` are those that NumPy gives a new array in C order. A program can read the
+ * stride of an axis of length 1 too, although no element depends on it. */
+static int
+strides_are_c_order(const BufSpec *b)
+{
+    npy_intp stride = (npy_intp)dtype_itemsize(b->typenum);
+    for (int d = b->ndim - 1; d >= 0; d--) {
+        if (b->strides[d] != stride) {
+            return 0;
+        }
+        if (b->dims[d] > 0) {
+            stride *= b->dims[d];
+        }
+    }
+    return 1;
+}
+
 /* 1 for the element types that dtype_itemsize and the kernels know. */
 static int
 typenum_is_supported(int typenum)
@@ -1304,7 +1321,7 @@ bufs_are_sound(Tape *t)
             if (!buf_is_dense(b)) {
                 return 0;
             }
-            b->custom_strides = !buf_is_c_contiguous(b);
+            b->custom_strides = !strides_are_c_order(b);
         } else if (b->kind != BUF_INPUT && b->kind != BUF_BITMASK && b->kind != BUF_UNUSED) {
             return 0;
         }

@@ -437,7 +437,7 @@ def test_dynamic_where_empty_count_fallback_emits_warning():
 
 
 def test_out_same_cast_strided_overlap_and_readonly():
-    """`out=` writes directly, casts across dtypes, handles strided/overlapping views, and rejects readonly."""
+    """`out=` writes directly, handles strided/overlapping views, and leaves a cast or a read-only array to NumPy."""
     rng = np.random.default_rng(53)
     x = rng.standard_normal((6, 20))
     x32 = x.astype(np.float32)
@@ -451,14 +451,15 @@ def test_out_same_cast_strided_overlap_and_readonly():
     def var_out(a, o):
         return np.var(a, axis=1, ddof=1, out=o)
 
-    for fn, src, dt in [
-        (sum_out, x, np.float64),
-        (sum_out, x, np.float32),
-        (sum_out, x32, np.float64),
-        (mean_out, x, np.float64),
-        (mean_out, x, np.float32),
-        (var_out, x, np.float64),
-        (var_out, x32, np.float64),
+    # NumPy converts the running value to the type of `out` whenever its buffer is done, which the engine does not.
+    for fn, src, dt, replayed in [
+        (sum_out, x, np.float64, True),
+        (sum_out, x, np.float32, False),
+        (sum_out, x32, np.float64, True),
+        (mean_out, x, np.float64, True),
+        (mean_out, x, np.float32, False),
+        (var_out, x, np.float64, True),
+        (var_out, x32, np.float64, True),
     ]:
         ref = np.empty(6, dtype=dt)
         fn(src, ref)
@@ -470,7 +471,7 @@ def test_out_same_cast_strided_overlap_and_readonly():
             ret = fn(src, dst)
             assert ret is dst
             _assert_bit_equal(dst, ref)
-            assert replay.stats()["hits"] >= 1
+            assert (replay.stats()["hits"] >= 1) == replayed
         finally:
             replay.disable()
 
