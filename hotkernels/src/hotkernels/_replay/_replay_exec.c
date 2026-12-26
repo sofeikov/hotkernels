@@ -740,6 +740,31 @@ new_output_array(const BufSpec *b)
                                         (npy_intp *)b->strides, NULL, 0, 0, NULL);
 }
 
+/* New one-dimensional array of `n` elements that is a view of an array of shape (n, 1), as `np.nonzero`
+ * returns it. */
+static PyArrayObject *
+new_column_view(npy_intp n, int typenum)
+{
+    npy_intp column[2] = {n, 1};
+    PyObject *base = PyArray_SimpleNew(2, column, typenum);
+    if (base == NULL) {
+        return NULL;
+    }
+    npy_intp stride = (npy_intp)dtype_itemsize(typenum);
+    PyObject *view = PyArray_New(&PyArray_Type, 1, &n, typenum, &stride, PyArray_DATA((PyArrayObject *)base), 0,
+                                 NPY_ARRAY_WRITEABLE, NULL);
+    if (view == NULL) {
+        Py_DECREF(base);
+        return NULL;
+    }
+    /* Takes the reference to `base`, also when it fails. */
+    if (PyArray_SetBaseObject((PyArrayObject *)view, base) < 0) {
+        Py_DECREF(view);
+        return NULL;
+    }
+    return (PyArrayObject *)view;
+}
+
 /* Build one node of the return value. NULL without a Python exception means that this call has no
  * exact result here, and the caller runs the function in plain Python instead. */
 static PyObject *
@@ -768,7 +793,8 @@ build_return_node(Tape *t, int idx)
         if (cur_len < 0) {
             return NULL;
         }
-        PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(1, &cur_len, b->typenum);
+        PyArrayObject *arr = r->base_slot >= 0 ? new_column_view(cur_len, b->typenum)
+                                               : (PyArrayObject *)PyArray_SimpleNew(1, &cur_len, b->typenum);
         if (arr == NULL) {
             return NULL;
         }
@@ -1177,6 +1203,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     npy_intp *dyn = t->dyn_ints;
 
     int last_raises_no_flag = 0;
+    int last_may_raise = 0;
     int pc = 0;
     while (pc < t->n_ops) {
         const TapeOp *op = &t->ops[pc];
@@ -1185,6 +1212,9 @@ replay_tape_execute(Tape *t, PyObject **out_result)
          * end, so what earlier operations raised is kept here before each one. */
         keep_flags(&acc_fp_flags, last_raises_no_flag);
         last_raises_no_flag = op->raises_no_flag;
+        /* The loop of an integer `np.power` sets a Python exception for a negative exponent. */
+        if (last_may_raise && PyErr_Occurred()) goto runtime_fallback;
+        last_may_raise = op->opcode == OP_UFUNC_BINARY && PyTypeNum_ISINTEGER(op->out_typenum);
         switch (op->opcode) {
         case OP_SET_DYN_CONST: {
             set_dyn_int(t, op->dyn_idx, op->m);
@@ -2277,6 +2307,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         replay_g_stats.fp_fallbacks++;
         goto discard_and_fallback;
     }
+    if (PyErr_Occurred()) goto runtime_fallback;
 
     PyObject *ret = build_return_node(t, t->ret_root);
     if (ret == NULL) {
@@ -2313,6 +2344,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     return 1;
 
 runtime_fallback:
+    /* The plain call that follows raises the exception of a loop itself. */
+    PyErr_Clear();
     replay_g_stats.runtime_fallbacks++;
 discard_and_fallback:
     tape_abandon(t);

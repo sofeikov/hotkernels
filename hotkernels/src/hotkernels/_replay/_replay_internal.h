@@ -763,9 +763,34 @@ replay_cast_bytes(const void *src, int st, void *dst, int dt)
     (void)is_float;
 }
 
+/* 1 unless `src` is an integer that the integer type `typenum` cannot hold. */
+static inline int
+whole_number_fits(const ScalarVal *src, int typenum)
+{
+    int from = replay_normalize_typenum(src->typenum);
+    int to = replay_normalize_typenum(typenum);
+    if (from == to || !PyTypeNum_ISINTEGER(from) || !PyTypeNum_ISINTEGER(to)) {
+        return 1;
+    }
+    unsigned char narrow[8];
+    int64_t before = 0, after = 0;
+    if (!replay_cast_bytes(&src->u, from, narrow, to) || !replay_cast_bytes(&src->u, from, &before, NPY_INT64) ||
+        !replay_cast_bytes(narrow, to, &after, NPY_INT64)) {
+        return 0;
+    }
+    /* Both casts through int64 keep the low 64 bits. Between int64 and uint64 the sign tells the rest. */
+    return before == after && (before >= 0 || PyTypeNum_ISUNSIGNED(from) == PyTypeNum_ISUNSIGNED(to));
+}
+
+/* Convert a scalar to the type of an element or of a loop. Returns 0 when NumPy may raise an error or a
+ * warning instead: for a number that the type cannot hold. NumPy raises `OverflowError` for an integer that
+ * is stored in an array of a signed type and wraps it elsewhere, and the plain call does either. */
 static inline int
 scalar_to_bytes(const ScalarVal *src, int typenum, void *dst)
 {
+    if (src->typenum != typenum && !whole_number_fits(src, typenum)) {
+        return 0;
+    }
     return replay_cast_bytes(&src->u, src->typenum, dst, typenum);
 }
 
@@ -847,6 +872,23 @@ buf_is_dense(const BufSpec *b)
         }
         placed |= 1U << found;
         expected *= b->dims[found];
+    }
+    return 1;
+}
+
+/* 1 if NumPy gives a new array of this shape the strides of `b`, those of the axes of length one included. */
+static inline int
+buf_has_default_strides(const BufSpec *b)
+{
+    if (b->nelems == 0) {
+        return 1;
+    }
+    npy_intp stride = (npy_intp)dtype_itemsize(b->typenum);
+    for (int d = b->ndim - 1; d >= 0; d--) {
+        if (b->strides[d] != stride) {
+            return 0;
+        }
+        stride *= b->dims[d];
     }
     return 1;
 }
@@ -1228,7 +1270,7 @@ enum {
 typedef struct {
     int kind;
     int slot;              /* buf_id or scalar_id */
-    int base_slot;         /* root buffer id for RET_VIEW */
+    int base_slot;         /* root buffer id for RET_VIEW; for RET_ARRAY, >= 0 if the array is a view of a column */
     int typenum;           /* NumPy type number for RET_NP_SCALAR */
     PyObject *const_obj;   /* strong ref for RET_CONST */
     int n_children;

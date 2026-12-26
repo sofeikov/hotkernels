@@ -1304,7 +1304,7 @@ bufs_are_sound(Tape *t)
             if (!buf_is_dense(b)) {
                 return 0;
             }
-            b->custom_strides = !buf_is_c_contiguous(b);
+            b->custom_strides = !buf_has_default_strides(b);
         } else if (b->kind != BUF_INPUT && b->kind != BUF_BITMASK && b->kind != BUF_UNUSED) {
             return 0;
         }
