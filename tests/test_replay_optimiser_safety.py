@@ -6,6 +6,7 @@ bit. The replay statistics must show that the later calls ran the tape, so a tes
 from __future__ import annotations
 
 import mmap
+import sys
 import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -33,6 +34,9 @@ IN_PLACE_LENGTHS = (1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 31, 33, 40, 100, 257, 409
 FLOAT_TYPES = (np.float32, np.float64)
 # Step and scale of the update tests. Neither is a power of two, so a second application changes the bits.
 STEP = 0.3
+# Flag of `mmap` for addresses without memory behind them. Python names it from 3.13 on; Linux needs it before that,
+# where the value is 0x4000, because it refuses a mapping larger than the machine's memory. macOS does not.
+NO_RESERVE = getattr(mmap, "MAP_NORESERVE", 0x4000 if sys.platform == "linux" else 0)
 # Elements of the arrays that lie far apart.
 FAR_ELEMENTS = 100
 # Random programs of the differential test, in batches that report on their own.
@@ -163,7 +167,7 @@ def test_strided_arrays_that_lie_far_apart(dtype: Any) -> None:
     size = np.dtype(dtype).itemsize
     distance = (2**32 - FAR_ELEMENTS) * size
     # Memory that is never touched costs nothing but addresses.
-    flags = mmap.MAP_PRIVATE | mmap.MAP_ANON | getattr(mmap, "MAP_NORESERVE", 0)
+    flags = mmap.MAP_PRIVATE | mmap.MAP_ANON | NO_RESERVE
     memory = mmap.mmap(-1, distance + FAR_ELEMENTS * size, flags=flags)
     low, high = (np.frombuffer(memory, dtype, FAR_ELEMENTS, offset) for offset in (0, distance))
     low[:], high[:] = _numbers(FAR_ELEMENTS, dtype), _numbers(FAR_ELEMENTS, dtype, 1)
