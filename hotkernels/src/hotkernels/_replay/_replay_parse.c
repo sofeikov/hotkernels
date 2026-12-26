@@ -1807,6 +1807,12 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                 }
             }
         } else if (in->kind == IN_DICT_FAST) {
+            PyObject *keys = PyDict_GetItemString(d, "dict_keys");
+            if (keys == NULL || !PyTuple_CheckExact(keys)) goto fail;
+            for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(keys); j++) {
+                if (!PyUnicode_CheckExact(PyTuple_GET_ITEM(keys, j))) goto fail;
+            }
+            in->key = Py_NewRef(keys);
             PyObject *dobj = PyDict_GetItemString(d, "dict_obj");
             in->dict_wd = replay_watch_dict_acquire(dobj);
             if (in->dict_wd != NULL) {
@@ -2063,6 +2069,8 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                     }
                 }
             }
+            /* Only the loop for one column and one row can keep the sign of a zero. */
+            if (op->subop != MATMUL_PLUS_ZERO && op->fast_kind != FAST_MATMUL_K1_F64) goto fail;
         } else if (op->opcode == OP_UFUNC_UNARY || op->opcode == OP_UFUNC_BINARY ||
                    op->opcode == OP_UFUNC_SCALAR || op->opcode == OP_UFUNC_TERNARY ||
                    (op->opcode == OP_MASK_ASSIGN && op->subop == MASK_UFUNC)) {

@@ -734,6 +734,8 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "BM_VAL_COMPRESSED", BM_VAL_COMPRESSED) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_HAS_INITIAL", RED_FLAG_HAS_INITIAL) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_KEEPDIMS", RED_FLAG_KEEPDIMS) < 0 ||
+        PyModule_AddIntConstant(m, "MATMUL_PLUS_ZERO", MATMUL_PLUS_ZERO) < 0 ||
+        PyModule_AddIntConstant(m, "MATMUL_KEEP_ZERO_SIGN", MATMUL_KEEP_ZERO_SIGN) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_WHERE_FALSE", RED_FLAG_WHERE_FALSE) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_SCALAR_OUT", RED_FLAG_SCALAR_OUT) < 0 ||
         PyModule_AddIntConstant(m, "ARGMIN_FLAG_KEEPDIMS", ARGMIN_FLAG_KEEPDIMS) < 0 ||

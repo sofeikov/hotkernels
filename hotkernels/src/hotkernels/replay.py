@@ -300,7 +300,6 @@ def _wrap_dict(tracer: _Tracer, arg: dict[str, Any], arg_idx: int) -> ReadOnlyDi
         "arg_idx": arg_idx,
         "dict_obj": arg,
         # The function may iterate over the dictionary, so its keys and their order are guarded.
-        "dict_len": len(arg),
         "dict_keys": tuple(arg),
     })
     kinds = (_replay.IN_DICT_ARRAY, _replay.IN_DICT_LAZY_ARRAY)

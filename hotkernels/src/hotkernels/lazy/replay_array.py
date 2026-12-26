@@ -596,7 +596,10 @@ class _TracedFloat(RecordedNumber):
         for item in inputs:
             if isinstance(item, (TracedArray, _TracedMask, _TracedScalar)):
                 return item.__array_ufunc__(ufunc, method, *inputs, **kwargs)
-        # Without a NumPy operand each Python float is a float64.
+        if any(isinstance(item, np.generic) and np.result_type(item.dtype, 1.0) != np.result_type(item.dtype, np.float64)
+               for item in inputs):
+            raise _TraceAbort("a Python float beside a scalar with less precision")
+        # Beside other Python floats, or NumPy scalars of that precision, it counts as a float64.
         return self._as_scalar().__array_ufunc__(
             ufunc, method, *[i._as_scalar() if isinstance(i, _TracedFloat) else i for i in inputs], **kwargs)
 
@@ -2205,12 +2208,22 @@ class TracedArray(RecordedValue):
             return self._generic_binary_ufunc(ufunc, other, reverse, inplace)
         return self if inplace else TracedArray(out_val, self._tracer, out_buf)
 
-    def _matmul(self, other: Any) -> TracedArray:
-        """Record matrix multiplication for 2D or batched 3D arrays and any dtype."""
+    def _matmul(self, other: Any, keep_zero_sign: bool = False) -> TracedArray:
+        """Record matrix multiplication for 2D or batched 3D arrays and any dtype.
+
+        Args:
+            other: Right operand.
+            keep_zero_sign: True for a product of one column and one row in
+                which NumPy stores -0 for a product of -0.
+
+        Returns:
+            The product.
+        """
         if self._tracer.current_mode() == "plain":
             return self._val @ _unwrap_plain(other)
         if not isinstance(other, TracedArray):
             raise _TraceAbort(f"unsupported matmul operand {type(other)}")
+        subop = _replay.MATMUL_KEEP_ZERO_SIGN if keep_zero_sign else _replay.MATMUL_PLUS_ZERO
         if (not self._view and not other._view
                 and not self._transposed and not other._transposed
                 and self._val.ndim == 2 and other._val.ndim == 2
@@ -2221,6 +2234,7 @@ class TracedArray(RecordedValue):
             _, N = other._val.shape
             self._tracer.emit({
                 "opcode": _replay.OP_MATMUL,
+                "subop": subop,
                 "in_bufs": (self._buf_id, other._buf_id),
                 "out": out_buf,
                 "n": M,
@@ -2256,6 +2270,7 @@ class TracedArray(RecordedValue):
         out_buf = lhs._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         lhs._tracer.emit({
             "opcode": _replay.OP_MATMUL,
+            "subop": subop,
             "ufunc": np.matmul,
             "in_bufs": (in0, in1),
             "out": out_buf,
@@ -3922,6 +3937,7 @@ class TracedArray(RecordedValue):
             return
         if self._len_dyn_idx >= 0:
             raise _TraceAbort("assignment into an array whose length depends on the data")
+        _check_real_target(np.asarray(_unwrap_plain(value)).dtype, self._val.dtype)
         if isinstance(value, _TracedInt):
             value = _index_operand(self._tracer, value, self._val.dtype)
         if isinstance(value, _TracedFloat):
@@ -4588,7 +4604,15 @@ def _dot(left: Any, right: Any) -> TracedArray:
             raise _TraceAbort("np.dot of matrices that BLAS does not take")
         if a.shape[1] == 1 and 1 in (a.shape[0], b.shape[1]):
             raise _TraceAbort("np.dot of a vector and a single number")
-    return left._matmul(right)
+    keep_zero_sign = False
+    if a.dtype == np.float64 and a.shape[1] == 1:
+        # Some BLAS routines store a * b, which can be -0, where `@` adds it to +0. Which one runs
+        # depends on the shapes and the layout.
+        negative = np.signbit(np.dot(np.full_like(a, -1.0), np.zeros_like(b)))
+        keep_zero_sign = bool(negative.all())
+        if negative.any() and not keep_zero_sign:
+            raise _TraceAbort("np.dot of a column and a row, whose zeros differ in sign")
+    return left._matmul(right, keep_zero_sign)
 
 
 def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: dict) -> Any:

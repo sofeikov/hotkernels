@@ -1767,26 +1767,27 @@ replay_clip_inplace_vec(double * restrict dst, npy_intp n, double lo, double hi)
 
 void
 replay_outer_product_k1(const double * restrict a, const double * restrict b,
-                 double * restrict c, npy_intp M, npy_intp N)
+                 double * restrict c, npy_intp M, npy_intp N, double zero)
 {
+    /* `zero` is what the sum of the products starts from: +0 turns a product of -0 into +0, and -0 keeps it. */
     for (npy_intp r = 0; r < M; r++) {
         double av = a[r];
         double * restrict cr = c + r * N;
         for (npy_intp j = 0; j < N; j++) {
-            cr[j] = av * b[j];
+            cr[j] = zero + av * b[j];
         }
     }
 }
 
 void
 replay_outer_add_k1(const double * restrict a, const double * restrict b,
-             double * restrict acc, npy_intp M, npy_intp N)
+             double * restrict acc, npy_intp M, npy_intp N, double zero)
 {
     for (npy_intp r = 0; r < M; r++) {
         double av = a[r];
         double * restrict cr = acc + r * N;
         for (npy_intp j = 0; j < N; j++) {
-            double prod = av * b[j];
+            double prod = zero + av * b[j];
             cr[j] = cr[j] + prod;
         }
     }

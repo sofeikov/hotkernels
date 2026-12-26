@@ -294,6 +294,25 @@ bind_lazy_input(Tape *t, InputSpec *in, PyObject *obj)
     return 1;
 }
 
+/* Say whether a dictionary holds exactly these keys in this order. The traced function may have
+ * iterated over it, or asked for its length. */
+static int
+dict_has_keys(PyObject *dict, PyObject *keys)
+{
+    if (PyDict_GET_SIZE(dict) != PyTuple_GET_SIZE(keys)) {
+        return 0;
+    }
+    PyObject *key, *value;
+    Py_ssize_t pos = 0, i = 0;
+    while (PyDict_Next(dict, &pos, &key, &value)) {
+        PyObject *want = PyTuple_GET_ITEM(keys, i++);
+        if (key != want && !(PyUnicode_CheckExact(key) && PyUnicode_Compare(key, want) == 0)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int
 tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
 {
@@ -446,6 +465,9 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                       d == in->cached_dict && in->dict_wd->ver == in->dict_ver);
             if (in->arg_idx < MAX_ARGS) {
                 dict_fast_ok[in->arg_idx] = ok;
+            }
+            if (!ok && !dict_has_keys(d, in->key)) {
+                return 0;
             }
             break;
         }
@@ -1122,6 +1144,9 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     while (pc < t->n_ops) {
         const TapeOp *op = &t->ops[pc];
         if (t->n_out_of_bounds > 0 && op_uses_out_of_bounds_view(t, op)) goto runtime_fallback;
+        /* Some of NumPy's loops (comparisons, negative, absolute) clear the flags when they start or
+         * end, so what earlier operations raised is kept here before each one. */
+        acc_fp_flags |= fp_flags_read();
         switch (op->opcode) {
         case OP_SET_DYN_CONST: {
             set_dyn_int(t, op->dyn_idx, op->m);
@@ -1246,7 +1271,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (op->fast_kind == FAST_MATMUL_K1_F64) {
                 replay_outer_product_k1((const double *)ptrs[op->in_bufs[0]],
                                         (const double *)ptrs[op->in_bufs[1]],
-                                        (double *)ptrs[op->out_buf], op->n, op->m);
+                                        (double *)ptrs[op->out_buf], op->n, op->m,
+                                        op->subop == MATMUL_KEEP_ZERO_SIGN ? -0.0 : 0.0);
                 break;
             }
             PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
@@ -1711,7 +1737,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         case OP_OUTER_ADD_K1: {
             replay_outer_add_k1((const double *)ptrs[op->in_bufs[0]],
                                 (const double *)ptrs[op->in_bufs[1]],
-                                (double *)ptrs[op->out_buf], op->n, op->m);
+                                (double *)ptrs[op->out_buf], op->n, op->m,
+                                op->subop == MATMUL_KEEP_ZERO_SIGN ? -0.0 : 0.0);
             break;
         }
         case OP_CONST_BYTES: {

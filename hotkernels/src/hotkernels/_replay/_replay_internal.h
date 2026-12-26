@@ -892,7 +892,7 @@ typedef struct {
     int ndim;
     npy_intp dims[MAX_DIMS];
     npy_intp strides[MAX_DIMS];
-    PyObject *key;         /* strong ref to str key for dict/global lookup */
+    PyObject *key;         /* strong ref to str key for dict/global lookup; for IN_DICT_FAST the tuple of all keys */
     /* For IN_DICT_FAST: fast pointer+version check avoids dict lookups. */
     WatchedDict *dict_wd;
     uint64_t dict_ver;
@@ -927,6 +927,12 @@ typedef struct {
     PyObject *cached_lazy_obj; /* borrowed when watched dict matches */
     PyObject *cached_owned;    /* strong ref during one call to the array a lazy input holds */
 } InputSpec;
+
+/* `subop` of OP_MATMUL and OP_OUTER_ADD_K1. */
+enum {
+    MATMUL_PLUS_ZERO = 0,      /* a product starts from +0, as the `@` operator does */
+    MATMUL_KEEP_ZERO_SIGN = 1, /* the product of one column and one row is a * b, which can be -0 */
+};
 
 enum {
     OP_MATMUL = 0,
@@ -1630,9 +1636,9 @@ void replay_mask_zero_le_restrict(double * restrict dst, const double * restrict
                                   npy_intp n, double thr, double rep);
 void replay_clip_inplace_vec(double * restrict dst, npy_intp n, double lo, double hi);
 void replay_outer_product_k1(const double * restrict a, const double * restrict b,
-                             double * restrict c, npy_intp M, npy_intp N);
+                             double * restrict c, npy_intp M, npy_intp N, double zero);
 void replay_outer_add_k1(const double * restrict a, const double * restrict b,
-                         double * restrict acc, npy_intp M, npy_intp N);
+                         double * restrict acc, npy_intp M, npy_intp N, double zero);
 void replay_sum_axis0_vec(const double * restrict a, double * restrict out, npy_intp M, npy_intp N);
 void replay_bcast_row_r_add(const double *a, const double * restrict b, double *out, npy_intp M, npy_intp N);
 void replay_bcast_col_r_sub(const double *a, const double * restrict b, double *out, npy_intp M, npy_intp N);

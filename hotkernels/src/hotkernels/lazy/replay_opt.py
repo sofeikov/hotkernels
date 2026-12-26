@@ -1815,6 +1815,7 @@ def _optimize_tape(
                         and acc_root != _root_of(bufs, op["in_bufs"][1])):
                     fused_ops.append({
                         "opcode": _replay.OP_OUTER_ADD_K1,
+                        "subop": op.get("subop", _replay.MATMUL_PLUS_ZERO),
                         "in_bufs": (op["in_bufs"][0], op["in_bufs"][1]),
                         "out": acc,
                         "n": ba.shape[0],
