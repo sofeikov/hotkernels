@@ -650,7 +650,8 @@ class _Tracer:
             (val.template.scalar_ids, val.scalar_cursor, child and len(child.scalar_ids)),
             (val.template.dyn_ids, val.dyn_cursor, child and len(child.dyn_ids)),
         ):
-            first = ids[cursor] if cursor < len(ids) else (ids[-1] + 1 if ids else 0)
+            # With no slot left in the outer body's list, the inner loop makes none.
+            first = ids[cursor] if cursor < len(ids) else sys.maxsize
             spans.append((first, None if length is None else first + length))
         return spans[0], spans[1], spans[2]
 
