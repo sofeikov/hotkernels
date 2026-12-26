@@ -1,300 +1,622 @@
 // void maskfill_f32(float *x, const bool *mask, size_t n, float value);
 // x0 = x (in place), x1 = mask (any non-zero byte is True), x2 = n, s0 = value.
 //
-// Adaptive port of maskfill_f64/arm64/kernel.s to 32-bit elements (16 elements
-// = 64 bytes per block).
+// Stores value to each selected element exactly once, as NumPy does, and to
+// nothing else in x; no element of x is loaded. Another thread or process may
+// go on writing x meanwhile: a write to an element the mask leaves alone is
+// never undone, and neither is a write made to a selected element after it was
+// filled (issue 674). NEON has no masked store, so a block of x cannot be
+// stored whole. maskfill_f64 is the same kernel for the other size.
 //
-// - Sparse (<= 1 set bit per 8-byte mask half; Lloop2/Ltest1): clz(w) & ~7
-//   gives 56 - 8k regardless of which bit (1..128) is set in byte k. Shifting
-//   right by 1 gives 28 - 4k, so each half does one 4-byte store of value with
-//   no load from x and no branch per element.
-// - Two bits per half (<= 2 set bits per half; Ldense_lo/Ldense_hi): two 4-byte
-//   stores per half to the highest and lowest set bytes.
-// - Dense (FILL): one 4-byte store per element, an unselected one's to the
-//   block's highest selected element. As there, no path loads an element of x
-//   or writes one the mask does not select (issue 674).
+// The mask is packed to one bit per element, 64 at a time, and the stores are
+// made in one of three ways. None has a branch per element, and the choice
+// between them affects the speed alone.
+//
+// Few (Lfew): at most TAKE of the 64 are selected. Their positions are taken
+// from the bits one after another, always TAKE times. When no bit is left the
+// store goes to a slot on the stack.
+//
+// List (Llist): more are selected, and at least LIST_MIN_N elements are left.
+// The positions in a block of elements are listed first, and then stored to one
+// after another, so there are as many stores as selected elements. Each eight
+// bits of the packed mask are a row of Lpack, which holds the positions of its
+// set bits. All eight entries of the row are written to the list, and the next
+// row goes after the ones that count: where, the running sum of the set bits
+// says. The list is on the stack. It holds BLOCK elements' positions, counted
+// from the block's first element, and those of a leftover of up to 63. The first
+// block after Lfew is FIRST steps of 64. When fewer than one element in SHARE of
+// a block is selected, Lfew goes on.
+//
+// One store per element (Lone), for fewer elements than that and for n below 64:
+// a selected element's store goes to the element, any other's to the slot.
+//     address = slot + ((element - slot) & m)    m all ones where selected, or 0
+//
+// Stack: FRAME bytes, less than a page.
+
+.set SHIFT, 2                    // log2 of an element's bytes
+.set TAKE, 8
+.set BLOCK, 1024                 // elements listed before they are stored to
+.set FIRST, 4
+.set SHARE, 8
+.set LIST_MIN_N, 256
+.set LIST_BYTES, 2 * (BLOCK + 64)
+.set SLOT, LIST_BYTES            // eight slots for stores that are not wanted
+.set FRAME, LIST_BYTES + 64
+
 .section __TEXT,__const
 .p2align 4
-Lpositions:
-    .byte 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16
+Lpack:                           // row m: the positions of m's set bits, then zeros
+    .hword  0,0,0,0,0,0,0,0
+    .hword  0,0,0,0,0,0,0,0
+    .hword  1,0,0,0,0,0,0,0
+    .hword  0,1,0,0,0,0,0,0
+    .hword  2,0,0,0,0,0,0,0
+    .hword  0,2,0,0,0,0,0,0
+    .hword  1,2,0,0,0,0,0,0
+    .hword  0,1,2,0,0,0,0,0
+    .hword  3,0,0,0,0,0,0,0
+    .hword  0,3,0,0,0,0,0,0
+    .hword  1,3,0,0,0,0,0,0
+    .hword  0,1,3,0,0,0,0,0
+    .hword  2,3,0,0,0,0,0,0
+    .hword  0,2,3,0,0,0,0,0
+    .hword  1,2,3,0,0,0,0,0
+    .hword  0,1,2,3,0,0,0,0
+    .hword  4,0,0,0,0,0,0,0
+    .hword  0,4,0,0,0,0,0,0
+    .hword  1,4,0,0,0,0,0,0
+    .hword  0,1,4,0,0,0,0,0
+    .hword  2,4,0,0,0,0,0,0
+    .hword  0,2,4,0,0,0,0,0
+    .hword  1,2,4,0,0,0,0,0
+    .hword  0,1,2,4,0,0,0,0
+    .hword  3,4,0,0,0,0,0,0
+    .hword  0,3,4,0,0,0,0,0
+    .hword  1,3,4,0,0,0,0,0
+    .hword  0,1,3,4,0,0,0,0
+    .hword  2,3,4,0,0,0,0,0
+    .hword  0,2,3,4,0,0,0,0
+    .hword  1,2,3,4,0,0,0,0
+    .hword  0,1,2,3,4,0,0,0
+    .hword  5,0,0,0,0,0,0,0
+    .hword  0,5,0,0,0,0,0,0
+    .hword  1,5,0,0,0,0,0,0
+    .hword  0,1,5,0,0,0,0,0
+    .hword  2,5,0,0,0,0,0,0
+    .hword  0,2,5,0,0,0,0,0
+    .hword  1,2,5,0,0,0,0,0
+    .hword  0,1,2,5,0,0,0,0
+    .hword  3,5,0,0,0,0,0,0
+    .hword  0,3,5,0,0,0,0,0
+    .hword  1,3,5,0,0,0,0,0
+    .hword  0,1,3,5,0,0,0,0
+    .hword  2,3,5,0,0,0,0,0
+    .hword  0,2,3,5,0,0,0,0
+    .hword  1,2,3,5,0,0,0,0
+    .hword  0,1,2,3,5,0,0,0
+    .hword  4,5,0,0,0,0,0,0
+    .hword  0,4,5,0,0,0,0,0
+    .hword  1,4,5,0,0,0,0,0
+    .hword  0,1,4,5,0,0,0,0
+    .hword  2,4,5,0,0,0,0,0
+    .hword  0,2,4,5,0,0,0,0
+    .hword  1,2,4,5,0,0,0,0
+    .hword  0,1,2,4,5,0,0,0
+    .hword  3,4,5,0,0,0,0,0
+    .hword  0,3,4,5,0,0,0,0
+    .hword  1,3,4,5,0,0,0,0
+    .hword  0,1,3,4,5,0,0,0
+    .hword  2,3,4,5,0,0,0,0
+    .hword  0,2,3,4,5,0,0,0
+    .hword  1,2,3,4,5,0,0,0
+    .hword  0,1,2,3,4,5,0,0
+    .hword  6,0,0,0,0,0,0,0
+    .hword  0,6,0,0,0,0,0,0
+    .hword  1,6,0,0,0,0,0,0
+    .hword  0,1,6,0,0,0,0,0
+    .hword  2,6,0,0,0,0,0,0
+    .hword  0,2,6,0,0,0,0,0
+    .hword  1,2,6,0,0,0,0,0
+    .hword  0,1,2,6,0,0,0,0
+    .hword  3,6,0,0,0,0,0,0
+    .hword  0,3,6,0,0,0,0,0
+    .hword  1,3,6,0,0,0,0,0
+    .hword  0,1,3,6,0,0,0,0
+    .hword  2,3,6,0,0,0,0,0
+    .hword  0,2,3,6,0,0,0,0
+    .hword  1,2,3,6,0,0,0,0
+    .hword  0,1,2,3,6,0,0,0
+    .hword  4,6,0,0,0,0,0,0
+    .hword  0,4,6,0,0,0,0,0
+    .hword  1,4,6,0,0,0,0,0
+    .hword  0,1,4,6,0,0,0,0
+    .hword  2,4,6,0,0,0,0,0
+    .hword  0,2,4,6,0,0,0,0
+    .hword  1,2,4,6,0,0,0,0
+    .hword  0,1,2,4,6,0,0,0
+    .hword  3,4,6,0,0,0,0,0
+    .hword  0,3,4,6,0,0,0,0
+    .hword  1,3,4,6,0,0,0,0
+    .hword  0,1,3,4,6,0,0,0
+    .hword  2,3,4,6,0,0,0,0
+    .hword  0,2,3,4,6,0,0,0
+    .hword  1,2,3,4,6,0,0,0
+    .hword  0,1,2,3,4,6,0,0
+    .hword  5,6,0,0,0,0,0,0
+    .hword  0,5,6,0,0,0,0,0
+    .hword  1,5,6,0,0,0,0,0
+    .hword  0,1,5,6,0,0,0,0
+    .hword  2,5,6,0,0,0,0,0
+    .hword  0,2,5,6,0,0,0,0
+    .hword  1,2,5,6,0,0,0,0
+    .hword  0,1,2,5,6,0,0,0
+    .hword  3,5,6,0,0,0,0,0
+    .hword  0,3,5,6,0,0,0,0
+    .hword  1,3,5,6,0,0,0,0
+    .hword  0,1,3,5,6,0,0,0
+    .hword  2,3,5,6,0,0,0,0
+    .hword  0,2,3,5,6,0,0,0
+    .hword  1,2,3,5,6,0,0,0
+    .hword  0,1,2,3,5,6,0,0
+    .hword  4,5,6,0,0,0,0,0
+    .hword  0,4,5,6,0,0,0,0
+    .hword  1,4,5,6,0,0,0,0
+    .hword  0,1,4,5,6,0,0,0
+    .hword  2,4,5,6,0,0,0,0
+    .hword  0,2,4,5,6,0,0,0
+    .hword  1,2,4,5,6,0,0,0
+    .hword  0,1,2,4,5,6,0,0
+    .hword  3,4,5,6,0,0,0,0
+    .hword  0,3,4,5,6,0,0,0
+    .hword  1,3,4,5,6,0,0,0
+    .hword  0,1,3,4,5,6,0,0
+    .hword  2,3,4,5,6,0,0,0
+    .hword  0,2,3,4,5,6,0,0
+    .hword  1,2,3,4,5,6,0,0
+    .hword  0,1,2,3,4,5,6,0
+    .hword  7,0,0,0,0,0,0,0
+    .hword  0,7,0,0,0,0,0,0
+    .hword  1,7,0,0,0,0,0,0
+    .hword  0,1,7,0,0,0,0,0
+    .hword  2,7,0,0,0,0,0,0
+    .hword  0,2,7,0,0,0,0,0
+    .hword  1,2,7,0,0,0,0,0
+    .hword  0,1,2,7,0,0,0,0
+    .hword  3,7,0,0,0,0,0,0
+    .hword  0,3,7,0,0,0,0,0
+    .hword  1,3,7,0,0,0,0,0
+    .hword  0,1,3,7,0,0,0,0
+    .hword  2,3,7,0,0,0,0,0
+    .hword  0,2,3,7,0,0,0,0
+    .hword  1,2,3,7,0,0,0,0
+    .hword  0,1,2,3,7,0,0,0
+    .hword  4,7,0,0,0,0,0,0
+    .hword  0,4,7,0,0,0,0,0
+    .hword  1,4,7,0,0,0,0,0
+    .hword  0,1,4,7,0,0,0,0
+    .hword  2,4,7,0,0,0,0,0
+    .hword  0,2,4,7,0,0,0,0
+    .hword  1,2,4,7,0,0,0,0
+    .hword  0,1,2,4,7,0,0,0
+    .hword  3,4,7,0,0,0,0,0
+    .hword  0,3,4,7,0,0,0,0
+    .hword  1,3,4,7,0,0,0,0
+    .hword  0,1,3,4,7,0,0,0
+    .hword  2,3,4,7,0,0,0,0
+    .hword  0,2,3,4,7,0,0,0
+    .hword  1,2,3,4,7,0,0,0
+    .hword  0,1,2,3,4,7,0,0
+    .hword  5,7,0,0,0,0,0,0
+    .hword  0,5,7,0,0,0,0,0
+    .hword  1,5,7,0,0,0,0,0
+    .hword  0,1,5,7,0,0,0,0
+    .hword  2,5,7,0,0,0,0,0
+    .hword  0,2,5,7,0,0,0,0
+    .hword  1,2,5,7,0,0,0,0
+    .hword  0,1,2,5,7,0,0,0
+    .hword  3,5,7,0,0,0,0,0
+    .hword  0,3,5,7,0,0,0,0
+    .hword  1,3,5,7,0,0,0,0
+    .hword  0,1,3,5,7,0,0,0
+    .hword  2,3,5,7,0,0,0,0
+    .hword  0,2,3,5,7,0,0,0
+    .hword  1,2,3,5,7,0,0,0
+    .hword  0,1,2,3,5,7,0,0
+    .hword  4,5,7,0,0,0,0,0
+    .hword  0,4,5,7,0,0,0,0
+    .hword  1,4,5,7,0,0,0,0
+    .hword  0,1,4,5,7,0,0,0
+    .hword  2,4,5,7,0,0,0,0
+    .hword  0,2,4,5,7,0,0,0
+    .hword  1,2,4,5,7,0,0,0
+    .hword  0,1,2,4,5,7,0,0
+    .hword  3,4,5,7,0,0,0,0
+    .hword  0,3,4,5,7,0,0,0
+    .hword  1,3,4,5,7,0,0,0
+    .hword  0,1,3,4,5,7,0,0
+    .hword  2,3,4,5,7,0,0,0
+    .hword  0,2,3,4,5,7,0,0
+    .hword  1,2,3,4,5,7,0,0
+    .hword  0,1,2,3,4,5,7,0
+    .hword  6,7,0,0,0,0,0,0
+    .hword  0,6,7,0,0,0,0,0
+    .hword  1,6,7,0,0,0,0,0
+    .hword  0,1,6,7,0,0,0,0
+    .hword  2,6,7,0,0,0,0,0
+    .hword  0,2,6,7,0,0,0,0
+    .hword  1,2,6,7,0,0,0,0
+    .hword  0,1,2,6,7,0,0,0
+    .hword  3,6,7,0,0,0,0,0
+    .hword  0,3,6,7,0,0,0,0
+    .hword  1,3,6,7,0,0,0,0
+    .hword  0,1,3,6,7,0,0,0
+    .hword  2,3,6,7,0,0,0,0
+    .hword  0,2,3,6,7,0,0,0
+    .hword  1,2,3,6,7,0,0,0
+    .hword  0,1,2,3,6,7,0,0
+    .hword  4,6,7,0,0,0,0,0
+    .hword  0,4,6,7,0,0,0,0
+    .hword  1,4,6,7,0,0,0,0
+    .hword  0,1,4,6,7,0,0,0
+    .hword  2,4,6,7,0,0,0,0
+    .hword  0,2,4,6,7,0,0,0
+    .hword  1,2,4,6,7,0,0,0
+    .hword  0,1,2,4,6,7,0,0
+    .hword  3,4,6,7,0,0,0,0
+    .hword  0,3,4,6,7,0,0,0
+    .hword  1,3,4,6,7,0,0,0
+    .hword  0,1,3,4,6,7,0,0
+    .hword  2,3,4,6,7,0,0,0
+    .hword  0,2,3,4,6,7,0,0
+    .hword  1,2,3,4,6,7,0,0
+    .hword  0,1,2,3,4,6,7,0
+    .hword  5,6,7,0,0,0,0,0
+    .hword  0,5,6,7,0,0,0,0
+    .hword  1,5,6,7,0,0,0,0
+    .hword  0,1,5,6,7,0,0,0
+    .hword  2,5,6,7,0,0,0,0
+    .hword  0,2,5,6,7,0,0,0
+    .hword  1,2,5,6,7,0,0,0
+    .hword  0,1,2,5,6,7,0,0
+    .hword  3,5,6,7,0,0,0,0
+    .hword  0,3,5,6,7,0,0,0
+    .hword  1,3,5,6,7,0,0,0
+    .hword  0,1,3,5,6,7,0,0
+    .hword  2,3,5,6,7,0,0,0
+    .hword  0,2,3,5,6,7,0,0
+    .hword  1,2,3,5,6,7,0,0
+    .hword  0,1,2,3,5,6,7,0
+    .hword  4,5,6,7,0,0,0,0
+    .hword  0,4,5,6,7,0,0,0
+    .hword  1,4,5,6,7,0,0,0
+    .hword  0,1,4,5,6,7,0,0
+    .hword  2,4,5,6,7,0,0,0
+    .hword  0,2,4,5,6,7,0,0
+    .hword  1,2,4,5,6,7,0,0
+    .hword  0,1,2,4,5,6,7,0
+    .hword  3,4,5,6,7,0,0,0
+    .hword  0,3,4,5,6,7,0,0
+    .hword  1,3,4,5,6,7,0,0
+    .hword  0,1,3,4,5,6,7,0
+    .hword  2,3,4,5,6,7,0,0
+    .hword  0,2,3,4,5,6,7,0
+    .hword  1,2,3,4,5,6,7,0
+    .hword  0,1,2,3,4,5,6,7
+Lbits:
+    .byte   1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128
+Lfirst:                          // 16 bytes after Lbits: position of the first element of rows 0 to 3
+    .hword  0,0,0,0,0,0,0,0, 8,8,8,8,8,8,8,8
+    .hword  16,16,16,16,16,16,16,16, 24,24,24,24,24,24,24,24
 
-// Store value to the selected ones of the 16 elements at x0; v1 holds their 16
-// raw mask bytes. Each element gets one store: a selected one to itself, any
-// other to the block's highest selected element, so nothing else is written.
-// Positions count from 1, so a highest position of 0 means none is selected.
-// Uses x2, x4 to x7, x9, x11 and v1 to v3.
-.macro FILL
-    cmtst   v1.16b, v1.16b, v1.16b  // 0xFF where the mask byte is set
-    and     v2.16b, v1.16b, v16.16b // position where selected, else 0
-    umaxv   b3, v2.16b              // the highest selected position
-    fmov    w2, s3
-    cbz     w2, 1f                  // no element selected
-    dup     v3.16b, v3.b[0]
-    bsl     v1.16b, v16.16b, v3.16b // selected ? own position : the highest
-    fmov    x4, d1
-    mov     x5, v1.d[1]
-    sub     x2, x0, #4             // element at position 1 is x[0]
-    and     x6, x4, #0xff
-    ubfx    x7, x4, #8, #8
-    ubfx    x9, x4, #16, #8
-    ubfx    x11, x4, #24, #8
-    str     s0, [x2, x6, lsl #2]
-    str     s0, [x2, x7, lsl #2]
-    str     s0, [x2, x9, lsl #2]
-    str     s0, [x2, x11, lsl #2]
-    ubfx    x6, x4, #32, #8
-    ubfx    x7, x4, #40, #8
-    ubfx    x9, x4, #48, #8
-    lsr     x11, x4, #56
-    str     s0, [x2, x6, lsl #2]
-    str     s0, [x2, x7, lsl #2]
-    str     s0, [x2, x9, lsl #2]
-    str     s0, [x2, x11, lsl #2]
-    and     x6, x5, #0xff
-    ubfx    x7, x5, #8, #8
-    ubfx    x9, x5, #16, #8
-    ubfx    x11, x5, #24, #8
-    str     s0, [x2, x6, lsl #2]
-    str     s0, [x2, x7, lsl #2]
-    str     s0, [x2, x9, lsl #2]
-    str     s0, [x2, x11, lsl #2]
-    ubfx    x6, x5, #32, #8
-    ubfx    x7, x5, #40, #8
-    ubfx    x9, x5, #48, #8
-    lsr     x11, x5, #56
-    str     s0, [x2, x6, lsl #2]
-    str     s0, [x2, x7, lsl #2]
-    str     s0, [x2, x9, lsl #2]
-    str     s0, [x2, x11, lsl #2]
-1:
+// Pack the 64 mask bytes at x1 into x7 and v0.8b, element i to bit i.
+// Uses v0 to v3; v16 holds Lbits.
+.macro BITS
+    ldp     q0, q1, [x1]
+    ldp     q2, q3, [x1, #32]
+    cmtst   v0.16b, v0.16b, v0.16b  // 0xFF where the mask byte is not zero
+    cmtst   v1.16b, v1.16b, v1.16b
+    cmtst   v2.16b, v2.16b, v2.16b
+    cmtst   v3.16b, v3.16b, v3.16b
+    and     v0.16b, v0.16b, v16.16b
+    and     v1.16b, v1.16b, v16.16b
+    and     v2.16b, v2.16b, v16.16b
+    and     v3.16b, v3.16b, v16.16b
+    addp    v0.16b, v0.16b, v1.16b
+    addp    v2.16b, v2.16b, v3.16b
+    addp    v0.16b, v0.16b, v2.16b
+    addp    v0.16b, v0.16b, v0.16b
+    fmov    x7, d0
+.endm
+
+// Add row \row of x7 to the list, its positions counted from those in \first,
+// which moves on by the 32 elements to the next row that uses it.
+.macro ROW row, first
+    ubfx    x9, x7, #(8 * \row), #8
+    ldr     q2, [x3, x9, lsl #4]
+    add     v2.8h, v2.8h, \first\().8h
+    add     \first\().8h, \first\().8h, v18.8h
+    .if \row == 0
+    str     q2, [x5]
+    .else
+    ubfx    x10, x8, #(8 * (\row - 1)), #8 // set bits in the rows before
+    add     x10, x5, x10, lsl #1
+    str     q2, [x10]
+    .endif
+.endm
+
+// Add the 64 elements in x7 and v0 to the list at x5, and move x5 past them.
+// Uses x8 to x10, v1 and v2.
+.macro LIST
+    cnt     v1.8b, v0.8b
+    fmov    x8, d1
+    mul     x8, x8, x17             // byte k: set bits in rows 0 to k, at most 64
+    ROW     0, v17
+    ROW     1, v19
+    ROW     2, v20
+    ROW     3, v21
+    ROW     4, v17
+    ROW     5, v19
+    ROW     6, v20
+    ROW     7, v21
+    lsr     x10, x8, #56
+    add     x5, x5, x10, lsl #1
+.endm
+
+// One store for each of eight elements. x4 holds a byte for each, 0xFF where it
+// is selected and 0 where not; x17 is the first one's address less that of the
+// slots, and x9 to x16 the addresses of the slots. Uses x5.
+.macro ONE8
+    .irp k, 0, 1, 2, 3, 4, 5, 6, 7
+    sbfx    x5, x4, #(8 * \k), #8
+    and     x5, x5, x17
+    .if \k == 0
+    str     s31, [x9, x5]
+    .elseif \k == 1
+    str     s31, [x10, x5]
+    .elseif \k == 2
+    str     s31, [x11, x5]
+    .elseif \k == 3
+    str     s31, [x12, x5]
+    .elseif \k == 4
+    str     s31, [x13, x5]
+    .elseif \k == 5
+    str     s31, [x14, x5]
+    .elseif \k == 6
+    str     s31, [x15, x5]
+    .else
+    str     s31, [x16, x5]
+    .endif
+    .endr
+.endm
+
+// Store to the element of the highest bit set in x7, whose bits are in reverse
+// order, and clear that bit. If no bit is set, clz gives 64 and the store goes to
+// x15 + (64 << SHIFT), the slot. The condition is ne if x7 is not zero, before
+// and after. x14 is the top bit alone.
+.macro TAKE1
+    clz     x9, x7
+    csel    x10, x0, x15, ne
+    lsr     x11, x14, x9
+    str     s31, [x10, x9, lsl #SHIFT]
+    bics    x7, x7, x11
 .endm
 
 .text
 .globl _maskfill_f32
 .p2align 2
 _maskfill_f32:
-    cmp     x2, #16
-    b.lo    Lsmall
-    adrp    x8, Lpositions@PAGE
-    ldr     q16, [x8, Lpositions@PAGEOFF]
-    add     x12, x0, x2, lsl #2         // end of x
-    add     x13, x1, x2                 // end of mask
-    sub     x3, x2, #32
-    mov     x14, #1
-    mov     x16, #1
-    mov     x17, #2
-    add     x15, x1, #16
+    fmov    s31, s0
+    sub     sp, sp, #FRAME
+    cmp     x2, #64
+    b.lo    Lone
+    adrp    x3, Lpack@PAGE
+    add     x3, x3, Lpack@PAGEOFF
+    add     x9, x3, #4096           // Lbits: Lpack is 256 rows of 16 bytes
+    ldr     q16, [x9]
 
-Lrun:
-    ldr     q1, [x1], #16
-    FILL
-    add     x0, x0, #64
-    subs    x14, x14, #1
-    b.ne    Lrun
-    tbnz    x3, #63, Ltail
-
-Lscan:
-    ldp     x4, x5, [x1], #16
-    orr     x6, x4, x5
-    cbnz    x6, Lfound
-    add     x0, x0, #64
-    subs    x3, x3, #16
-    b.hs    Lscan
-Ltail:
-    cmn     x3, #16
+Lfew_start:                         // x2 elements left, at least 1
+    add     x15, sp, #SLOT
+    sub     x15, x15, #(64 << SHIFT)
+    mov     x14, #(1 << 63)
+    subs    x2, x2, #64
+    b.lo    Lfew_last
+Lfew:                               // x2 = elements left, less 64
+    BITS
+    cnt     v1.8b, v0.8b
+    addv    b1, v1.8b
+    fmov    w8, s1
+    cmp     w8, #TAKE
+    b.hi    Lmany
+    rbit    x7, x7
+    cmp     x7, #0
+    .rept TAKE
+    TAKE1
+    .endr
+    add     x1, x1, #64
+    add     x0, x0, #(64 << SHIFT)
+    subs    x2, x2, #64
+    b.hs    Lfew
+Lfew_last:
+    adds    x2, x2, #64
     b.eq    Ldone
-    sub     x0, x12, #64
-    sub     x1, x13, #16
-    mov     x3, #0
-    b       Lscan
+    // 1 to 63 elements are left. Take the last 64 mask bytes and clear the bits
+    // of the elements done already, so that none is stored to twice.
+    mov     x12, #64
+    sub     x12, x12, x2            // elements done already
+    sub     x1, x1, x12
+    BITS
+    lsr     x7, x7, x12
+    lsl     x7, x7, x12
+    fmov    d1, x7
+    cnt     v1.8b, v1.8b
+    addv    b1, v1.8b
+    fmov    w8, s1
+    cmp     w8, #TAKE
+    add     x1, x1, x12
+    b.hi    Lone
+    sub     x0, x0, x12, lsl #SHIFT
+    rbit    x7, x7
+    cmp     x7, #0
+    .rept TAKE
+    TAKE1
+    .endr
+    b       Ldone
 
-Lfound:
-    clz     x6, x5
-    bic     x6, x6, #7
-    sub     x10, x0, x6, lsr #1
-    add     x10, x10, #32               // second half's element for [x10, #28]
-    clz     x7, x4
-    bic     x7, x7, #7
-    sub     x8, x0, x7, lsr #1
-    sub     x8, x8, #32                 // first half's element for [x8, #60]
-    b       Ltest1
+Lmany:                              // more than TAKE of these 64 are selected
+    add     x2, x2, #64
+    cmp     x2, #LIST_MIN_N
+    b.lo    Lone
+Llist:
+    add     x9, x3, #4096
+    ldp     q22, q23, [x9, #16]     // Lfirst
+    ldp     q24, q25, [x9, #48]
+    movi    v18.8h, #32
+    mov     x17, #0x0101010101010101
+    mov     x12, #FIRST
+    // x12 steps of 64 in a block at most; x6 elements not listed yet, x11 steps
+    // left in the block, x13 its elements; v17, v19, v20, v21 the first positions
+    // of the next four rows
+Lblock:
+    mov     x5, sp
+    mov     v17.16b, v22.16b
+    mov     v19.16b, v23.16b
+    mov     v20.16b, v24.16b
+    mov     v21.16b, v25.16b
+    lsr     x11, x2, #6
+    cmp     x11, x12
+    csel    x11, x11, x12, lo
+    lsl     x13, x11, #6
+    sub     x6, x2, x13
+Lstep:
+    BITS
+    add     x1, x1, #64
+    LIST
+    subs    x11, x11, #1
+    b.ne    Lstep
+    sub     x12, x6, #1
+    cmp     x12, #63
+    b.hs    Lstore                  // nothing left, or another block
+    // 1 to 63 elements are left. Take the last 64 mask bytes and clear the bits
+    // of the elements listed already, so that none is listed twice.
+    mov     x12, #64
+    sub     x12, x12, x6            // elements listed already
+    sub     x1, x1, x12
+    BITS
+    mov     x9, #-1
+    lsl     x9, x9, x12
+    and     x7, x7, x9
+    fmov    d0, x7
+    sub     x9, x13, x12            // position of the first of the 64
+    dup     v1.8h, w9
+    add     v17.8h, v22.8h, v1.8h
+    add     v19.8h, v23.8h, v1.8h
+    add     v20.8h, v24.8h, v1.8h
+    add     v21.8h, v25.8h, v1.8h
+    LIST
+    mov     x6, #0
 
-.p2align 5
-Lloop2:
-    ldp     x4, x5, [x1], #16
-    subs    x6, x4, #1
-    clz     x7, x4
-    bic     x7, x7, #7
-    sub     x7, x0, x7, lsr #1
-    csel    x10, x7, x10, hs
-    tst     x6, x4
-    b.ne    Ldense_lo_b1
-    subs    x6, x5, #1
-    clz     x7, x5
-    bic     x7, x7, #7
-    sub     x7, x0, x7, lsr #1
-    csel    x8, x7, x8, hs
-    tst     x6, x5
-    b.ne    Ldense_hi_b1
-    str     s0, [x10, #28]
-    str     s0, [x8, #60]
-    add     x0, x0, #64
-    ldp     x4, x5, [x1], #16
-    subs    x6, x4, #1
-    clz     x7, x4
-    bic     x7, x7, #7
-    sub     x7, x0, x7, lsr #1
-    csel    x10, x7, x10, hs
-    tst     x6, x4
-    b.ne    Ldense_lo
-    subs    x6, x5, #1
-    clz     x7, x5
-    bic     x7, x7, #7
-    sub     x7, x0, x7, lsr #1
-    csel    x8, x7, x8, hs
-    tst     x6, x5
-    b.ne    Ldense_hi
-    str     s0, [x10, #28]
-    str     s0, [x8, #60]
-    add     x0, x0, #64
-    subs    x3, x3, #32
-    b.hs    Lloop2
-    adds    x3, x3, #16
-    b.mi    Ltail
+Lstore:                             // to the elements listed from sp to x5
+    mov     x4, sp
+    sub     x7, x5, x4              // twice their number
+    mov     x9, #(SHARE / 2)
+    mul     x9, x7, x9
+    cmp     x9, x13
+    cset    w2, hs                  // 1: go on with lists after this block
+    add     x3, x0, x13, lsl #SHIFT // the next block of x
+    subs    x7, x7, #16
+    b.lo    Lrest
+Leight:
+    ldrh    w9, [x4]
+    ldrh    w10, [x4, #2]
+    ldrh    w11, [x4, #4]
+    ldrh    w12, [x4, #6]
+    ldrh    w13, [x4, #8]
+    ldrh    w14, [x4, #10]
+    ldrh    w15, [x4, #12]
+    ldrh    w16, [x4, #14]
+    add     x4, x4, #16
+    str     s31, [x0, x9, lsl #SHIFT]
+    str     s31, [x0, x10, lsl #SHIFT]
+    str     s31, [x0, x11, lsl #SHIFT]
+    str     s31, [x0, x12, lsl #SHIFT]
+    str     s31, [x0, x13, lsl #SHIFT]
+    str     s31, [x0, x14, lsl #SHIFT]
+    str     s31, [x0, x15, lsl #SHIFT]
+    str     s31, [x0, x16, lsl #SHIFT]
+    subs    x7, x7, #16
+    b.hs    Leight
+Lrest:
+    // 0 to 7 entries are left: eight stores, those past the last entry to a
+    // slot. x7 is twice their number, less 16. x8 is a byte of ones for each.
+    add     x9, sp, #SLOT           // the slot
+    sub     x10, x0, x9             // x less the slot
+    add     x7, x7, #16
+    lsl     x7, x7, #2
+    mov     x8, #-1
+    lsl     x8, x8, x7
+    mvn     x8, x8
+    .irp k, 0, 1, 2, 3, 4, 5, 6, 7
+    ldrh    w11, [x4, #(2 * \k)]
+    sbfx    x12, x8, #(8 * \k), #8
+    add     x11, x10, x11, lsl #SHIFT
+    and     x11, x11, x12
+    str     s31, [x9, x11]
+    .endr
+    mov     x0, x3
+    cbz     x6, Ldone
+    adrp    x3, Lpack@PAGE
+    add     x3, x3, Lpack@PAGEOFF
+    mov     x12, #(BLOCK / 64)
+    cmp     w2, #0
+    mov     x2, x6
+    b.eq    Lfew_start
+    cmp     x2, #LIST_MIN_N
+    b.hs    Lblock
 
-Lloop1:
-    ldp     x4, x5, [x1], #16
-Ltest1:
-    subs    x6, x4, #1
-    clz     x7, x4
-    bic     x7, x7, #7
-    sub     x7, x0, x7, lsr #1
-    csel    x10, x7, x10, hs
-    tst     x6, x4
-    b.ne    Ldense_lo
-    subs    x6, x5, #1
-    clz     x7, x5
-    bic     x7, x7, #7
-    sub     x7, x0, x7, lsr #1
-    csel    x8, x7, x8, hs
-    tst     x6, x5
-    b.ne    Ldense_hi
-    str     s0, [x10, #28]
-    str     s0, [x8, #60]
-    add     x0, x0, #64
-    subs    x3, x3, #32
-    b.hs    Lloop2
-    adds    x3, x3, #16
-    b.pl    Lloop1
-    b       Ltail
-
-Ldense_hi_b1:
-    add     x3, x3, #16
-Ldense_hi:
-    sub     x7, x1, #16
-    cmp     x7, x15
-    csinc   x17, xzr, x17, ne
-    mov     x15, x1
-    cmp     x17, #2
-    b.hs    Lgrow
-    mov     x16, #1
-    and     x6, x6, x5
-    sub     x7, x6, #1
-    tst     x7, x6
-    b.ne    Lfill
-    str     s0, [x10, #28]
-    str     s0, [x8, #60]
-    rbit    x6, x5
-    clz     x6, x6
-    bic     x6, x6, #7
-    add     x6, x0, x6, lsr #1
-    str     s0, [x6, #32]
-    add     x0, x0, #64
-    subs    x3, x3, #32
-    b.hs    Lloop2
-    adds    x3, x3, #16
-    b.pl    Lloop1
-    b       Ltail
-
-Ldense_lo_b1:
-    add     x3, x3, #16
-Ldense_lo:
-    sub     x7, x1, #16
-    cmp     x7, x15
-    csinc   x17, xzr, x17, ne
-    mov     x15, x1
-    cmp     x17, #2
-    b.hs    Lgrow
-    mov     x16, #1
-    and     x6, x6, x4
-    sub     x7, x6, #1
-    tst     x7, x6
-    b.ne    Lfill
-    sub     x6, x5, #1
-    and     x6, x6, x5
-    sub     x7, x6, #1
-    tst     x7, x6
-    b.ne    Lfill
-    str     s0, [x10, #28]
-    rbit    x6, x4
-    clz     x6, x6
-    bic     x6, x6, #7
-    add     x6, x0, x6, lsr #1
-    str     s0, [x6]
-    clz     x6, x5
-    bic     x6, x6, #7
-    sub     x6, x0, x6, lsr #1
-    cmp     x5, #0
-    csel    x8, x6, x8, ne
-    str     s0, [x8, #60]
-    rbit    x6, x5
-    clz     x6, x6
-    bic     x6, x6, #7
-    add     x6, x0, x6, lsr #1
-    add     x7, x8, #28
-    csel    x6, x6, x7, ne
-    str     s0, [x6, #32]
-    add     x0, x0, #64
-    subs    x3, x3, #32
-    b.hs    Lloop2
-    adds    x3, x3, #16
-    b.pl    Lloop1
-    b       Ltail
-
-Lfill:
-    ldur    q1, [x1, #-16]
-    FILL
-    add     x0, x0, #64
-    subs    x3, x3, #32
-    b.hs    Lloop2
-    adds    x3, x3, #16
-    b.pl    Lloop1
-    b       Ltail
-
-Lgrow:
-    mov     x1, x7
-    lsl     x6, x16, #2
-    mov     x7, #64
-    cmp     x6, #64
-    csel    x16, x6, x7, lo
-    lsr     x14, x3, #4
-    add     x14, x14, #1
-    cmp     x14, x16
-    csel    x14, x14, x16, lo
-    sub     x3, x3, x14, lsl #4
-    add     x15, x1, x14, lsl #4
-    b       Lrun
-
-Lsmall:
-    cbz     x2, Ldone
-    fmov    w3, s0
-Lscalar:
-    ldrb    w4, [x1], #1
-    ldr     w5, [x0]
-    cmp     w4, #0
-    csel    w5, w3, w5, ne
-    str     w5, [x0], #4
-    subs    x2, x2, #1
-    b.ne    Lscalar
+Lone:                               // one store for each of x2 elements, 0 or more
+    add     x9, sp, #SLOT
+    add     x10, x9, #(1 << SHIFT)
+    add     x11, x9, #(2 << SHIFT)
+    add     x12, x9, #(3 << SHIFT)
+    add     x13, x9, #(4 << SHIFT)
+    add     x14, x9, #(5 << SHIFT)
+    add     x15, x9, #(6 << SHIFT)
+    add     x16, x9, #(7 << SHIFT)
+    sub     x17, x0, x9
+    subs    x2, x2, #16
+    b.lo    Lone_eight
+Lone_sixteen:
+    ldr     q1, [x1], #16
+    cmtst   v1.16b, v1.16b, v1.16b
+    fmov    x4, d1
+    mov     x6, v1.d[1]
+    ONE8
+    add     x17, x17, #(8 << SHIFT)
+    mov     x4, x6
+    ONE8
+    add     x17, x17, #(8 << SHIFT)
+    subs    x2, x2, #16
+    b.hs    Lone_sixteen
+Lone_eight:                         // x2 = elements left, less 16
+    tbz     x2, #3, Lone_last
+    ldr     d1, [x1], #8
+    cmtst   v1.8b, v1.8b, v1.8b
+    fmov    x4, d1
+    ONE8
+    add     x17, x17, #(8 << SHIFT)
+Lone_last:
+    ands    x2, x2, #7
+    b.eq    Ldone
+    mov     x4, #0                  // the last 1 to 7 mask bytes, first lowest
+Lone_byte:
+    sub     x2, x2, #1
+    ldrb    w5, [x1, x2]
+    orr     x4, x5, x4, lsl #8
+    cbnz    x2, Lone_byte
+    fmov    d1, x4
+    cmtst   v1.8b, v1.8b, v1.8b
+    fmov    x4, d1
+    ONE8
 Ldone:
+    add     sp, sp, #FRAME
     ret

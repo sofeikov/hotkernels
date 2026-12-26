@@ -660,6 +660,12 @@ static HK_NOINLINE PyObject *try_histogram(PyObject *const *args, Py_ssize_t nar
     }
     if (bins < 1) HK_DECLINE(NULL);
 
+    // NumPy counts through a view it makes before anything else, so what it
+    // reads is the array as it is now, whatever type `a` is given later.
+    PyArrayObject *a = (PyArrayObject *)bound[A];
+    const npy_intp n = PyArray_SIZE(a);
+    const void *const data = PyArray_DATA(a);
+
     PyObject *first, *last;
     double lo, hi;
     if (!histogram_range(bound[A], bound[RANGE], &first, &last, &lo, &hi)) HK_DECLINE(NULL);
@@ -677,11 +683,16 @@ static HK_NOINLINE PyObject *try_histogram(PyObject *const *args, Py_ssize_t nar
         PyErr_Clear();
         HK_DECLINE(NULL);
     }
-    PyArrayObject *a = (PyArrayObject *)bound[A];
-    const npy_intp n = PyArray_SIZE(a);
+    // Working out the edges can run Python code, the handler of a
+    // floating-point error, which may have resized `a`: its memory may have
+    // moved or shrunk. The call is then NumPy's.
+    if (PyArray_DATA(a) != data || PyArray_NBYTES(a) < n * (npy_intp)sizeof(double)) {
+        Py_DECREF(result);
+        HK_DECLINE(NULL);
+    }
     {
         HK_BEGIN_NOGIL(n)
-        histogram_f64(PyArray_DATA(a), PyArray_DATA((PyArrayObject *)counts), (size_t)n, (size_t)bins, lo, hi);
+        histogram_f64(data, PyArray_DATA((PyArrayObject *)counts), (size_t)n, (size_t)bins, lo, hi);
         HK_END_NOGIL
     }
     hk_take(HK_HISTOGRAM_F64);
@@ -1303,20 +1314,26 @@ static HK_NOINLINE PyObject *try_interp(PyObject *const *args, Py_ssize_t nargs,
     // NumPy raises on empty sample points and on lengths that differ.
     if (points < 1 || points != PyArray_SIZE((PyArrayObject *)bound[FP])) HK_DECLINE(NULL);
     if (points / INTERP_MAX_POINTS_PER_QUERY > queries) HK_DECLINE(NULL);
-    const bool may_hold_nan = PyTypeNum_ISFLOAT(PyArray_TYPE((PyArrayObject *)bound[XP]));
 
-    // x, xp and fp as float64, each a new reference.
+    // x, xp and fp as float64, each a new reference. They are converted in the
+    // order of NumPy's arr_interp, fp first and x last: a conversion can run
+    // Python code that changes an argument not converted yet, and the result
+    // then depends on the order.
     PyArrayObject *arrays[ARRAYS] = {NULL};
     PyObject *result = NULL;
-    for (int i = 0; i < ARRAYS; i++) {
+    // Whether xp can hold a NaN: not when it is converted from an integer type.
+    // Read when xp is converted, since fp's conversion may have changed it.
+    bool may_hold_nan = true;
+    for (int i = ARRAYS - 1; i >= 0; i--) {
+        if (i == XP) may_hold_nan = !PyTypeNum_ISINTEGER(PyArray_TYPE((PyArrayObject *)bound[XP]));
         arrays[i] = interp_as_f64(bound[i]);
         if (arrays[i] == NULL) goto done;
     }
     // A conversion can run Python code: the handler of a floating-point error,
     // set with np.seterrcall, or of a warning. An argument that is float64
     // already is the caller's own array, which that code may have resized or
-    // given another type. So everything the kernel relies on is read again
-    // here, and nothing from here to the kernel runs Python code.
+    // given another type. So the types and shapes are read again here, and
+    // nothing from here to the kernel runs Python code.
     if (!hk_is_flat((PyObject *)arrays[X], NPY_DOUBLE) || !hk_is_flat_1d((PyObject *)arrays[XP], NPY_DOUBLE) ||
         !hk_is_flat_1d((PyObject *)arrays[FP], NPY_DOUBLE)) goto done;
     queries = PyArray_SIZE(arrays[X]);

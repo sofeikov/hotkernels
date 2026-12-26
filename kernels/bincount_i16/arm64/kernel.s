@@ -6,11 +6,12 @@
 //
 // An element is in range when, read as an unsigned 16-bit number, it is
 // below min(bins, 32768): a negative element reads as 32768 or more, every
-// other one as less. Sixteen elements are tested at once with vector
-// compares; sixteen that are all in range are counted with no further
-// test, sixteen that are not go one at a time, each sign-extended and
-// compared with bins as an unsigned 64-bit number. No counter outside the
-// tables and counts is ever touched, whatever the data.
+// other one as less. The single table tests four at once in a general
+// register, the others sixteen with vector compares. Those that are all in
+// range are counted with no further test, those that are not go one at a
+// time, each sign-extended and compared with bins as an unsigned 64-bit
+// number. No counter outside the tables and counts is ever touched, whatever
+// the data.
 //
 // That holds while another thread writes x (issue 674), when an element read a
 // second time can be another number than the one tested. Into counts, the
@@ -18,7 +19,7 @@
 // tables it is loaded again after the vector test, which is faster, and its
 // index is cut to INDEX_BITS bits. A changed element can then count in the
 // wrong place, but only inside the frame: the last table is followed by
-// INDEX_PAD bytes, which nothing reads.
+// INDEX_PAD bytes, which no sum takes in.
 //
 // One counter is loaded, incremented and stored per element, and an
 // element that repeats one shortly before it waits for that store. Paths,
@@ -68,7 +69,7 @@ Lprobe\@:
 
 // The table paths are for at least this many counters (their sums work four
 // at a time) and at most this many: eight tables of 32-bit counters, 32 KB
-// of stack.
+// of stack and INDEX_PAD.
 .set TABLES_MIN_BINS, 4
 .set TABLES_MAX_BINS, 1024
 // It is taken from 2^TABLES_SHIFT elements per counter, where clearing and

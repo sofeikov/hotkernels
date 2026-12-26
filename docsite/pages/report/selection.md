@@ -109,9 +109,11 @@ The ARM64 kernels did this at first, with the interpreter lock held so that no o
 
 **x86-64 has the store that avoids it.** `vmaskmovpd` stores the value to the lanes a mask selects and leaves the others alone, without loading them. The x86-64 kernel uses it for every dense block. It is faster than the blend there too: 1.17x to 1.47x from 64 to 16,384 elements with half selected, once its stores start on a 32-byte boundary, and level beyond the caches, where a prefetch asks for the lines the stores are about to need.
 
-**NEON has no such store, so the ARM64 kernel sends the unwanted ones elsewhere.** It makes one store per element, always, and only the address depends on the mask. A selected element's store goes to that element. An unselected one's goes to the block's highest selected element, which gets `v` anyway. The sixteen positions are chosen at once, as bytes in one vector register: compare, find the highest, select. There is still no branch per element, nothing is loaded from `x`, and nothing the mask leaves out is written.
+**NEON has no such store, so the ARM64 kernel finds the positions first.** It packs 64 mask bytes into 64 bits. Each eight bits are the number of a row in a table, and the row holds the positions of the bits that are set, as in [`np.nonzero`](#boolean-masks-without-a-branch). The positions go into a list on the stack, and a second loop stores `v` to each of them. That is one store for each selected element, in order, with no branch per element. Nothing is loaded from `x`, nothing the mask leaves out is written, and nothing is written twice: another process that waits for an element to be filled, and then changes it, keeps its change.
 
-**Sparse masks need less.** When a block of sixteen has at most one or two selected elements in each half, the kernel computes the addresses of the selected elements from the mask word and stores `v` there directly. A dense mask pays for one density test per 64 blocks.
+**Sparse masks need less.** When at most eight of the 64 are selected, the kernel takes the positions straight from the bits, one after another. It always does so eight times, so there is no loop to mispredict. When no bit is left, the store goes to a spare slot on the kernel's own stack.
+
+**What that costs.** The blend put two float64 or four float32 elements in one store. Against it, the new kernel runs at about 0.74x (float64) and 0.47x (float32) with half selected, and at 1.08x and 1.16x with one in twenty.
 
 **What it achieves.** 7.19x over naive C overall with half selected, and 19.0x at a million elements, where it is 21.4x faster than NumPy.
 

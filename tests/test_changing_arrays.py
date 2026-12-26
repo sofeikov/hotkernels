@@ -17,30 +17,33 @@ import pytest
 # Seconds a script of its own process may take.
 SCRIPT_TIMEOUT_S = 120
 
-# Memory of two pages, the second read-only, holds an array that crosses from
-# one to the other at every element of a block. The mask selects elements of
-# the first page only, densely, so NumPy writes nothing on the second. A kernel
-# that stores an unselected element back dies of it.
+# Memory whose second half is read-only holds arrays that cross from one to
+# the other: of every length below 100 with the crossing at each place, for the
+# paths of short arrays and of leftovers, and long ones. The mask selects
+# elements of the first half only, so NumPy writes nothing in the second. A
+# kernel that stores an unselected element back dies of it.
 MASKED_FILL = """
     import ctypes, mmap
     import numpy as np
     import hotkernels
 
     hotkernels.install()
-    PAGE, ELEMENTS, LEAST = mmap.PAGESIZE, 4096 // 8, 40
+    HALF = 16_384                                # whole pages on both platforms
     libc = ctypes.CDLL(None, use_errno=True)
     libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    memory = mmap.mmap(-1, 2 * PAGE)
+    memory = mmap.mmap(-1, 2 * HALF)
     whole = np.frombuffer(memory, dtype=np.{dtype})
-    border = PAGE // whole.itemsize              # the first element of the second page
+    border = HALF // whole.itemsize              # the first element of the second half
+    lengths = [(before, n - before) for n in range(2, 100) for before in range(1, n, 1 + n // 16)]
+    lengths += [(before, 512) for before in range(40, 57)] + [(1000, 1000), (1500, 21), (1024, 64)]
     cases = []
-    for before in range(LEAST, LEAST + 17):      # selected elements, or most of them, before the border
-        x = whole[border - before:border + ELEMENTS]
-        for share in (0.5, 1.0):
+    for before, after in lengths:                # elements before the border, and after it
+        x = whole[border - before:border + after]
+        for share in (0.05, 0.5, 1.0):
             mask = np.zeros(len(x), dtype=bool)
             mask[:before] = np.random.default_rng(before).random(before) < share
             cases.append((x, mask, before))
-    assert libc.mprotect(whole.ctypes.data + PAGE, PAGE, mmap.PROT_READ) == 0
+    assert libc.mprotect(whole.ctypes.data + HALF, HALF, mmap.PROT_READ) == 0
     for x, mask, before in cases:
         x[:before] = 1
         x[mask] = 7
@@ -50,6 +53,50 @@ MASKED_FILL = """
         assert (x[mask] == 3).all() and not (x[~mask] == 3).any()
     taken = sum(row.calls for row in hotkernels.report().kernels if row.name.startswith("maskfill"))
     assert taken >= 3 * len(cases), taken
+"""
+
+# Another process waits for the one selected element to be filled, and answers by
+# writing another value there. NumPy stores to an element once, so there is one
+# answer per call. A kernel that stores the value again much later undoes the
+# answer and gets a second in nearly every call. The element is far from the end
+# of the array, which gives such a kernel the time. A few are allowed: the
+# x86-64 kernel can store twice within some nanoseconds. The process is forked
+# before NumPy is imported.
+FILL_ONCE = """
+    import mmap, os, time
+
+    FILLED, ANSWER, STOP = 7, 8, 9
+    CALLS, ALLOWED, PLACE, N = 300, 15, 100, 200_000
+    memory = mmap.mmap(-1, 8 * N)                # shared with the child
+    count = mmap.mmap(-1, 8)
+    child = os.fork()
+    if child == 0:
+        element = memoryview(memory).cast("{code}")
+        answers = 0
+        while (now := element[PLACE]) != STOP:
+            if now == FILLED:
+                element[PLACE] = ANSWER
+                answers += 1
+        count[:8] = answers.to_bytes(8, "little")
+        os._exit(0)
+
+    import numpy as np
+    import hotkernels
+
+    hotkernels.install()
+    x = np.frombuffer(memory, dtype="{code}", count=N)
+    mask = np.zeros(N, dtype=bool)
+    mask[PLACE] = True
+    for _ in range(CALLS):
+        x[mask] = FILLED
+        end = time.monotonic() + 10
+        while x[PLACE] != ANSWER:
+            assert time.monotonic() < end, "no answer"
+        x[PLACE] = 0
+    x[PLACE] = STOP
+    os.waitpid(child, 0)
+    answers = int.from_bytes(count[:8], "little")
+    assert CALLS <= answers <= CALLS + ALLOWED, answers
 """
 
 # Another thread switches an int16 array between small codes and large ones
@@ -114,20 +161,26 @@ INTERP_TWO_POINTS = """
 """
 
 # The handler of a floating-point error changes the queries, or a table, while
-# np.interp converts its float32 argument. The new array is what NumPy uses.
+# np.interp converts its float32 arguments. NumPy converts fp, then xp, then x,
+# so a change made while fp is converted reaches the other two. `kernel` says
+# whether the changed call is one the kernel takes.
 INTERP_HANDLER = """
+    import warnings
     import numpy as np
     import hotkernels
 
+    warnings.simplefilter("ignore")              # NumPy 2.5 deprecates setting a dtype
     hotkernels.install()
 
-    def call(change, dtypes):
-        x = np.linspace(0, 9, 1_000_000).copy()              # of its own memory: linspace returns a view
+    def call(change, converted, integers=()):
+        x = np.linspace(0, 9, 1_000_000).copy()  # of its own memory: linspace returns a view
         xp, fp = np.arange(10.0), np.arange(10.0) * 2
         arrays = dict(x=x, xp=xp, fp=fp)
-        for name in dtypes:
+        for name in converted:
             arrays[name] = arrays[name].astype(np.float32)
-            arrays[name].view(np.uint32)[5] = 0x7F800001     # a signalling NaN
+        for name in integers:
+            arrays[name] = arrays[name].astype(np.int64)
+        arrays["fp"].view(np.uint32)[5] = 0x7F800001         # a signalling NaN
         np.seterrcall(lambda kind, flag: change(arrays))
         with np.errstate(invalid="call"):
             try:
@@ -135,21 +188,68 @@ INTERP_HANDLER = """
             except ValueError as error:
                 return str(error)
 
-    def retype(arrays):
-        arrays["x"].dtype = np.int64
+    def retype(name, dtype):
+        def change(arrays):
+            arrays[name].dtype = dtype
+        return change
+
+    def points_with_nan(arrays):
+        arrays["xp"].dtype = np.float64
+        arrays["xp"][:] = np.arange(10.0)
+        arrays["xp"][3] = np.nan
 
     changes = {{
-        "shrink_x": (lambda a: a["x"].resize(16, refcheck=False), ["fp"]),
-        "fold_x": (lambda a: a["x"].resize((4, 4), refcheck=False), ["fp"]),
-        "shrink_xp": (lambda a: a["xp"].resize(3, refcheck=False), ["fp"]),
-        "fold_xp": (lambda a: a["xp"].resize((2, 5), refcheck=False), ["fp"]),
-        "retype_x": (retype, ["fp"]),
+        "shrink_x": (True, lambda a: a["x"].resize(16, refcheck=False), ["fp"]),
+        "fold_x": (True, lambda a: a["x"].resize((4, 4), refcheck=False), ["fp"]),
+        "shrink_xp": (False, lambda a: a["xp"].resize(3, refcheck=False), ["fp"]),
+        "fold_xp": (False, lambda a: a["xp"].resize((2, 5), refcheck=False), ["fp"]),
+        "retype_x": (True, retype("x", np.int64), ["fp"]),
+        "shrink_float32_x": (True, lambda a: a["x"].resize(16, refcheck=False), ["fp", "x"]),
+        "double_float32_xp": (True, lambda a: np.multiply(a["xp"], 2, out=a["xp"]), ["fp", "xp"]),
+        "nan_in_int64_xp": (False, points_with_nan, ["fp"], ["xp"]),
     }}
-    with_kernels = call(*changes["{change}"])
+    kernel, *arguments = changes["{change}"]
+    with_kernels = call(*arguments)
+    taken = sum(row.calls for row in hotkernels.report().kernels if row.name == "interp_f64")
     hotkernels.uninstall()
-    alone = call(*changes["{change}"])
+    alone = call(*arguments)
     assert type(with_kernels) is type(alone), (with_kernels, alone)
     np.testing.assert_array_equal(with_kernels, alone)
+    assert (taken > 0) == kernel, taken
+"""
+
+# The handler of a floating-point error gives the array another type while
+# np.histogram works out its edges, here from a range so narrow that the steps
+# are denormal. NumPy counts through a view it made before.
+HISTOGRAM_HANDLER = """
+    import warnings
+    import numpy as np
+    import hotkernels
+
+    warnings.simplefilter("ignore")              # NumPy 2.5 deprecates setting a dtype
+    hotkernels.install()
+
+    def call():
+        a = np.linspace(0, 1e-310, 1_000_000).copy()
+        calls = []
+
+        def retype(kind, flag):
+            calls.append(kind)
+            a.dtype = np.int8
+
+        np.seterrcall(retype)
+        with np.errstate(under="call"):
+            counts, edges = np.histogram(a, bins=10, range=(0.0, 1e-310))
+        return counts, edges, len(calls)
+
+    with_kernels = call()
+    taken = sum(row.calls for row in hotkernels.report().kernels if row.name == "histogram_f64")
+    hotkernels.uninstall()
+    alone = call()
+    assert alone[2] > 0, "the handler never ran"
+    for ours, theirs in zip(with_kernels, alone):
+        np.testing.assert_array_equal(ours, theirs)
+    assert taken == 1, taken
 """
 
 
@@ -171,6 +271,12 @@ def test_masked_fill_writes_only_selected_elements(dtype: str) -> None:
     _run(MASKED_FILL, dtype=dtype)
 
 
+@pytest.mark.parametrize("code", ["d", "f"], ids=["float64", "float32"])
+def test_masked_fill_stores_to_an_element_once(code: str) -> None:
+    """`x[mask] = v` does not store to an element again after another process has written it."""
+    _run(FILL_ONCE, code=code)
+
+
 @pytest.mark.parametrize("bins, repeats", [(1000, False), (1000, True), (5000, False)],
                          ids=["four_tables", "eight_tables", "one_table"])
 def test_bincount_of_an_array_another_thread_refreshes(bins: int, repeats: bool) -> None:
@@ -184,7 +290,13 @@ def test_interp_of_points_another_thread_moves(nans: bool) -> None:
     _run(INTERP_TWO_POINTS, nans=nans)
 
 
-@pytest.mark.parametrize("change", ["shrink_x", "fold_x", "shrink_xp", "fold_xp", "retype_x"])
+@pytest.mark.parametrize("change", ["shrink_x", "fold_x", "shrink_xp", "fold_xp", "retype_x", "shrink_float32_x",
+                                    "double_float32_xp", "nan_in_int64_xp"])
 def test_interp_whose_error_handler_changes_an_argument(change: str) -> None:
-    """`np.interp` uses its arguments as they are after the conversion that ran Python code, as NumPy does."""
+    """`np.interp` gives NumPy's result when converting `fp` runs Python code that changes another argument."""
     _run(INTERP_HANDLER, change=change)
+
+
+def test_histogram_whose_error_handler_changes_the_type() -> None:
+    """`np.histogram` counts the array it was given when working out the edges changes its type."""
+    _run(HISTOGRAM_HANDLER)

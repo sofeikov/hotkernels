@@ -5,12 +5,12 @@ other agents were timing other kernels on the same machine, so intervals are
 wider than usual.
 
 **What the kernel writes.** Only the elements the mask selects, since attempt
-18 ([issue 674](https://github.com/sofeikov/hotkernels/issues/674)). Attempts 1 to 17 loaded elements of `x`, blended in `value` and
-stored the result back, so elements the mask did not select were written with
-their own bits. The result was the same, but another process or thread that
-wrote one of those elements at the same time could have its write undone, and
-`x` had to be writable everywhere. The blend is not to come back, however much
-faster it is.
+18, and each of them once, since attempt 19 ([issue 674](https://github.com/sofeikov/hotkernels/issues/674)).
+Attempts 1 to 17 loaded elements of `x`, blended in `value` and stored the
+result back, so elements the mask did not select were written with their own
+bits. The result was the same, but another process or thread that wrote one of
+those elements at the same time could have its write undone, and `x` had to be
+writable everywhere. The blend is not to come back, however much faster it is.
 
 ## 1. Scalar branch-free baseline
 
@@ -153,16 +153,30 @@ faster it is.
 - **Idea:** required by [issue 674](https://github.com/sofeikov/hotkernels/issues/674): the blend undid writes that another process made to unselected elements. NEON has no masked store, so a dense block of 16 now makes one 8-byte store per element, always, and only the address depends on the mask. A selected element's store goes to that element, an unselected one's to the block's highest selected element, which gets the value anyway. The 16 positions are made at once in one byte vector: `cmtst`, `and` with 1 to 16, `umaxv` for the highest, `bsl` against it. A block with nothing selected is skipped. `x` is never loaded.
 - **check:** pass (103,706 cases)
 - **compare:** significantly slower, 0.807x [0.801 – 0.813]. half_selected 0.66x (0.73x at 16, 0.54x at 1,024, 0.75x at 65,536, 0.72x at 1,048,576, 0.80x at 16,777,216); few_selected 0.98x.
-- **Kept:** yes, for correctness, although the exemption for a required change asks for "not significantly slower". No faster form that keeps to the selected elements was found, and the maintainer decides on the pull request.
+- **Kept:** no: replaced by attempt 19 before it was merged. It did not go far enough. Below 16 elements the scalar loop of attempt 1 still loaded and stored back every element. A block's highest selected element was stored to up to 16 times, and the sparse chains of attempts 8 and 9 repeat the last selected element's store, so a write made to that element after it was filled could be undone.
 - **Notes:** the cost is the number of stores, 16 for each block against 8 of the blend, at two per cycle on the Apple M1 Pro. The 1-minute load average was 78, so these figures are to be read as ratios.
+
+## 19. Store to each selected element once: list the positions, then store
+
+- **Idea:** required by [issue 674](https://github.com/sofeikov/hotkernels/issues/674): write nothing else, and nothing twice. 64 mask bytes are packed into 64 bits, a table of 256 rows gives the positions in each eight bits, and a second loop stores once to each position listed on the stack. Below 64 elements each element has one store, an unselected one's to a slot in the kernel's own frame. `x` is never loaded.
+- **check:** pass (103,706 cases)
+- **compare:** against the blend on `main`: significantly slower, 0.784x [0.779 – 0.789]. half_selected 0.75x (attempt 18: 0.66x), few_selected 0.82x (attempt 18: 0.98x).
+- **Kept:** yes, with attempt 20
+- **Notes:** 10 stores and 10 loads for 16 elements at half selected, where attempt 18 made 16 stores. At few selected the listing costs the same as at half and is most of the time. A copy of the kernel in which every store adds one to its element showed one store for each selected element and none for any other: every size from 0 to 700 and 16 larger ones, ten masks each.
+
+## 20. At most eight selected of 64: take the positions from the bits, no list
+
+- **Idea:** with few selected the table and the list do more work than the stores. Take the highest set bit eight times (`clz`, `lsr`, `bics`), always eight, and let the flags of `bics` send the store to the slot when no bit is left. A block with more goes to the list, which keeps going until fewer than one element in eight of a block is selected.
+- **check:** pass (103,706 cases)
+- **compare:** against the blend on `main`: significantly slower, 0.897x [0.892 – 0.902]. half_selected 0.74x (0.72x at 16, 0.59x at 64, 0.66x at 256, 0.70x at 4,096, 0.76x at 65,536, 0.79x at 1,048,576, 0.87x at 16,777,216); few_selected 1.08x (0.72x at 16, 1.37x at 64, 0.99x at 256, 1.10x at 65,536, 1.32x at 1,048,576).
+- **Kept:** yes, for correctness, although the exemption for a required change asks for "not significantly slower". The maintainer decides on the pull request.
+- **Notes:** what is left is half selected, where the blend made 8 stores for 16 elements and this makes 8 stores, 8 loads of positions and the listing. Eight at a time and one in eight were chosen from a rough side-by-side timing outside the judge, since no timed distribution lies between 5% and 50%: six at a time and one in twelve were level at 5% selected and up to 5% slower from 7% to 9%. The 1-minute load average was about 120 for attempts 19 and 20, so the figures are to be read as ratios.
 
 ## Not tried, and why
 
 - **Wider or fewer stores in the blend.** The blend is at the core's limit of about three memory operations per cycle (attempt 6); NEON has no store wider than 16 bytes, and attempt 4 showed loop overhead is not the limit.
 - **Testing blocks at a finer grain than 16 elements** (four stores per block chosen per 4 elements): about 40 instructions per block, no faster than the blend.
-- **A scratch location for unwanted stores** (on the stack) instead of repeating the previous store: a kernel may not write outside its buffers.
-- **Fewer stores by listing the selected positions first** (a table of 256 rows packs the positions of eight mask bytes into a buffer on the stack, and a second loop stores once for each): about 10 stores for 16 elements at half selected against 16. It is the one idea left for the dense path since attempt 18.
-- **Whole vectors for a block that is selected throughout:** a mask of large connected regions would gain, and no timed distribution holds one, so `spec.py` needs that case first.
+- **Whole vectors for a block that is selected throughout,** and a branch past a block with nothing selected: a mask of large connected regions would gain, and no timed distribution holds one, so `spec.py` needs that case first.
 
 ## Result before attempt 18
 

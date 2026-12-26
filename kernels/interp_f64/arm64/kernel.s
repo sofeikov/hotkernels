@@ -35,7 +35,8 @@
 // Inside the range and off a sample point, that is exactly naive.c's value.
 // The rare cases are not decided here: whenever the fma result is NaN (a NaN
 // query, infinities, the NaN fallbacks) the four queries of that iteration
-// are recomputed by Lslow, which is naive.c line by line.
+// are recomputed by Lslow, which is naive.c line by line, with the interval
+// held at 0 or more.
 // From 1,048,576 points the fp loads are cache misses, so they are prefetched
 // for the whole group as soon as stage 1 has produced the indices.
 //
