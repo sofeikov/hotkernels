@@ -5,8 +5,9 @@
 // nothing else in x; no element of x is loaded. Another thread or process may
 // go on writing x meanwhile: a write to an element the mask leaves alone is
 // never undone, and neither is a write made to a selected element after it was
-// filled (issue 674). NEON has no masked store, so a block of x cannot be
-// stored whole. maskfill_f64 is the same kernel for the other size.
+// filled (issue 674). NEON has no masked store, so a block of x that holds an
+// element the mask leaves alone cannot be stored whole. maskfill_f64 is the
+// same kernel for the other size.
 //
 // The mask is packed to one bit per element, 64 at a time, and the stores are
 // made in one of three ways. None has a branch that depends on one element, and
@@ -20,15 +21,15 @@
 //
 // List (Llist): more are selected, and at least LIST_MIN_N elements are left.
 // The positions in a block of elements are listed first, and then stored to one
-// after another, so there are as many stores as selected elements. Each eight
-// bits of the packed mask are a row of Lpack, which holds the positions of its
-// set bits. All eight entries of the row are written to the list, and the next
-// row goes after the ones that count: where, the running sum of the set bits
-// says. The list is on the stack. It holds BLOCK elements' positions, counted
-// from the block's first element, and those of a leftover of up to 63. The first
-// block after Lfew is FIRST steps of 64. When fewer than one element in SHARE of
-// a block is selected, Lfew goes on. A step with all 64 selected is not listed but
-// stored to at once in whole vectors (Lfull).
+// after another. The last eight stores of a block go to a slot where the list
+// has ended. Each eight bits of the packed mask are a row of Lpack, which holds
+// the positions of its set bits. All eight entries of the row are written to the
+// list, and the next row goes after the ones that count: where, the running sum
+// of the set bits says. The list is on the stack. It holds BLOCK elements'
+// positions, counted from the block's first element, and those of a leftover of
+// up to 63. The first block after Lfew is FIRST steps of 64. When fewer than one
+// element in SHARE of a block is selected, Lfew goes on. A step with all 64
+// selected is not listed but stored to at once in whole vectors (Lfull).
 //
 // One store per element (Lone), for fewer elements than that and for n below 64:
 // a selected element's store goes to the element, any other's to the slot.
@@ -40,7 +41,7 @@
 .set TAKE, 8
 .set BLOCK, 1024                 // elements listed before they are stored to
 .set FIRST, 4
-.set EMPTY_SHIFT, 3           // log2 of EMPTY
+.set EMPTY_SHIFT, 3              // log2 of EMPTY
 .set EMPTY, 1 << EMPTY_SHIFT
 .set SHARE, 8
 .set LIST_MIN_N, 256
@@ -542,7 +543,6 @@ Lstep_done:
     add     v21.8h, v25.8h, v1.8h
     LIST
     mov     x6, #0
-
     b       Lstore
 Lfull:                              // all 64 are selected: whole vectors
     sub     x9, x13, x11, lsl #6    // position of the first of the 64

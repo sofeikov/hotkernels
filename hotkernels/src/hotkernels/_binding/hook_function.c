@@ -1252,17 +1252,21 @@ static inline bool interp_operand(PyObject *obj) {
 }
 
 // `array`, an argument interp_operand accepted, as float64, of `depth`
-// dimensions or of any number when `depth` is 0. A contiguous float64 array is
-// returned itself, with a new reference, and is not copied even when it is not
-// aligned: the kernel does not need it to be. Any other is converted by the
-// very call np.interp's C code makes on it, arr_interp in NumPy's
-// compiled_base.c: PyArray_ContiguousFromAny(array, NPY_DOUBLE, depth, depth),
-// which runs NumPy's cast loop for its element type. So the kernel reads the
-// same float64 values NumPy's own loop would, an int64 beyond 2^53 rounded as
-// NumPy rounds it. Returns a new reference, or NULL with the exception NumPy's
-// call has set: its own, or one a floating-point error handler raised.
+// dimensions or of any number when `depth` is 0. An array that is contiguous
+// float64 already is returned itself, with a new reference. Any other is
+// converted by the very call np.interp's C code makes on it, arr_interp in
+// NumPy's compiled_base.c: PyArray_ContiguousFromAny(array, NPY_DOUBLE, depth,
+// depth), which runs NumPy's cast loop for its element type. So the kernel reads
+// the same float64 values NumPy's own loop would, an int64 beyond 2^53 rounded as
+// NumPy rounds it. That call also copies a float64 array that is read-only or not
+// aligned. For xp and fp, of `depth` 1, the copy is made here too: Python code
+// that runs while a later argument is converted could change the original. For x,
+// of `depth` 0, it is left out: x is the last, and the kernel needs neither.
+// Returns a new reference, or NULL with the exception NumPy's call has set: its
+// own, or one a floating-point error handler raised.
 static PyArrayObject *interp_as_f64(PyObject *array, int depth) {
-    if (depth == 0 ? hk_is_flat(array, NPY_DOUBLE) : hk_is_flat_1d(array, NPY_DOUBLE)) {
+    if (depth == 0 ? hk_is_flat(array, NPY_DOUBLE)
+                   : hk_is_flat_1d(array, NPY_DOUBLE) && PyArray_ISBEHAVED((PyArrayObject *)array)) {
         Py_INCREF(array);
         return (PyArrayObject *)array;
     }
@@ -1369,11 +1373,21 @@ static HK_NOINLINE PyObject *try_interp(PyObject *callable, PyObject *const *arg
     }
     queries = PyArray_SIZE(arrays[X]);
     points = PyArray_SIZE(arrays[XP]);
+    if (points < 1 || points != PyArray_SIZE(arrays[FP])) {
+        // NumPy raises on these lengths before it reads an element. It does so
+        // here for small arrays whose lengths are wrong in the same way: the
+        // ones at hand may have a type that it would convert once more.
+        npy_intp sizes[ARRAYS] = {[X] = 1, [XP] = points < 1 ? 0 : 1, [FP] = 2};
+        for (int i = 0; i < ARRAYS; i++) {
+            Py_SETREF(arrays[i], (PyArrayObject *)PyArray_ZEROS(1, &sizes[i], NPY_DOUBLE, 0));
+            if (arrays[i] == NULL) goto done;
+        }
+        goto pass;
+    }
     if (!interp_holds_f64(arrays[X]) || !interp_holds_f64(arrays[XP]) || !interp_holds_f64(arrays[FP])) goto pass;
     for (int i = 0; i < ARRAYS; i++) {
         if (!interp_as_seen(&arrays[i], i == X ? 0 : 1)) goto done;
     }
-    if (points < 1 || points != PyArray_SIZE(arrays[FP])) goto pass;
     result = PyArray_SimpleNew(PyArray_NDIM(arrays[X]), PyArray_DIMS(arrays[X]), NPY_DOUBLE);
     if (result == NULL) goto done;
     bool clean;

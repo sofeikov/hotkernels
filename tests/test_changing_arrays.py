@@ -1,8 +1,8 @@
 """Tests of calls whose arrays change, or are shared, while a kernel works on them.
 
 NumPy survives each of these programs. A kernel must too: it writes only what
-NumPy writes, and it never uses a value it has not checked, whatever another
-thread or process does to the array in the meantime. A failure is mostly a
+NumPy writes, and it stays inside its buffers, whatever another thread or
+process does to the array in the meantime. A failure is mostly a
 crash of the process, so each program runs in a process of its own. See
 issue 674.
 """
@@ -121,7 +121,7 @@ BINCOUNT = """
             np.copyto(shared, small)
             time.sleep(0.0002)
 
-    writer = threading.Thread(target=refresh)
+    writer = threading.Thread(target=refresh, daemon=True)
     writer.start()
     end = time.monotonic() + 3
     while time.monotonic() < end:
@@ -129,6 +129,7 @@ BINCOUNT = """
     done.set()
     writer.join()
     np.testing.assert_array_equal(np.bincount(small), np.bincount(small.astype(np.int64)))
+    assert any(row.calls for row in hotkernels.report().kernels if row.name == "bincount_i16")
 """
 
 # Another thread moves the first of two sample points past some of the
@@ -154,19 +155,20 @@ INTERP_TWO_POINTS = """
                 points[0] = 0.4
                 points[0] = 0.0
 
-    writer = threading.Thread(target=move)
+    writer = threading.Thread(target=move, daemon=True)
     writer.start()
     largest = max(np.nanmax(np.interp(queries, points, values)) for _ in range(60))
     done.set()
     writer.join()
     assert largest < 100.0, largest
+    assert any(row.calls for row in hotkernels.report().kernels if row.name == "interp_f64")
 """
 
 # The handler of a floating-point error changes an argument while np.interp
 # converts another one, the first of `converted`, which holds a signalling NaN.
 # NumPy converts fp, then xp, then x. A change reaches an argument that is not
 # converted yet. Of one that is, NumPy uses only the memory and the number of
-# elements, so a new type or shape makes no difference. `kernel` says whether
+# elements, so a new type or shape makes no difference. It has copied a read-only one. `kernel` says whether
 # the kernel takes the changed call: not when xp holds a NaN.
 INTERP_HANDLER = """
     import warnings
@@ -176,7 +178,7 @@ INTERP_HANDLER = """
     warnings.simplefilter("ignore")              # NumPy 2.5 deprecates setting a dtype
     hotkernels.install()
 
-    def call(change, converted, integers=()):
+    def call(change, converted, integers=(), read_only=()):
         x = np.linspace(0, 9, 1_000_000).copy()  # of its own memory: linspace returns a view
         xp, fp = np.arange(10.0), np.arange(10.0) * 2
         arrays = dict(x=x, xp=xp, fp=fp)
@@ -184,6 +186,9 @@ INTERP_HANDLER = """
             arrays[name] = arrays[name].astype(np.float32)
         for name in integers:
             arrays[name] = arrays[name].astype(np.int64)
+        for name in read_only:
+            arrays[name] = arrays[name].view()
+            arrays[name].flags.writeable = False
         arrays[converted[0]].view(np.uint32)[5] = 0x7F800001     # a signalling NaN
         handled = []
 
@@ -235,6 +240,8 @@ INTERP_HANDLER = """
         "retype_converted_xp": (True, retype("xp", np.int64), ["x"]),
         "retype_converted_fp": (False, retype("fp", np.int64), ["xp"]),
         "swap_converted_fp": (True, retype("fp", ">f8"), ["x"]),
+        "narrow_converted_fp": (False, retype("fp", "S1"), ["x"]),
+        "refill_read_only_fp": (True, lambda a, count: a["fp"].base.fill(100.0), ["x"], [], ["fp"]),
         "nan_in_xp_and_add": (False, nan_and_add, ["x"]),
         "interrupt_once": (False, interrupt_once, ["fp"]),
     }}
@@ -359,7 +366,8 @@ def test_interp_of_points_another_thread_moves(nans: bool) -> None:
 @pytest.mark.parametrize("change", ["shrink_x", "fold_x", "shrink_xp", "fold_xp", "retype_x", "shrink_float32_x",
                                     "double_float32_xp", "nan_in_int64_xp", "fold_converted_xp", "fold_converted_fp",
                                     "retype_converted_xp", "retype_converted_fp", "swap_converted_fp",
-                                    "nan_in_xp_and_add", "interrupt_once"])
+                                    "narrow_converted_fp", "refill_read_only_fp", "nan_in_xp_and_add",
+                                    "interrupt_once"])
 def test_interp_whose_error_handler_changes_an_argument(change: str) -> None:
     """`np.interp` gives NumPy's result when converting an argument runs Python code that changes another, or raises."""
     _run(INTERP_HANDLER, change=change)
