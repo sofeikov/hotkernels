@@ -281,12 +281,12 @@ def describe(value: Any) -> Any:
         value: A result, or a part of it.
 
     Returns:
-        Its type and bits, with the memory order of an array.
+        Its type and bits, with the memory order of an array and whether it owns its memory.
     """
     if isinstance(value, np.ndarray):
         flags = value.flags
         return ("array", type(value), value.dtype.str, value.shape, value.tobytes(), flags.writeable,
-                flags.c_contiguous, flags.f_contiguous)
+                flags.c_contiguous, flags.f_contiguous, flags.owndata)
     if isinstance(value, np.generic):
         return ("scalar", value.dtype.str, value.tobytes())
     if isinstance(value, (tuple, list)):

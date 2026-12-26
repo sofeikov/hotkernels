@@ -99,6 +99,17 @@ class _ReturnTemplate:
         self.nodes.append(node)
         return len(self.nodes) - 1
 
+    def slots(self, *kinds: int) -> set[int]:
+        """List the slots that the return value reads.
+
+        Args:
+            *kinds: The `RET_*` constants of the nodes to look at.
+
+        Returns:
+            Their scalar or dynamic integer slots.
+        """
+        return {node["slot"] for node in self.nodes if node["kind"] in kinds}
+
     def add(self, val: Any) -> int:
         """Describe a value that the traced call returned.
 
@@ -621,7 +632,10 @@ def _compile(
                 tracer.ops[cls.begin]["loop_class"] = cls.kind
             if 0 <= cls.end < len(tracer.ops):
                 tracer.ops[cls.end]["loop_class"] = cls.kind
-        applied = loop_transforms.lower_loops(tracer.ops, tracer.bufs, classes)
+        applied = loop_transforms.lower_loops(
+            tracer.ops, tracer.bufs, classes,
+            live_scalars=template.slots(_replay.RET_FLOAT, _replay.RET_NP_SCALAR),
+            live_bufs=output_bufs | view_bufs)
         _LOOP_CLASSES[code] = [cls.kind for cls in classes]
         _LOOP_CLASSIFICATIONS[code] = tuple(classes)
         _LOOP_TRANSFORMS[code] = list(applied)
@@ -631,7 +645,8 @@ def _compile(
         _LOOP_TRANSFORMS.pop(code, None)
 
     _settle_trip_counts(tracer)
-    opt_ops = _optimize_tape(tracer.ops, tracer.bufs, output_bufs)
+    opt_ops = _optimize_tape(tracer.ops, tracer.bufs, output_bufs,
+                             live_dyn_slots=template.slots(_replay.RET_DYN_INT))
     _finalize_loop_ops(opt_ops)
 
     # Promote rotated or oversized loop scratch buffers to per-call BUF_LARGE_SCRATCH.

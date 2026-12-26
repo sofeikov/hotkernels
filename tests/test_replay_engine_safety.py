@@ -294,9 +294,10 @@ def test_view_that_leaves_its_array_is_never_read() -> None:
     """A loop that runs past the array raises NumPy's error; the engine does not read there."""
     a = np.ones((8, 5))
     with hotkernels.enabled(replay=True):
-        _warm(_running, lambda: (a, 4))
+        _warm(_running, lambda: (a, 8))
         before = _hits()
-        _assert_same(_running(a, 8), np.full(5, 8.0))
+        # A tape may run fewer iterations than were recorded, and never more.
+        _assert_same(_running(a, 4), np.full(5, 4.0))
         assert _hits() == before + 1
         with pytest.raises(IndexError, match="index 8 is out of bounds for axis 0 with size 8"):
             _running(a, 12)

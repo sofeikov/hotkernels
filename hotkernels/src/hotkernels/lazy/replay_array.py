@@ -109,8 +109,7 @@ def _check_c_order(value: Any) -> Any:
 def _new_result(tracer: _Tracer, value: np.ndarray) -> TracedArray:
     """Allocate the buffer of an elementwise result, in the memory order NumPy chose.
 
-    NumPy gives `a.T + 1` the order of `a.T`. The buffer is then a C-ordered
-    block with the axes sorted by stride, and the result is a view of it.
+    NumPy gives `a.T + 1` the order of `a.T`, and so does the engine.
 
     Args:
         tracer: Active trace recorder.
@@ -119,14 +118,11 @@ def _new_result(tracer: _Tracer, value: np.ndarray) -> TracedArray:
     Returns:
         A recording array for the result, to be written by the next instruction.
     """
-    if value.flags.c_contiguous:
-        return TracedArray(value, tracer, tracer.new_buf(_replay.BUF_SCRATCH, value))
-    axes = tuple(sorted(range(value.ndim), key=lambda axis: -value.strides[axis]))
-    block = value.transpose(axes)
-    if not block.flags.c_contiguous:
-        raise _TraceAbort("a result with gaps in memory")
-    root = tracer.new_buf(_replay.BUF_SCRATCH, block)
-    return TracedArray(value, tracer, tracer.new_view(root, block, value, 0), view=True)
+    if not value.flags.c_contiguous:
+        axes = tuple(sorted(range(value.ndim), key=lambda axis: -value.strides[axis]))
+        if not value.transpose(axes).flags.c_contiguous:
+            raise _TraceAbort("a result with gaps in memory")
+    return TracedArray(value, tracer, tracer.new_buf(_replay.BUF_SCRATCH, value))
 
 
 def _in_numpy_order(result: TracedArray, real: Any) -> TracedArray:
