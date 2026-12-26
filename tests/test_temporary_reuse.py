@@ -48,7 +48,7 @@ THREAD_SCRIPT = """
     warm = (np.full(8, 3.0), np.full(8, 2.0))
     done = threading.Event()
     code = "while not done.is_set(): np.multiply(*warm)"
-    thread = threading.Thread(target=exec, args=(code, {"np": np, "warm": warm, "done": done}))
+    thread = threading.Thread(target=exec, args=(code, {"np": np, "warm": warm, "done": done}), daemon=True)
     thread.start()
     hotkernels.install()
     done.set()
@@ -78,6 +78,27 @@ SAME_THREAD_SCRIPT = """
     assert float(pair[0][0]) == 3.0, pair
 """
 
+# The same on the lazy layer's strict arrays, whose C core learns its call
+# sites at the first small operation.
+LAZY_SAME_THREAD_SCRIPT = """
+    import operator, sys
+    import hotkernels
+
+    lazy = hotkernels.get_lazy(strict=True)
+    hotkernels.fuse.enable()
+    warm = (lazy.ones(8), lazy.ones(8))
+    call = compile("operator.mul(*warm)", "<profile>", "exec")
+    names = {"operator": operator, "warm": warm}
+    sys.setprofile(lambda frame, event, arg: exec(call, names))
+    warm[0] + warm[1]
+    sys.setprofile(None)
+    pair = (lazy.ones(8) * 3.0, lazy.ones(8) * 2.0)
+    exec("for _ in range(3): operator.mul(*pair)", {"operator": operator, "pair": pair})
+    first, = hotkernels.gather(pair[0])
+    assert float(first[0]) == 3.0, first
+"""
+
+
 # The lazy layer's core learns its call sites in the middle of the first small
 # operation. Python code that runs meanwhile, here a profiler's and in a real
 # program another thread's, shrinks an operand that the core has tested already.
@@ -102,27 +123,6 @@ LAZY_RESIZE_SCRIPT = """
     total, = hotkernels.gather(total)
     assert kept, "nothing ran during the operation"
     assert (total == 3.0).all(), total
-"""
-
-
-# The same on the lazy layer's strict arrays, whose C core learns its call
-# sites at the first small operation.
-LAZY_SAME_THREAD_SCRIPT = """
-    import operator, sys
-    import hotkernels
-
-    lazy = hotkernels.get_lazy(strict=True)
-    hotkernels.fuse.enable()
-    warm = (lazy.ones(8), lazy.ones(8))
-    call = compile("operator.mul(*warm)", "<profile>", "exec")
-    names = {"operator": operator, "warm": warm}
-    sys.setprofile(lambda frame, event, arg: exec(call, names))
-    warm[0] + warm[1]
-    sys.setprofile(None)
-    pair = (lazy.ones(8) * 3.0, lazy.ones(8) * 2.0)
-    exec("for _ in range(3): operator.mul(*pair)", {"operator": operator, "pair": pair})
-    first, = hotkernels.gather(pair[0])
-    assert float(first[0]) == 3.0, first
 """
 
 
