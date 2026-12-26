@@ -1,13 +1,12 @@
 """Tape IR data structures, C extension loading, and pure helper utilities for PEP 523 replay."""
 from __future__ import annotations
 
-import dis
+import ctypes
 import importlib
 import logging
 import sys
 import sysconfig
 import struct
-import types
 import weakref
 from dataclasses import dataclass, field
 from typing import Any
@@ -63,20 +62,6 @@ else:
 
 # Maximum array rank supported by the C replay engine.
 MAX_DIMS = _replay.MAX_DIMS if _replay is not None else 8
-
-# Bytecode opnames that can mutate external state or suspend a frame.
-IMPURE_OPNAMES = frozenset({
-    "STORE_GLOBAL",
-    "DELETE_GLOBAL",
-    "STORE_DEREF",
-    "DELETE_DEREF",
-    "YIELD_VALUE",
-    "YIELD_FROM",
-    "SEND",
-    "IMPORT_NAME",
-    "IMPORT_FROM",
-    "LOAD_BUILD_CLASS",
-})
 
 # Elementwise float64 unary ufuncs served by the legacy OP_UFUNC_UNARY fast path.
 LEGACY_F64_UNARY_UFUNCS = frozenset({
@@ -182,18 +167,21 @@ _LOOP_CLASSIFICATIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _LOOP_TRANSFORMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-class _LoopCaptureFailed(Exception):
+class _TraceAbort(BaseException):
+    """Raised when an operation cannot be traced; the call then runs as plain NumPy.
+
+    Not an `Exception`, so that no `except Exception` between the operation and
+    the driver can catch it.
+    """
+
+
+class _LoopCaptureFailed(_TraceAbort):
     """Raised when a counted loop cannot be represented as a loop node; retry unrolled."""
+
 
 # Cached mapping of AOT fused kernel name -> (capsule, vectors, scalars, reduces, is_f32, is_inexact).
 _FUSED_CAPSULES: dict[str, tuple[Any, int, int, int, int, int]] | None = None
 _FUSED_EXEC_COMPILED_CAP: Any = None
-# Cache of code objects that passed/failed static bytecode purity check.
-_PURITY_CACHE: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
-
-
-class _TraceAbort(Exception):
-    """Internal control-flow signal raised when an operation cannot be traced."""
 
 
 def _fused_table() -> dict[str, tuple[Any, int, int, int, int, int]]:
@@ -219,42 +207,6 @@ def _fused_exec_compiled_cap() -> Any:
     return _FUSED_EXEC_COMPILED_CAP
 
 
-def _code_is_pure(code: types.CodeType) -> bool:
-    """Check once whether a code object's bytecode avoids external state mutations.
-
-    Local cell stores (which CPython emits for variables captured by a nested
-    generator expression or comprehension) are allowed when the function has no
-    free variables of its own. Nested code objects are checked recursively;
-    generator frames may yield during dual-execution tracing.
-
-    Args:
-        code: The Python code object to inspect.
-
-    Returns:
-        True if no impure bytecode instruction is present.
-    """
-    cached = _PURITY_CACHE.get(code)
-    if cached is not None:
-        return cached
-    ok = True
-    local_cells = not code.co_freevars
-    is_generator = bool(code.co_flags & 0x20)
-    for instr in dis.get_instructions(code):
-        opname = instr.opname
-        if opname in ("STORE_DEREF", "DELETE_DEREF") and local_cells:
-            continue
-        if opname in ("YIELD_VALUE", "YIELD_FROM", "SEND") and is_generator:
-            continue
-        if opname in IMPURE_OPNAMES:
-            ok = False
-            break
-        if isinstance(instr.argval, types.CodeType) and not _code_is_pure(instr.argval):
-            ok = False
-            break
-    _PURITY_CACHE[code] = ok
-    return ok
-
-
 def _is_plain_number(val: Any) -> bool:
     """Return True for Python int/float or real NumPy scalar numbers (excluding bool/complex)."""
     return (isinstance(val, (int, float, np.floating, np.integer))
@@ -266,20 +218,19 @@ def _is_plain_scalar(val: Any) -> bool:
     return isinstance(val, (bool, int, float, complex, np.generic))
 
 
-def _set_frame_local(frame: Any, name: str, value: Any) -> None:
-    """Update a local variable of a frame, including fast locals on CPython 3.12.
+def _set_frame_locals(frame: Any, updates: dict[str, Any]) -> None:
+    """Rebind local variables of a running frame.
 
     Args:
-        frame: Live `types.FrameType`.
-        name: Local variable name.
-        value: New value.
+        frame: The live frame.
+        updates: New value by local variable name.
     """
-    frame.f_locals[name] = value
-    try:
-        import ctypes
-        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(1))
-    except Exception:  # noqa: BLE001 - Python 3.13+ f_locals writes through to fast locals
-        pass
+    if not updates:
+        return
+    frame.f_locals.update(updates)
+    if sys.version_info < (3, 13):
+        # Before Python 3.13 `f_locals` is a copy, which this call writes back to the frame.
+        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
 
 
 def _rewrite_scalar_ids(ops: list[dict[str, Any]], mapping: dict[int, int]) -> None:
@@ -647,9 +598,20 @@ class _LoopFrame:
     peeled: bool = False
     # Start index of the peeled prologue in tracer.ops.
     prologue_start: int = 0
-    # Caller frame locals snapshots around template iterations.
+    # The running frame that holds the `for` statement.
     frame_obj: Any = None
+    # Local variables before the iteration that becomes the template.
     locals_before: dict[str, Any] | None = None
+    # State before the first iteration (a `replay_state.LoopState`).
+    state_before: Any = None
+    # State after the latest recorded or validated iteration.
+    state_after: Any = None
+    # Slots that belong to the loop's own iterations, as `(first, end)`; `end` is None while open.
+    own_bufs: tuple[int, int | None] = (0, None)
+    own_scalars: tuple[int, int | None] = (0, None)
+    own_dyns: tuple[int, int | None] = (0, None)
+    # The argument that gives the trip count (a `replay_tracer._TripCount`), or None.
+    trip: Any = None
     # Carried scalar locals to re-wrap at loop exit: local name -> canonical scalar slot.
     carried_scalars: dict[str, int] = field(default_factory=dict)
     # True while validating iteration 0 (the peeled prologue) of a nested peeled loop.
@@ -664,10 +626,6 @@ class _LoopFrame:
     rotations: dict[str, tuple[int, int]] = field(default_factory=dict)
     # Carried dynamic length slots for peeled dynamic-length array loops: canonical_len -> next_len.
     carried_dyn_lens: dict[int, int] = field(default_factory=dict)
-    # Loop-local rebound array locals overwritten each iteration: local name -> body buf_id.
-    loop_local_rebound: dict[str, int] = field(default_factory=dict)
-
-
 
 @dataclass(frozen=True, slots=True)
 class OpSpec:

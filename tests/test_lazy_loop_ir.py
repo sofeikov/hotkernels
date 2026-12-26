@@ -413,6 +413,8 @@ def test_nested_peeled_loops_capture_and_replay() -> None:
                 st = replay.stats()
                 assert st["tapes_compiled"] == 1
                 assert st["hits"] >= 2
-                assert replay.loop_classes(fn.__code__), f"{fn.__name__} did not capture loops"
+                # Three iterations of a sum are compared, so a sum of two is recorded unrolled.
+                # The inner loop of `offset_inner` then has one, and its outer loop is recorded once.
+                assert bool(replay.loop_classes(fn.__code__)) == (cols > 2 or fn is offset_inner), fn.__name__
             finally:
                 replay.disable()

@@ -494,13 +494,11 @@ def test_weakref_collection_refcounts_and_lru_eviction() -> None:
     wr_tok = weakref.ref(token)
     wr_lazy = weakref.ref(lazy_np)
 
-    fuse.enable(install=False)
+    # Fusion stays off: its Python recorder remembers the lines that made pending arrays, and with
+    # them the code object, whether or not replay runs.
     replay.enable(warmup=1)
-    try:
-        _assert_bit_exact(fn(lazy_np, x), np.exp(x * 2.0 + 0.5))
-        assert replay.stats()["code_cache_entries"] == 1
-    finally:
-        fuse.disable()
+    _assert_bit_exact(np.asarray(fn(lazy_np, x)), np.exp(x * 2.0 + 0.5))
+    assert replay.stats()["code_cache_entries"] == 1
 
     # Drop all user references BEFORE calling replay.clear().
     del fn, scope, token, lazy_np

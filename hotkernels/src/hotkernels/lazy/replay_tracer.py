@@ -12,12 +12,12 @@ from typing import Any
 
 import numpy as np
 
+from .replay_admission import VALUE_METHODS, FailClosed, code_facts
 from .replay_ir import (
     MAX_DIM_TERMS,
     MAX_DIMS,
     MAX_SHADOW_SPAN_BYTES,
     MAX_TAPE_BASE_ELEMS,
-    MAX_TAPE_ELEMS,
     MAX_TAPE_OPS,
     _BufInfo,
     _LoopCaptureFailed,
@@ -27,221 +27,138 @@ from .replay_ir import (
     _ValidationState,
     _dtype_to_typenum,
     _op_reads_writes,
+    _op_writes_scalar,
     _replay,
     _rewrite_scalar_ids,
     _root_of,
     _same_op,
-    _set_frame_local,
+    _set_frame_locals,
     _shadow_array,
 )
+from .replay_state import LoopState, check_same_state
+
 
 log = logging.getLogger(__name__)
 
 
-class _CountInt(int):
-    """Concrete integer positional argument tracking whether it is used outside `range(...)`."""
+def _plain_call(name: str, real: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    """Apply a special method to real values, as Python would.
 
-    def __new__(cls, value: int, arg_idx: int, input_spec_idx: int, dyn_idx: int) -> _CountInt:
-        """Create a tagged integer wrapping a non-negative argument.
+    Args:
+        name: The special method, such as `__radd__`.
+        real: The value it is called on.
+        args: Its other arguments, already real values.
+        kwargs: Its keyword arguments, already real values.
+
+    Returns:
+        The result of the operator, with the operands swapped for a reflected method.
+    """
+    bare = name.strip("_")
+    if name in BINARY_OPERATORS:
+        return BINARY_OPERATORS[name](real, *args)
+    if bare.startswith("r") and f"__{bare[1:]}__" in BINARY_OPERATORS and args:
+        return BINARY_OPERATORS[f"__{bare[1:]}__"](args[0], real)
+    return getattr(real, name)(*args, **kwargs)
+
+
+# Python's binary operators and comparisons by special method.
+BINARY_OPERATORS: dict[str, Any] = {
+    f"__{name}__": getattr(operator, f"__{name}__")
+    for name in ("add", "sub", "mul", "truediv", "floordiv", "mod", "lshift", "rshift", "and", "or", "xor",
+                 "matmul", "iadd", "isub", "imul", "itruediv", "ifloordiv", "imod", "ipow", "ilshift",
+                 "irshift", "iand", "ior", "ixor", "imatmul", "lt", "le", "gt", "ge", "eq", "ne")
+} | {"__pow__": pow, "__divmod__": divmod}
+
+
+def _refuse_unless_plain(name: str) -> Any:
+    """Make a special method that works on real values only.
+
+    Args:
+        name: The special method it stands for.
+
+    Returns:
+        A function that applies the operation while a loop runs its remaining
+        iterations on real values, and stops the trace otherwise.
+    """
+    def method(self: Any, *args: Any, **kwargs: Any) -> Any:
+        """Apply the operation to real values, or stop the trace."""
+        if self._tracer.current_mode() != "plain":
+            raise _TraceAbort(f"{name} on {type(self).__name__}")
+        return _plain_call(name, self._val, tuple(_unwrap_plain(a) for a in args),
+                           {key: _unwrap_plain(value) for key, value in kwargs.items()})
+
+    method.__name__ = name
+    return method
+
+
+class RecordedValue(FailClosed):
+    """Base of the recording objects that stand for a number or an array.
+
+    A subclass sets `_val`, the real value in the traced call, and `_tracer`,
+    and defines the operations it can record. Every other operation stops the
+    trace. A subclass that can stay in a variable from one iteration of a loop
+    to the next defines `_state`, which names the slot it stands for.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        """Read an attribute of the real value, or stop the trace.
 
         Args:
-            value: Concrete integer value.
-            arg_idx: Positional argument index in the traced function.
-            input_spec_idx: Index of the corresponding spec in `tracer.inputs`.
-            dyn_idx: Allocated dynamic integer slot in `tracer.dyn_bounds`.
+            name: An attribute that the class does not record.
 
         Returns:
-            A `_CountInt` instance behaving as a plain `int`.
+            The real value's attribute while a loop runs on real values.
         """
-        obj = super().__new__(cls, int(value))
-        obj._arg_idx = int(arg_idx)
-        obj._input_spec_idx = int(input_spec_idx)
-        obj._dyn_idx = int(dyn_idx)
-        obj._used_outside_range = False
-        obj._used_as_range_count = False
-        obj._min_val = 0
-        return obj
+        if not name.startswith("_") and self._tracer.current_mode() == "plain":
+            return getattr(self._val, name)
+        raise _TraceAbort(f"unsupported attribute {name} of {type(self).__name__}")
 
-    def _mark(self) -> int:
-        """Mark this argument as used outside `range(...)` and return its plain int value."""
-        self._used_outside_range = True
-        return int.__int__(self)
 
-    def _bin(self, other: Any, fn: Any, swap: bool = False) -> Any:
-        """Mark used and apply a binary operator."""
-        a = self._mark()
-        b = other._mark() if isinstance(other, _CountInt) else other
-        return fn(b, a) if swap else fn(a, b)
+for _name in VALUE_METHODS:
+    setattr(RecordedValue, _name, _refuse_unless_plain(_name))
 
-    def _un(self, fn: Any) -> Any:
-        """Mark used and apply a unary operator."""
-        return fn(self._mark())
 
-    def __add__(self, o: Any) -> Any:
-        """Forward addition after marking value-guarded."""
-        return self._bin(o, operator.add)
+def _use_binary_operator(self: Any, other: Any) -> Any:
+    """Let Python compute `x op= y` as `x = x op y`, as it does for a number.
 
-    def __radd__(self, o: Any) -> Any:
-        """Forward reflected addition after marking value-guarded."""
-        return self._bin(o, operator.add, swap=True)
+    Args:
+        self: The recording object of a number.
+        other: The right operand.
+    """
+    return NotImplemented
 
-    def __sub__(self, o: Any) -> Any:
-        """Forward subtraction after marking value-guarded."""
-        return self._bin(o, operator.sub)
 
-    def __rsub__(self, o: Any) -> Any:
-        """Forward reflected subtraction after marking value-guarded."""
-        return self._bin(o, operator.sub, swap=True)
+class RecordedNumber(RecordedValue):
+    """Base of the recording objects that stand for a number, which no operation can change."""
 
-    def __mul__(self, o: Any) -> Any:
-        """Forward multiplication after marking value-guarded."""
-        return self._bin(o, operator.mul)
 
-    def __rmul__(self, o: Any) -> Any:
-        """Forward reflected multiplication after marking value-guarded."""
-        return self._bin(o, operator.mul, swap=True)
+for _name in VALUE_METHODS:
+    if _name.startswith("__i") and "__" + _name[3:] in VALUE_METHODS:
+        setattr(RecordedNumber, _name, _use_binary_operator)
 
-    def __floordiv__(self, o: Any) -> Any:
-        """Forward floor division after marking value-guarded."""
-        return self._bin(o, operator.floordiv)
 
-    def __rfloordiv__(self, o: Any) -> Any:
-        """Forward reflected floor division after marking value-guarded."""
-        return self._bin(o, operator.floordiv, swap=True)
+class _TripCount(FailClosed):
+    """An `int` argument that is used only as the number of iterations of loops over `range`."""
 
-    def __truediv__(self, o: Any) -> Any:
-        """Forward true division after marking value-guarded."""
-        return self._bin(o, operator.truediv)
+    def __init__(self, value: int, arg_idx: int, spec_idx: int, dyn_idx: int) -> None:
+        """Initialise a trip count.
 
-    def __rtruediv__(self, o: Any) -> Any:
-        """Forward reflected true division after marking value-guarded."""
-        return self._bin(o, operator.truediv, swap=True)
-
-    def __mod__(self, o: Any) -> Any:
-        """Forward modulo after marking value-guarded."""
-        return self._bin(o, operator.mod)
-
-    def __rmod__(self, o: Any) -> Any:
-        """Forward reflected modulo after marking value-guarded."""
-        return self._bin(o, operator.mod, swap=True)
-
-    def __divmod__(self, o: Any) -> Any:
-        """Forward divmod after marking value-guarded."""
-        return self._bin(o, divmod)
-
-    def __rdivmod__(self, o: Any) -> Any:
-        """Forward reflected divmod after marking value-guarded."""
-        return self._bin(o, divmod, swap=True)
-
-    def __pow__(self, o: Any, mod: Any = None) -> Any:
-        """Forward exponentiation after marking value-guarded."""
-        a = self._mark()
-        b = o._mark() if isinstance(o, _CountInt) else o
-        return pow(a, b) if mod is None else pow(a, b, mod)
-
-    def __rpow__(self, o: Any) -> Any:
-        """Forward reflected exponentiation after marking value-guarded."""
-        return self._bin(o, operator.pow, swap=True)
-
-    def __and__(self, o: Any) -> Any:
-        """Forward bitwise AND after marking value-guarded."""
-        return self._bin(o, operator.and_)
-
-    def __rand__(self, o: Any) -> Any:
-        """Forward reflected bitwise AND after marking value-guarded."""
-        return self._bin(o, operator.and_, swap=True)
-
-    def __or__(self, o: Any) -> Any:
-        """Forward bitwise OR after marking value-guarded."""
-        return self._bin(o, operator.or_)
-
-    def __ror__(self, o: Any) -> Any:
-        """Forward reflected bitwise OR after marking value-guarded."""
-        return self._bin(o, operator.or_, swap=True)
-
-    def __xor__(self, o: Any) -> Any:
-        """Forward bitwise XOR after marking value-guarded."""
-        return self._bin(o, operator.xor)
-
-    def __rxor__(self, o: Any) -> Any:
-        """Forward reflected bitwise XOR after marking value-guarded."""
-        return self._bin(o, operator.xor, swap=True)
-
-    def __lshift__(self, o: Any) -> Any:
-        """Forward left shift after marking value-guarded."""
-        return self._bin(o, operator.lshift)
-
-    def __rlshift__(self, o: Any) -> Any:
-        """Forward reflected left shift after marking value-guarded."""
-        return self._bin(o, operator.lshift, swap=True)
-
-    def __rshift__(self, o: Any) -> Any:
-        """Forward right shift after marking value-guarded."""
-        return self._bin(o, operator.rshift)
-
-    def __rrshift__(self, o: Any) -> Any:
-        """Forward reflected right shift after marking value-guarded."""
-        return self._bin(o, operator.rshift, swap=True)
-
-    def __neg__(self) -> int:
-        """Forward negation after marking value-guarded."""
-        return self._un(operator.neg)
-
-    def __pos__(self) -> int:
-        """Forward unary plus after marking value-guarded."""
-        return self._un(operator.pos)
-
-    def __abs__(self) -> int:
-        """Forward abs after marking value-guarded."""
-        return self._un(abs)
-
-    def __invert__(self) -> int:
-        """Forward bitwise inversion after marking value-guarded."""
-        return self._un(operator.invert)
-
-    def __float__(self) -> float:
-        """Forward float conversion after marking value-guarded."""
-        return self._un(float)
-
-    def __int__(self) -> int:
-        """Forward int conversion after marking value-guarded."""
-        return self._mark()
-
-    def __index__(self) -> int:
-        """Forward index conversion after marking value-guarded."""
-        return self._mark()
-
-    def __bool__(self) -> bool:
-        """Forward truth testing after marking value-guarded."""
-        return bool(self._mark())
-
-    def __lt__(self, o: Any) -> bool:
-        """Forward less-than after marking value-guarded."""
-        return self._bin(o, operator.lt)
-
-    def __le__(self, o: Any) -> bool:
-        """Forward less-or-equal after marking value-guarded."""
-        return self._bin(o, operator.le)
-
-    def __gt__(self, o: Any) -> bool:
-        """Forward greater-than after marking value-guarded."""
-        return self._bin(o, operator.gt)
-
-    def __ge__(self, o: Any) -> bool:
-        """Forward greater-or-equal after marking value-guarded."""
-        return self._bin(o, operator.ge)
-
-    def __eq__(self, o: Any) -> bool:
-        """Forward equality after marking value-guarded."""
-        return self._bin(o, operator.eq)
-
-    def __ne__(self, o: Any) -> bool:
-        """Forward inequality after marking value-guarded."""
-        return self._bin(o, operator.ne)
-
-    def __hash__(self) -> int:
-        """Hash as the underlying integer."""
-        return int.__hash__(self)
+        Args:
+            value: The number in the traced call.
+            arg_idx: Position of the argument.
+            spec_idx: Index of its guard in `tracer.inputs`.
+            dyn_idx: Dynamic integer slot that holds it on replay.
+        """
+        self.value = value
+        self.arg_idx = arg_idx
+        self.spec_idx = spec_idx
+        self.dyn_idx = dyn_idx
+        # Loops on the tape that read their number of iterations from the slot.
+        self.loop_ids: set[int] = set()
+        # True when some use of the argument put its value on the tape.
+        self.fixed = False
+        # Smallest value for which the tape is right.
+        self.min_val = 0
 
 
 def _unwrap_plain(value: Any) -> Any:
@@ -253,21 +170,11 @@ def _unwrap_plain(value: Any) -> Any:
     Returns:
         The underlying concrete value(s).
     """
-    from .replay_array import TracedArray, _TracedFloat, _TracedMask, _TracedMaskedSlice, _TracedScalar
-
-    if isinstance(value, (TracedArray, _TracedMask, _TracedMaskedSlice)):
+    if isinstance(value, RecordedValue):
         return value._val
-    if isinstance(value, _TracedScalar):
-        return value._val
-    if isinstance(value, _TracedInt):
-        return value._concrete()
-    if isinstance(value, _CountInt):
-        return int.__int__(value)
-    if isinstance(value, _TracedFloat):
-        return float(value)
-    if isinstance(value, tuple):
+    if type(value) is tuple:
         return tuple(_unwrap_plain(v) for v in value)
-    if isinstance(value, list):
+    if type(value) is list:
         return [_unwrap_plain(v) for v in value]
     if isinstance(value, slice):
         return slice(_unwrap_plain(value.start), _unwrap_plain(value.stop), _unwrap_plain(value.step))
@@ -284,20 +191,21 @@ def _carried_changes(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
     Returns:
         Names of variables that appear to carry traced scalar/array state.
     """
-    from .replay_array import TracedArray, _TracedScalar
+    from .replay_array import TracedArray, _TracedFloat, _TracedScalar
 
+    scalars = (_TracedScalar, _TracedFloat)
     changed: set[str] = set()
     for name, a in after.items():
         if name.startswith(".") or name not in before:
             continue
         b = before[name]
-        if isinstance(b, _TracedScalar) and isinstance(a, _TracedScalar):
-            if b._scalar_id != a._scalar_id:
+        if isinstance(b, scalars) and isinstance(a, scalars):
+            if type(b) is not type(a) or b._scalar_id != a._scalar_id:
                 changed.add(name)
         elif isinstance(b, TracedArray) and isinstance(a, TracedArray):
             if b._buf_id != a._buf_id:
                 changed.add(name)
-        elif not isinstance(b, (TracedArray, _TracedScalar, _TracedInt)) and isinstance(a, (TracedArray, _TracedScalar)):
+        elif not isinstance(b, (TracedArray, *scalars, _TracedInt)) and isinstance(a, (TracedArray, *scalars)):
             changed.add(name)
     return changed
 
@@ -340,10 +248,6 @@ class _Tracer:
     input_buf_ids: set[int] = field(default_factory=set)
     # Private tracing copy for each BUF_INPUT root, keyed by buffer ID.
     input_shadows: dict[int, np.ndarray] = field(default_factory=dict)
-    # Set of code objects checked for purity during this trace (including helpers).
-    checked_codes: set[int] = field(default_factory=set)
-    # Reason string if tracing aborted cleanly.
-    abort_reason: str | None = None
     # Whether counted `range` loops may be captured as loop nodes.
     capture_loops: bool = True
     # Stack of active captured loops (innermost last).
@@ -354,10 +258,12 @@ class _Tracer:
     lazy_inputs: set[int] = field(default_factory=set)
     # Subset of `lazy_inputs` that are unshared, writable, and eligible for transactional in-place mutation.
     mutable_lazy_inputs: set[int] = field(default_factory=set)
-    # Candidate integer arguments that may become IN_DYN_INT trip counts.
-    count_int_candidates: list[_CountInt] = field(default_factory=list)
-    # `(buf_id, count_dyn_idx)` pairs for loop-local rebound buffers live after a dynamic loop.
-    rebound_after_dyn_loop: list[tuple[int, int]] = field(default_factory=list)
+    # Integer arguments that are used only as trip counts.
+    trip_counts: list[_TripCount] = field(default_factory=list)
+    # Number of writes to each root buffer so far, to see whether one changed since it was read.
+    root_writes: dict[int, int] = field(default_factory=dict)
+    # Value that each loop index had last in the traced call, by its slot.
+    index_values: dict[int, int] = field(default_factory=dict)
     # Monotonic counter bumped on every in-place mutation so mask-slice shortcuts stay valid.
     mutation_epoch: int = 0
 
@@ -365,8 +271,25 @@ class _Tracer:
         """Return the execution mode of the innermost active loop, or `record`."""
         return self.loop_frames[-1].mode if self.loop_frames else "record"
 
+    def writes_to(self, buf_id: int) -> int:
+        """Count the writes to the memory behind a buffer.
+
+        Args:
+            buf_id: A buffer or view slot.
+
+        Returns:
+            Number of recorded writes to its root so far.
+        """
+        return self.root_writes.get(self.root_buf(buf_id), 0)
+
     def _validate_state(self) -> _ValidationState | None:
-        """Return the active validation cursors, if tracing is validating a loop iteration."""
+        """Return the active validation cursors, if tracing is validating a loop iteration.
+
+        Raises:
+            _LoopCaptureFailed: While the loop runs on real values, where nothing may be recorded.
+        """
+        if self.loop_frames and self.loop_frames[-1].mode == "plain":
+            raise _LoopCaptureFailed("a recording object was used in an iteration on real values")
         if self.loop_frames and self.loop_frames[-1].mode == "validate":
             return self.loop_frames[-1].validation
         return None
@@ -395,6 +318,9 @@ class _Tracer:
             dyn_start=len(self.dyn_bounds),
             loop_id=self.loop_counter,
             count_dyn_idx=count_dyn_idx,
+            own_bufs=(len(self.bufs), None),
+            own_scalars=(self.n_scalars, None),
+            own_dyns=(len(self.dyn_bounds), None),
         )
         self.loop_frames.append(frame)
         return frame
@@ -443,7 +369,7 @@ class _Tracer:
         self.finish_record_step(frame)
         local_before = frame.locals_before or {}
         mapping: dict[int, int] = {}
-        from .replay_array import TracedArray, _TracedScalar
+        from .replay_array import TracedArray, _TracedFloat, _TracedScalar
         body_read_roots: set[int] = set()
         for op in self.ops[frame.op_start:]:
             reads, _ = _op_reads_writes(op)
@@ -455,9 +381,10 @@ class _Tracer:
             if name.startswith("."):
                 continue
             b = local_before.get(name)
-            if isinstance(b, _TracedScalar) and isinstance(a, _TracedScalar):
+            if isinstance(b, (_TracedScalar, _TracedFloat)) and type(a) is type(b):
                 if b._scalar_id != a._scalar_id:
-                    mapping[b._scalar_id] = a._scalar_id
+                    if mapping.setdefault(b._scalar_id, a._scalar_id) != a._scalar_id:
+                        raise _LoopCaptureFailed("one running scalar continues as two")
                     frame.carried_scalars[name] = a._scalar_id
             elif isinstance(b, TracedArray) and isinstance(a, TracedArray) and b._buf_id != a._buf_id:
                 if (not a._view and not a._transposed
@@ -467,6 +394,7 @@ class _Tracer:
                         and _root_of(self.bufs, b._buf_id) not in body_read_roots):
                     continue
                 arr_rot_candidates.append((name, b, a))
+        self._check_running_scalars(frame, mapping)
         if arr_rot_candidates:
             rot_names = {name for name, _, _ in arr_rot_candidates}
             canon_ids: list[int] = []
@@ -509,19 +437,53 @@ class _Tracer:
                         raise _LoopCaptureFailed("aliased local references carried array")
             for bl, al in len_pairs.items():
                 frame.carried_dyn_lens[bl] = al
+            updates = {}
             for (name, b, a), bl, _al in zip(arr_rot_candidates, canon_lens, next_lens):
                 frame.rotations[name] = (b._buf_id, a._buf_id)
-                if frame.frame_obj is not None:
-                    _set_frame_local(
-                        frame.frame_obj,
-                        name,
-                        TracedArray(a._val, self, b._buf_id, len_dyn_idx=bl),
-                    )
+                updates[name] = TracedArray(a._val, self, b._buf_id, len_dyn_idx=bl)
+            _set_frame_locals(frame.frame_obj, updates)
         _rewrite_scalar_ids(self.ops[frame.prologue_start:], mapping)
         frame.peel_scalar_map = dict(mapping)
         frame.start += 1
         frame.count -= 1
         frame.count_dyn_idx = -1
+
+    def _check_running_scalars(self, frame: _LoopFrame, mapping: dict[int, int]) -> None:
+        """Check that each running scalar can keep one slot for its old and its new value.
+
+        Args:
+            frame: The peeled loop, whose template iteration has just been recorded.
+            mapping: Slot of the old value to slot of the new value.
+
+        Raises:
+            _LoopCaptureFailed: When an old value is still needed after the new one is written.
+        """
+        if len(set(mapping.values())) != len(mapping):
+            raise _LoopCaptureFailed("two running scalars continue as one")
+        if any(old >= frame.scalar_start or new < frame.scalar_start for old, new in mapping.items()):
+            raise _LoopCaptureFailed("a running scalar takes the value of another")
+        if frame.state_after.scalar_ids & mapping.keys():
+            raise _LoopCaptureFailed("the old value of a running scalar is kept")
+        body = self.ops[frame.op_start:]
+        spans: list[tuple[int, int]] = []
+        begins: dict[int, int] = {}
+        for pos, op in enumerate(body):
+            if op.get("_loop_role") == "begin":
+                begins[op["loop_id"]] = pos
+            elif op.get("_loop_role") == "end":
+                spans.append((begins[op["loop_id"]], pos))
+        for old, new in mapping.items():
+            reads = [pos for pos, op in enumerate(body)
+                     if old in (op.get("in_scalar0"), op.get("in_scalar1"), op.get("in_scalar2"))]
+            writes = [pos for pos, op in enumerate(body) if _op_writes_scalar(op) and op.get("out") == new]
+            if not reads or not writes:
+                continue
+            if max(reads) > min(writes):
+                raise _LoopCaptureFailed("the old value of a running scalar is read after the new one is written")
+            # An inner loop repeats its reads after its writes.
+            if any(first < read < last and first < write < last
+                   for first, last in spans for read in reads for write in writes):
+                raise _LoopCaptureFailed("an inner loop reads the old value of a running scalar")
 
     def start_validation_step(self, frame: _LoopFrame) -> None:
         """Begin validating the next loop iteration against the frame template.
@@ -576,16 +538,15 @@ class _Tracer:
         if frame.rotations and frame.frame_obj is not None:
             from .replay_array import TracedArray
 
-            loc = frame.frame_obj.f_locals
+            loc = dict(frame.frame_obj.f_locals)
+            updates = {}
             for name, (canon_id, next_id) in frame.rotations.items():
                 cur = loc.get(name)
                 if not isinstance(cur, TracedArray) or cur._buf_id != next_id:
                     raise _LoopCaptureFailed("buffer rotation mismatch in validated iteration")
                 clen = self.bufs[canon_id].len_dyn_idx
-                _set_frame_local(
-                    frame.frame_obj, name,
-                    TracedArray(cur._val, self, canon_id, len_dyn_idx=clen),
-                )
+                updates[name] = TracedArray(cur._val, self, canon_id, len_dyn_idx=clen)
+            _set_frame_locals(frame.frame_obj, updates)
         frame.validation.reset()
 
     def begin_nested_validation(self, start: int, count: int, count_dyn_idx: int = -1) -> _LoopFrame:
@@ -615,6 +576,7 @@ class _Tracer:
                 raise _LoopCaptureFailed("nested peeled loop bounds changed between iterations")
             val.op_cursor += 1
             val.dyn_cursor += 1
+            own = self._own_slots(val)
             prev_alias = dict(val.scalar_alias)
             peel_map = marker.get("_peeled_scalar_map", {})
             val.scalar_alias = {**prev_alias, **peel_map}
@@ -630,6 +592,9 @@ class _Tracer:
                 loop_id=int(marker["_peeled_loop_id"]),
                 carried_scalars=dict(marker.get("_peeled_carried", {})),
                 saved_scalar_alias=prev_alias,
+                own_bufs=own[0],
+                own_scalars=own[1],
+                own_dyns=own[2],
             )
             self.loop_frames.append(frame)
             return frame
@@ -644,9 +609,11 @@ class _Tracer:
             raise _LoopCaptureFailed("nested loop span missing")
         after_end, child = span
         val.op_cursor = after_end
+        val.dyn_cursor += 1
+        own = self._own_slots(val, child)
         val.buf_cursor += len(child.buf_ids)
         val.scalar_cursor += len(child.scalar_ids)
-        val.dyn_cursor += 1 + len(child.dyn_ids)
+        val.dyn_cursor += len(child.dyn_ids)
         frame = _LoopFrame(
             dyn_idx=int(marker["dyn_idx"]),
             start=start,
@@ -658,9 +625,34 @@ class _Tracer:
             loop_id=int(marker["loop_id"]),
             count_dyn_idx=int(marker.get("count_dyn_idx", -1)),
             rotations=dict(marker.get("_rot_map", {})),
+            own_bufs=own[0],
+            own_scalars=own[1],
+            own_dyns=own[2],
         )
         self.loop_frames.append(frame)
         return frame
+
+    @staticmethod
+    def _own_slots(val: _ValidationState, child: _LoopTemplate | None = None) -> tuple[Any, Any, Any]:
+        """Find the slots that an inner loop allocates, from where the outer validation stands.
+
+        Args:
+            val: Cursors of the outer loop, at the start of the inner one.
+            child: Template of the inner loop, or None for a peeled one, whose
+                end is not known yet.
+
+        Returns:
+            Spans of its buffer, scalar and dynamic integer slots.
+        """
+        spans = []
+        for ids, cursor, length in (
+            (val.template.buf_ids, val.buf_cursor, child and len(child.buf_ids)),
+            (val.template.scalar_ids, val.scalar_cursor, child and len(child.scalar_ids)),
+            (val.template.dyn_ids, val.dyn_cursor, child and len(child.dyn_ids)),
+        ):
+            first = ids[cursor] if cursor < len(ids) else (ids[-1] + 1 if ids else 0)
+            spans.append((first, None if length is None else first + length))
+        return spans[0], spans[1], spans[2]
 
     def advance_nested_peel_validation(self, frame: _LoopFrame) -> None:
         """Transition a nested peeled loop from prologue validation to steady-state body validation.
@@ -709,33 +701,7 @@ class _Tracer:
         if not self.loop_frames or self.loop_frames[-1] is not frame:
             raise _LoopCaptureFailed("loop frame stack mismatch")
         self.loop_frames.pop()
-        if frame.carried_scalars and frame.frame_obj is not None:
-            from .replay_array import _TracedScalar
-            loc = frame.frame_obj.f_locals
-            for name, sid in frame.carried_scalars.items():
-                if name in loc:
-                    concrete = _unwrap_plain(loc[name])
-                    _set_frame_local(frame.frame_obj, name, _TracedScalar(concrete, self, sid))
-        if frame.rotations and frame.frame_obj is not None:
-            from .replay_array import TracedArray
-            loc = frame.frame_obj.f_locals
-            for name, (canon_id, _next_id) in frame.rotations.items():
-                if name in loc:
-                    concrete = _unwrap_plain(loc[name])
-                    clen = self.bufs[canon_id].len_dyn_idx
-                    _set_frame_local(
-                        frame.frame_obj, name,
-                        TracedArray(concrete, self, canon_id, len_dyn_idx=clen),
-                    )
-        if frame.loop_local_rebound and frame.frame_obj is not None:
-            from .replay_array import TracedArray
-            loc = frame.frame_obj.f_locals
-            for name, body_bid in frame.loop_local_rebound.items():
-                if name in loc:
-                    concrete = _unwrap_plain(loc[name])
-                    _set_frame_local(frame.frame_obj, name, TracedArray(concrete, self, body_bid))
-                if frame.count_dyn_idx >= 0:
-                    self.rebound_after_dyn_loop.append((body_bid, frame.count_dyn_idx))
+        self._restore_after_loop(frame)
         frame.frame_obj = None
         if not wrap_loop or frame.template is None:
             return
@@ -792,6 +758,37 @@ class _Tracer:
         }
         self.ops.insert(frame.op_start, begin)
         self.ops.append(end)
+
+    def _restore_after_loop(self, frame: _LoopFrame) -> None:
+        """Give the variables of a finished loop their recorded form back.
+
+        Args:
+            frame: The finished loop, already off the stack.
+        """
+        from .replay_array import TracedArray
+        from .replay_state import restore_locals
+
+        broke = frame.template is not None and any(
+            op.get("opcode") == _replay.OP_LOOP_BREAK_IF_ZERO for op in frame.template.ops
+        )
+        loc = dict(frame.frame_obj.f_locals)
+        updates: dict[str, Any] = {}
+        if not broke:
+            for name, sid in frame.carried_scalars.items():
+                kind = type(frame.state_after.values[name])
+                updates[name] = kind(_unwrap_plain(loc[name]), self, sid)
+            for name, (canon_id, _next_id) in frame.rotations.items():
+                clen = self.bufs[canon_id].len_dyn_idx
+                updates[name] = TracedArray(_unwrap_plain(loc[name]), self, canon_id, len_dyn_idx=clen)
+        changed = restore_locals(frame, self, set(updates), broke)
+        _set_frame_locals(frame.frame_obj, updates)
+        if frame.trip is not None:
+            if frame.count_dyn_idx < 0:
+                frame.trip.fixed = True
+            else:
+                frame.trip.loop_ids.add(frame.loop_id)
+                if changed:
+                    frame.trip.min_val = 1
 
     def new_buf(self, kind: int, arr: np.ndarray, origin_obj: Any = None) -> int:
         """Allocate a buffer slot for an array.
@@ -910,13 +907,6 @@ class _Tracer:
             buf_id = self.bufs[buf_id].parent
         return buf_id
 
-    def commit_inputs(self) -> None:
-        """Copy tracing shadows of mutated input roots back to the caller's arrays."""
-        for bid, shadow in self.input_shadows.items():
-            info = self.bufs[bid]
-            if info.mutated and info.origin is not None and info.origin.size:
-                info.origin[...] = shadow
-
     def new_view(self, parent: int, parent_val: np.ndarray, view: np.ndarray, delta: int,
                  dyn_terms: tuple[tuple[int, int], ...] = ()) -> int:
         """Allocate a strided view buffer referencing an earlier buffer.
@@ -931,6 +921,8 @@ class _Tracer:
         Returns:
             Newly allocated view buffer ID.
         """
+        if self.bufs[parent].len_dyn_idx >= 0:
+            raise _TraceAbort("view of an array whose length depends on the data")
         if view.ndim > MAX_DIMS or view.size > MAX_TAPE_BASE_ELEMS:
             raise _TraceAbort(f"array shape {view.shape} out of replay limits")
         typenum = _dtype_to_typenum(view.dtype)
@@ -1006,6 +998,7 @@ class _Tracer:
         Returns:
             Index of the appended instruction.
         """
+        self._check_lengths(op)
         val = self._validate_state()
         if val is not None:
             if val.op_cursor >= len(val.template.ops):
@@ -1022,6 +1015,31 @@ class _Tracer:
         idx = len(self.ops)
         self.ops.append(op)
         return idx
+
+    def _check_lengths(self, op: dict[str, Any]) -> None:
+        """Check that an operation can take arrays whose length depends on the data.
+
+        Args:
+            op: The instruction about to be recorded.
+
+        Raises:
+            _TraceAbort: When the engine would use the length of the traced call,
+                or when the operands have lengths that may differ.
+        """
+        reads, written = _op_reads_writes(op)
+        bufs = set(reads) | ({written} if written is not None else set())
+        lengths = {self.bufs[b].len_dyn_idx for b in bufs if 0 <= b < len(self.bufs)}
+        if lengths <= {-1}:
+            return
+        oc = op["opcode"]
+        if oc in (_replay.OP_UFUNC_UNARY, _replay.OP_UFUNC_BINARY, _replay.OP_CAST):
+            if len(lengths) > 1:
+                raise _TraceAbort("arrays whose lengths may differ")
+        elif oc == _replay.OP_REDUCE:
+            if not int(op.get("k", 0)) & _replay.RED_FLAG_SCALAR_OUT:
+                raise _TraceAbort("reduction of a selection into an array")
+        elif oc not in (_replay.OP_BM_COMPRESS, _replay.OP_BM_MASKFILL, _replay.OP_SCATTER_2D, _replay.OP_BM_NONZERO):
+            raise _TraceAbort("operation on an array whose length depends on the data")
 
     def record_dyn_bound(self, dyn_idx: int, bound: int) -> None:
         """Tighten the checked dimension bound for a dynamic integer input.
@@ -1088,8 +1106,12 @@ class _Tracer:
                         raise _TraceAbort("in-place mutation of aliased inputs unsupported")
             info.mutated = True
         self.bufs[buf_id].mutated = True
+        self.root_writes[root] = self.root_writes.get(root, 0) + 1
         self.mutation_epoch += 1
 
+
+# A loop whose first iteration is kept as a prologue needs a template and one more iteration to compare.
+MIN_PEELED_ITERATIONS = 3
 
 # Cache of `(code, lasti) -> bool` for verified `if not len(x): break` guards.
 _BREAK_IF_ZERO_CACHE: weakref.WeakKeyDictionary[types.CodeType, dict[int, bool]] = weakref.WeakKeyDictionary()
@@ -1201,42 +1223,209 @@ def _is_break_if_zero_site(code: types.CodeType, lasti: int) -> bool:
     return ok
 
 
-class _TracedLen(int):
-    """Concrete Python int holding a dynamic buffer's active length `dyn_idx`."""
+class _TracedInt(RecordedNumber):
+    """An integer that depends on a loop index or on the data, as an affine expression over dynamic slots."""
 
-    def __new__(cls, val: int, tracer: _Tracer, dyn_idx: int) -> _TracedLen:
-        """Create a tagged length value for a dynamic-length `TracedArray`.
+    def __init__(self, val: int, tracer: _Tracer, dyn_idx: int | None = None,
+                 np_scalar: bool = False, const: int = 0,
+                 terms: tuple[tuple[int, int], ...] | None = None) -> None:
+        """Create a traced integer.
 
         Args:
-            val: Concrete active element count.
+            val: The integer in the traced call.
             tracer: Active trace recorder.
-            dyn_idx: Dynamic integer slot storing the active count.
+            dyn_idx: A single dynamic slot (coefficient 1, constant 0).
+            np_scalar: True when the program sees a NumPy `int64` and not an `int`.
+            const: Constant part of the expression.
+            terms: Affine terms as `(dyn_idx, coefficient)` pairs.
+        """
+        if terms is None:
+            terms = ((dyn_idx, 1),) if dyn_idx is not None else ()
+        merged: dict[int, int] = {}
+        for slot, coeff in terms:
+            merged[slot] = merged.get(slot, 0) + coeff
+        self._val = np.int64(val) if np_scalar else int(val)
+        self._tracer = tracer
+        self._const = int(const)
+        self._terms = tuple(sorted((slot, coeff) for slot, coeff in merged.items() if coeff))
+        self._np_scalar = np_scalar
+        simple = len(self._terms) == 1 and self._terms[0][1] == 1 and const == 0
+        self._dyn_idx = self._terms[0][0] if simple else None
+
+    def _state(self) -> tuple:
+        """Name the expression, for the comparison of two iterations."""
+        return (self._const, self._terms, self._np_scalar)
+
+    def _after_loop(self, dyn_idx: int, last: int, fixed: bool) -> Any:
+        """Give the integer its value after a loop.
+
+        Args:
+            dyn_idx: Slot of the loop's index.
+            last: Last value of the index in the traced call.
+            fixed: True when every replay has the same number of iterations.
 
         Returns:
-            A `_TracedLen` instance behaving as an `int`.
+            The expression without the index, an `int` when nothing else is
+            left of it, or a `StaleLocal`.
         """
-        obj = super().__new__(cls, int(val))
-        obj._tracer = tracer
-        obj._dyn_idx = int(dyn_idx)
-        return obj
+        from .replay_state import StaleLocal
+
+        coeff = dict(self._terms).get(dyn_idx)
+        if coeff is None:
+            return self
+        if not fixed:
+            return StaleLocal()
+        const = self._const + coeff * last
+        terms = tuple((slot, factor) for slot, factor in self._terms if slot != dyn_idx)
+        # The other slots are indices of enclosing loops, whose current values are in `_val`.
+        value = int(self._val) + coeff * (last - self._index_value(dyn_idx))
+        if not terms:
+            return np.int64(const) if self._np_scalar else const
+        return _TracedInt(value, self._tracer, np_scalar=self._np_scalar, const=const, terms=terms)
+
+    def _index_value(self, dyn_idx: int) -> int:
+        """Work out the value that one slot had when this expression was made.
+
+        Args:
+            dyn_idx: A slot of the expression.
+
+        Returns:
+            Its value, found from the values of the enclosing loops' indices.
+        """
+        rest = int(self._val) - self._const
+        for slot, coeff in self._terms:
+            if slot != dyn_idx:
+                rest -= coeff * self._tracer.index_values[slot]
+        return rest // dict(self._terms)[dyn_idx]
+
+    def _concrete(self) -> int:
+        """Return the integer in the traced call."""
+        return int(self._val)
+
+    def _affine(self, other: Any, sign: int, scale: int = 1) -> Any:
+        """Record `scale * self + sign * other`, or compute it on real values.
+
+        Args:
+            other: An `int` or another traced integer.
+            sign: 1 or -1.
+            scale: 1 or -1.
+
+        Returns:
+            The new expression, or `NotImplemented` for an operand that records the operation itself.
+        """
+        if self._tracer.current_mode() == "plain":
+            return scale * self._val + sign * _unwrap_plain(other)
+        if isinstance(other, _TracedInt):
+            const, terms, np_scalar = other._const, other._terms, other._np_scalar
+        elif type(other) is int:
+            const, terms, np_scalar = other, (), False
+        elif isinstance(other, RecordedValue):
+            return NotImplemented
+        else:
+            raise _TraceAbort(f"arithmetic between an index and {type(other).__name__}")
+        res = _TracedInt(
+            scale * self._concrete() + sign * int(_unwrap_plain(other)),
+            self._tracer,
+            np_scalar=self._np_scalar or np_scalar,
+            const=scale * self._const + sign * const,
+            terms=tuple((slot, scale * coeff) for slot, coeff in self._terms)
+            + tuple((slot, sign * coeff) for slot, coeff in terms),
+        )
+        if len(res._terms) > MAX_DIM_TERMS:
+            raise _TraceAbort("dynamic index exceeds MAX_DIM_TERMS")
+        return res
+
+    def __add__(self, other: Any) -> Any:
+        """Record `self + other`."""
+        return self._affine(other, 1)
+
+    def __radd__(self, other: Any) -> Any:
+        """Record `other + self`."""
+        return self._affine(other, 1)
+
+    def __sub__(self, other: Any) -> Any:
+        """Record `self - other`."""
+        return self._affine(other, -1)
+
+    def __rsub__(self, other: Any) -> Any:
+        """Record `other - self`."""
+        return self._affine(other, 1, scale=-1)
+
+    def __mul__(self, other: Any) -> Any:
+        """Record `self * other` for a constant."""
+        if self._tracer.current_mode() == "plain":
+            return self._val * _unwrap_plain(other)
+        if type(other) is int:
+            return _TracedInt(self._concrete() * other, self._tracer, np_scalar=self._np_scalar,
+                              const=self._const * other,
+                              terms=tuple((slot, coeff * other) for slot, coeff in self._terms))
+        if isinstance(other, RecordedValue) and not isinstance(other, _TracedInt):
+            return NotImplemented
+        raise _TraceAbort(f"product of an index and {type(other).__name__}")
+
+    def __rmul__(self, other: Any) -> Any:
+        """Record `other * self` for a constant."""
+        return self.__mul__(other)
+
+    def __neg__(self) -> Any:
+        """Record `-self`."""
+        return self * -1
+
+    def __pos__(self) -> Any:
+        """Return the integer itself."""
+        return self
+
+
+# Operators on which the other operand may be an array or a scalar that records them.
+_REFLECTED_BY_ARRAYS = ("truediv", "floordiv", "mod", "pow", "lshift", "rshift", "and", "or", "xor",
+                        "lt", "le", "gt", "ge", "eq", "ne")
+
+
+def _defer_to_array(name: str) -> Any:
+    """Make an operator of `_TracedInt` that only an array or scalar operand can record.
+
+    Args:
+        name: The special method it stands for.
+
+    Returns:
+        A function that lets the other operand record the operation, or stops the trace.
+    """
+    refuse = _refuse_unless_plain(name)
+
+    def method(self: _TracedInt, other: Any) -> Any:
+        """Leave the operation to an array operand, or stop the trace."""
+        if (self._tracer.current_mode() != "plain" and isinstance(other, RecordedValue)
+                and not isinstance(other, _TracedInt)):
+            return NotImplemented
+        return refuse(self, other)
+
+    method.__name__ = name
+    return method
+
+
+for _name in _REFLECTED_BY_ARRAYS:
+    setattr(_TracedInt, f"__{_name}__", _defer_to_array(f"__{_name}__"))
+
+
+class _TracedLen(_TracedInt):
+    """The length of an array whose number of elements depends on the data."""
 
     def __bool__(self) -> bool:
-        """Allow `if not len(x): break` inside a captured counted loop."""
+        """Record `if not len(x): break` inside a captured counted loop.
+
+        Returns:
+            True, since the traced call goes on with the loop.
+        """
         tracer = self._tracer
         if tracer.current_mode() == "plain":
-            return bool(int.__int__(self))
-        if int.__int__(self) == 0:
-            raise _LoopCaptureFailed("dynamic length was zero during tracing")
+            return bool(self._val)
+        if not self._val:
+            raise _TraceAbort("dynamic length was zero during tracing")
         if not tracer.loop_frames:
             raise _TraceAbort("branch on dynamic length outside captured loop")
         frame = tracer.loop_frames[-1]
-        if frame.mode not in ("record", "validate"):
-            raise _LoopCaptureFailed("branch on dynamic length in unsupported loop mode")
-        try:
-            caller = sys._getframe(1)
-        except ValueError as exc:
-            raise _LoopCaptureFailed("could not inspect caller frame for break guard") from exc
-        if not _is_break_if_zero_site(caller.f_code, caller.f_lasti):
+        caller = sys._getframe(1)
+        if caller is not frame.frame_obj or not _is_break_if_zero_site(caller.f_code, caller.f_lasti):
             raise _LoopCaptureFailed("branch on dynamic length is not a simple loop break")
         tracer.emit({
             "opcode": _replay.OP_LOOP_BREAK_IF_ZERO,
@@ -1246,433 +1435,23 @@ class _TracedLen(int):
         return True
 
 
-class _TracedInt(int):
-    """Concrete Python int carrying an affine expression over dynamic integer slots."""
-
-    def __new__(cls, val: int, tracer: _Tracer, dyn_idx: int | None = None,
-                np_scalar: bool = False, const: int = 0,
-                terms: tuple[tuple[int, int], ...] | None = None) -> _TracedInt:
-        """Create a traced integer subclass instance.
-
-        Args:
-            val: Concrete integer value for dual execution.
-            tracer: Active trace recorder.
-            dyn_idx: Legacy single dynamic slot (coefficient 1, constant 0).
-            np_scalar: True when the value should return as a NumPy `int64` scalar.
-            const: Constant part of an affine index expression.
-            terms: Affine terms as `(dyn_idx, coefficient)` pairs.
-
-        Returns:
-            A `_TracedInt` behaving as a normal `int`.
-        """
-        if terms is None:
-            terms = ((dyn_idx, 1),) if dyn_idx is not None else ()
-        merged: dict[int, int] = {}
-        for slot, coeff in terms:
-            if coeff:
-                merged[slot] = merged.get(slot, 0) + coeff
-        merged = {slot: coeff for slot, coeff in merged.items() if coeff}
-        terms_t = tuple(sorted(merged.items()))
-        obj = super().__new__(cls, int(val))
-        obj._tracer = tracer
-        obj._const = int(const)
-        obj._terms = terms_t
-        obj._np_scalar = np_scalar
-        obj._dyn_idx = terms_t[0][0] if len(terms_t) == 1 and terms_t[0][1] == 1 and const == 0 else None
-        return obj
-
-    @property
-    def _simple_slot(self) -> int | None:
-        """Return the dynamic slot when the expression is exactly one slot with coefficient 1 and const 0."""
-        return self._dyn_idx
-
-    def _concrete(self) -> int:
-        """Return the concrete Python int value."""
-        return int.__int__(self)
-
-    def _plain_or_raise(self) -> int | None:
-        """Return concrete int in plain mode, else None."""
-        if self._tracer.current_mode() == "plain":
-            return self._concrete()
-        return None
-
-    def _capture_fail(self, why: str) -> None:
-        """Raise loop capture failure when inside capture, or a normal trace abort otherwise."""
-        if self._tracer.capture_loops and self._tracer.loop_frames:
-            raise _LoopCaptureFailed(why)
-        raise _TraceAbort(why)
-
-    def _bin_arith(self, other: Any, fn: Any, op_name: str, swap: bool = False) -> Any:
-        """Evaluate an unsupported arithmetic/bitwise op in plain mode or fail loop capture."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            rhs = other._concrete() if isinstance(other, _TracedInt) else other
-            return fn(rhs, plain) if swap else fn(plain, rhs)
-        self._capture_fail(f"{op_name} on loop index unsupported")
-        return NotImplemented
-
-    def _unary_op(self, fn: Any, op_name: str) -> Any:
-        """Evaluate an unsupported unary op in plain mode or fail loop capture."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            return fn(plain)
-        self._capture_fail(f"{op_name} on loop index unsupported")
-        return NotImplemented
-
-    def __add__(self, other: Any) -> Any:
-        """Add an integer constant or another traced affine index expression."""
-        if isinstance(other, _TracedInt):
-            if self._tracer.current_mode() == "plain":
-                return self._concrete() + other._concrete()
-            if self._tracer is not other._tracer:
-                self._capture_fail("mismatched tracers in dynamic index sum")
-            res = _TracedInt(
-                self._concrete() + other._concrete(),
-                self._tracer,
-                np_scalar=False,
-                const=self._const + other._const,
-                terms=self._terms + other._terms,
-            )
-            if len(res._terms) > MAX_DIM_TERMS:
-                self._capture_fail("dynamic index exceeds MAX_DIM_TERMS")
-            return res
-        if isinstance(other, int) and not isinstance(other, bool):
-            plain = self._plain_or_raise()
-            if plain is not None:
-                return plain + other
-            c = self._const + int(other)
-            return _TracedInt(self._concrete() + int(other), self._tracer, np_scalar=self._np_scalar,
-                              const=c, terms=self._terms)
-        if isinstance(other, (bool, float, complex, np.generic)):
-            return self._bin_arith(other, operator.add, "addition")
-        return NotImplemented
-
-    def __radd__(self, other: Any) -> Any:
-        """Add an integer constant on the left."""
-        return self.__add__(other)
-
-    def __sub__(self, other: Any) -> Any:
-        """Subtract an integer constant or another traced affine index expression."""
-        if isinstance(other, _TracedInt):
-            if self._tracer.current_mode() == "plain":
-                return self._concrete() - other._concrete()
-            if self._tracer is not other._tracer:
-                self._capture_fail("mismatched tracers in dynamic index difference")
-            neg_terms = tuple((slot, -coeff) for slot, coeff in other._terms)
-            res = _TracedInt(
-                self._concrete() - other._concrete(),
-                self._tracer,
-                np_scalar=False,
-                const=self._const - other._const,
-                terms=self._terms + neg_terms,
-            )
-            if len(res._terms) > MAX_DIM_TERMS:
-                self._capture_fail("dynamic index exceeds MAX_DIM_TERMS")
-            return res
-        if isinstance(other, int) and not isinstance(other, bool):
-            plain = self._plain_or_raise()
-            if plain is not None:
-                return plain - other
-            return _TracedInt(self._concrete() - int(other), self._tracer, np_scalar=self._np_scalar,
-                              const=self._const - int(other), terms=self._terms)
-        if isinstance(other, (bool, float, complex, np.generic)):
-            return self._bin_arith(other, operator.sub, "subtraction")
-        return NotImplemented
-
-    def __rsub__(self, other: Any) -> Any:
-        """Subtract the affine expression from an integer constant."""
-        if isinstance(other, int) and not isinstance(other, bool):
-            plain = self._plain_or_raise()
-            if plain is not None:
-                return other - plain
-            neg_terms = tuple((slot, -coeff) for slot, coeff in self._terms)
-            return _TracedInt(int(other) - self._concrete(), self._tracer, np_scalar=self._np_scalar,
-                              const=int(other) - self._const, terms=neg_terms)
-        if isinstance(other, (bool, float, complex, np.generic)):
-            return self._bin_arith(other, operator.sub, "subtraction", swap=True)
-        return NotImplemented
-
-    def __mul__(self, other: Any) -> Any:
-        """Multiply an affine index expression by a constant integer."""
-        if isinstance(other, _TracedInt):
-            if self._tracer.current_mode() == "plain":
-                return self._concrete() * other._concrete()
-            self._capture_fail("product of two dynamic loop indices unsupported")
-        if isinstance(other, int) and not isinstance(other, bool):
-            plain = self._plain_or_raise()
-            if plain is not None:
-                return plain * other
-            k = int(other)
-            terms = tuple((slot, coeff * k) for slot, coeff in self._terms)
-            return _TracedInt(self._concrete() * k, self._tracer, np_scalar=False,
-                              const=self._const * k, terms=terms)
-        if isinstance(other, (bool, float, complex, np.generic)):
-            return self._bin_arith(other, operator.mul, "multiplication")
-        return NotImplemented
-
-    def __rmul__(self, other: Any) -> Any:
-        """Multiply an affine index expression by a constant integer on the left."""
-        return self.__mul__(other)
-
-    def __neg__(self) -> Any:
-        """Negate the affine index expression."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            return -plain
-        return _TracedInt(-self._concrete(), self._tracer, np_scalar=False,
-                          const=-self._const, terms=tuple((s, -c) for s, c in self._terms))
-
-    def __pos__(self) -> Any:
-        """Unary plus on the affine index expression."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            return +plain
-        return self
-
-    def __abs__(self) -> Any:
-        """Absolute value (concrete in plain mode, rejects loop capture)."""
-        return self._unary_op(abs, "abs()")
-
-    def __invert__(self) -> Any:
-        """Bitwise inversion (concrete in plain mode, rejects loop capture)."""
-        return self._unary_op(operator.invert, "~")
-
-    def __float__(self) -> float:
-        """Float conversion (concrete in plain mode, rejects loop capture)."""
-        return self._unary_op(float, "float()")
-
-    def __trunc__(self) -> int:
-        """Truncation (concrete in plain mode, rejects loop capture)."""
-        return self._unary_op(int.__trunc__, "trunc()")
-
-    def __floor__(self) -> int:
-        """Floor (concrete in plain mode, rejects loop capture)."""
-        return self._unary_op(int.__floor__, "floor()")
-
-    def __ceil__(self) -> int:
-        """Ceiling (concrete in plain mode, rejects loop capture)."""
-        return self._unary_op(int.__ceil__, "ceil()")
-
-    def __round__(self, ndigits: int | None = None) -> Any:
-        """Rounding (concrete in plain mode, rejects loop capture)."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            return round(plain) if ndigits is None else round(plain, ndigits)
-        self._capture_fail("round() on loop index unsupported")
-        return 0
-
-    def __floordiv__(self, other: Any) -> Any:
-        """Floor division (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.floordiv, "//")
-
-    def __rfloordiv__(self, other: Any) -> Any:
-        """Reflected floor division (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.floordiv, "//", swap=True)
-
-    def __truediv__(self, other: Any) -> Any:
-        """True division (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.truediv, "/")
-
-    def __rtruediv__(self, other: Any) -> Any:
-        """Reflected true division (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.truediv, "/", swap=True)
-
-    def __mod__(self, other: Any) -> Any:
-        """Modulo (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.mod, "%")
-
-    def __rmod__(self, other: Any) -> Any:
-        """Reflected modulo (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.mod, "%", swap=True)
-
-    def __divmod__(self, other: Any) -> Any:
-        """Divmod (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, divmod, "divmod()")
-
-    def __rdivmod__(self, other: Any) -> Any:
-        """Reflected divmod (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, divmod, "divmod()", swap=True)
-
-    def __pow__(self, other: Any, mod: Any = None) -> Any:
-        """Power (concrete in plain mode, rejects loop capture)."""
-        if mod is not None:
-            plain = self._plain_or_raise()
-            if plain is not None:
-                return pow(plain, other._concrete() if isinstance(other, _TracedInt) else other, mod)
-            self._capture_fail("pow() on loop index unsupported")
-        return self._bin_arith(other, operator.pow, "**")
-
-    def __rpow__(self, other: Any) -> Any:
-        """Reflected power (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.pow, "**", swap=True)
-
-    def __and__(self, other: Any) -> Any:
-        """Bitwise AND (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.and_, "&")
-
-    def __rand__(self, other: Any) -> Any:
-        """Reflected bitwise AND (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.and_, "&", swap=True)
-
-    def __or__(self, other: Any) -> Any:
-        """Bitwise OR (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.or_, "|")
-
-    def __ror__(self, other: Any) -> Any:
-        """Reflected bitwise OR (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.or_, "|", swap=True)
-
-    def __xor__(self, other: Any) -> Any:
-        """Bitwise XOR (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.xor, "^")
-
-    def __rxor__(self, other: Any) -> Any:
-        """Reflected bitwise XOR (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.xor, "^", swap=True)
-
-    def __lshift__(self, other: Any) -> Any:
-        """Bitwise left shift (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.lshift, "<<")
-
-    def __rlshift__(self, other: Any) -> Any:
-        """Reflected bitwise left shift (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.lshift, "<<", swap=True)
-
-    def __rshift__(self, other: Any) -> Any:
-        """Bitwise right shift (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.rshift, ">>")
-
-    def __rrshift__(self, other: Any) -> Any:
-        """Reflected bitwise right shift (concrete in plain mode, rejects loop capture)."""
-        return self._bin_arith(other, operator.rshift, ">>", swap=True)
-
-    def __index__(self) -> int:
-        """Use concrete value in plain mode; reject Python container/control indexing while capturing."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            return plain
-        if self._tracer.capture_loops and self._tracer.loop_frames:
-            raise _LoopCaptureFailed("loop index used as Python container index")
-        return self._concrete()
-
-    def __int__(self) -> int:
-        """Return concrete int in plain mode; otherwise reject data-dependent use."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            return plain
-        if self._tracer.capture_loops and self._tracer.loop_frames:
-            raise _LoopCaptureFailed("int() on loop index unsupported")
-        return self._concrete()
-
-    def __bool__(self) -> bool:
-        """Reject control flow that depends on a loop induction variable."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            return bool(plain)
-        self._capture_fail("branch on loop index")
-        return False
-
-    def _ordered(self, other: Any, op: Any) -> bool:
-        """Compare concrete values in plain mode or reject loop-dependent control flow."""
-        plain = self._plain_or_raise()
-        if plain is not None:
-            other_plain = other._concrete() if isinstance(other, _TracedInt) else other
-            return op(plain, other_plain)
-        if not isinstance(other, (_TracedInt, int)) or isinstance(other, bool):
-            return NotImplemented
-        self._capture_fail("comparison on loop index")
-        return False
-
-    def __lt__(self, other: Any) -> bool:
-        """Reject loop-dependent comparison (or compare concretely in plain mode)."""
-        return self._ordered(other, operator.lt)
-
-    def __le__(self, other: Any) -> bool:
-        """Reject loop-dependent comparison (or compare concretely in plain mode)."""
-        return self._ordered(other, operator.le)
-
-    def __gt__(self, other: Any) -> bool:
-        """Reject loop-dependent comparison (or compare concretely in plain mode)."""
-        return self._ordered(other, operator.gt)
-
-    def __ge__(self, other: Any) -> bool:
-        """Reject loop-dependent comparison (or compare concretely in plain mode)."""
-        return self._ordered(other, operator.ge)
-
-    def __eq__(self, other: Any) -> bool:
-        """Compare identity in plain mode; reject equality comparisons on dynamic indices."""
-        if self is other:
-            return True
-        plain = self._plain_or_raise()
-        if plain is not None:
-            return plain == (other._concrete() if isinstance(other, _TracedInt) else other)
-        if isinstance(other, (_TracedInt, int, float, complex, bool, np.generic)):
-            self._capture_fail("equality comparison on loop index")
-        return False
-
-    def __ne__(self, other: Any) -> bool:
-        """Negation of equality."""
-        return not self.__eq__(other)
-
-    def __hash__(self) -> int:
-        """Hash as the concrete integer."""
-        return int.__hash__(self)
-
-
 class _TracedRangeIter:
     """Iterator returned by the tracing `range` proxy for counted-loop capture."""
 
-    def __init__(self, tracer: _Tracer, args: tuple[Any, ...]) -> None:
-        """Create a range iterator for `range(*args)`.
+    def __init__(self, tracer: _Tracer, real: range, trip: _TripCount | None) -> None:
+        """Create the iterator of a loop that is to be recorded.
 
         Args:
             tracer: Active trace recorder.
-            args: range() positional arguments.
+            real: The range, with a step of 1 and at least two values.
+            trip: The argument that gives the number of iterations, or None.
         """
         self._tracer = tracer
-        self._capture = False
-        self._plain_iter: Any = None
         self._frame: _LoopFrame | None = None
-        self._start = 0
-        self._count = 0
+        self._start = real.start
+        self._count = len(real)
         self._index = 0
-        self._count_arg: _CountInt | None = None
-        if any(isinstance(a, _TracedInt) for a in args):
-            if tracer.current_mode() == "plain":
-                pass
-            else:
-                raise _LoopCaptureFailed("loop bound depends on a loop index")
-        if len(args) == 1 and isinstance(args[0], _CountInt):
-            ci = args[0]
-            if not ci._used_outside_range:
-                self._count_arg = ci
-                ci._used_as_range_count = True
-        elif len(args) == 2 and type(args[0]) is int and not isinstance(args[0], _CountInt) and args[0] == 0 and isinstance(args[1], _CountInt):
-            ci = args[1]
-            if not ci._used_outside_range:
-                self._count_arg = ci
-                ci._used_as_range_count = True
-        else:
-            for a in args:
-                if isinstance(a, _CountInt):
-                    a._used_outside_range = True
-        plain_args = [
-            int.__int__(a) if isinstance(a, _CountInt) else (_unwrap_plain(a) if isinstance(a, _TracedInt) else a)
-            for a in args
-        ]
-        try:
-            real_range = range(*plain_args)
-        except TypeError as exc:
-            raise _TraceAbort(f"unsupported range arguments: {exc}") from exc
-        if not tracer.capture_loops or len(real_range) < 2 or real_range.step != 1:
-            self._plain_iter = iter(real_range)
-            return
-        if tracer.current_mode() == "plain":
-            self._plain_iter = iter(real_range)
-            return
-        self._capture = True
-        self._start = real_range.start
-        self._count = len(real_range)
+        self._trip = trip
 
     def __iter__(self) -> _TracedRangeIter:
         """Return this iterator."""
@@ -1681,27 +1460,23 @@ class _TracedRangeIter:
     def _finish_loop(self) -> None:
         """Finalize the active loop frame at normal exhaustion."""
         frame = self._frame
-        if frame is None:
-            return
-        if frame.mode == "record":
-            if frame.peeled:
-                after = dict(frame.frame_obj.f_locals) if frame.frame_obj is not None else {}
-                self._tracer.finish_peel_record(frame, after)
-            elif frame.template is None:
-                self._tracer.finish_record_step(frame)
-            self._tracer.close_loop_frame(frame, wrap_loop=not frame.nested)
-        elif frame.mode == "validate":
-            if frame.peel_phase:
-                if len(self._tracer.loop_frames) >= 2:
-                    parent = self._tracer.loop_frames[-2]
-                    if parent.validation is not None:
-                        parent.validation.scalar_alias = dict(frame.saved_scalar_alias)
-                raise _LoopCaptureFailed("nested peeled loop ended during prologue")
-            self._tracer.finish_validation_step(frame)
-            self._tracer.close_loop_frame(frame, wrap_loop=not frame.nested)
-        else:
-            self._tracer.close_loop_frame(frame, wrap_loop=not frame.nested)
+        if frame is None or frame.mode == "record" or frame.peel_phase:
+            raise _LoopCaptureFailed("the loop ended before two iterations could be compared")
+        if frame.mode == "validate":
+            self._compare_iterations(frame, LoopState(frame.frame_obj, self._tracer, frame.state_before))
+        self._tracer.close_loop_frame(frame, wrap_loop=not frame.nested)
         self._frame = None
+
+    def _compare_iterations(self, frame: _LoopFrame, state: LoopState) -> None:
+        """Check that the iteration just validated did and left the same as the one before.
+
+        Args:
+            frame: The loop, in validate mode.
+            state: State after the iteration.
+        """
+        self._tracer.finish_validation_step(frame)
+        check_same_state(frame.state_after, state)
+        frame.state_after = state
 
     def _classify_array_changes(
         self,
@@ -1797,110 +1572,112 @@ class _TracedRangeIter:
                 rotations[name] = (b._buf_id, a._buf_id)
         return True, rotations, rebound
 
-    def __next__(self) -> int:
+    def __next__(self) -> Any:
         """Return the next induction value, advancing loop capture states."""
-        if not self._capture:
-            return next(self._plain_iter)
         tracer = self._tracer
+        frame = self._frame
+        if frame is not None and (not tracer.loop_frames or tracer.loop_frames[-1] is not frame):
+            raise _LoopCaptureFailed("an inner loop was left early")
         if self._index >= self._count:
             self._finish_loop()
             raise StopIteration
         idx = self._index
-        count_dyn_idx = (
-            self._count_arg._dyn_idx
-            if (self._count_arg is not None and not self._count_arg._used_outside_range)
-            else -1
-        )
+        self._index += 1
         if idx == 0:
-            if tracer.current_mode() == "validate":
-                frame = tracer.begin_nested_validation(self._start, self._count, count_dyn_idx)
-            elif tracer.current_mode() == "record":
-                frame = tracer.begin_record_loop(self._start, self._count, count_dyn_idx)
-            else:
-                raise _LoopCaptureFailed("loop started in unexpected mode")
-            self._frame = frame
-            if frame.mode == "record" or frame.carried_scalars or frame.rotations:
-                try:
-                    frame.frame_obj = sys._getframe(1)
-                    if frame.mode == "record":
-                        frame.locals_before = dict(frame.frame_obj.f_locals)
-                except ValueError:
-                    frame.frame_obj = None
-            self._index = 1
-            return _TracedInt(self._start, tracer, frame.dyn_idx)
-        frame = self._frame
+            return self._first(sys._getframe(1))
         if frame is None:
             raise _LoopCaptureFailed("loop frame missing")
-        if idx == 1:
-            if frame.mode == "record" and not frame.peeled:
-                after0 = dict(frame.frame_obj.f_locals) if frame.frame_obj is not None else {}
-                changed = _carried_changes(frame.locals_before, after0) if frame.locals_before is not None else set()
-                if changed:
-                    from .replay_array import TracedArray, _TracedScalar
-
-                    scalar_changed = any(
-                        isinstance(after0.get(name), _TracedScalar) for name in changed
-                    )
-                    arr_ok, rotations, rebound = self._classify_array_changes(
-                        frame, frame.locals_before or {}, after0, changed,
-                    )
-                    if not arr_ok or (scalar_changed and (rotations or rebound)):
-                        tracer.prepare_peel(frame, after0)
-                        self._index = 2
-                        return _TracedInt(self._start + 1, tracer, frame.dyn_idx)
-                    if scalar_changed:
-                        tracer.prepare_peel(frame, after0)
-                        self._index = 2
-                        return _TracedInt(self._start + 1, tracer, frame.dyn_idx)
-                    frame.rotations = rotations
-                    frame.loop_local_rebound = rebound
-                    if rotations and frame.frame_obj is not None:
-                        for name, (canon_id, _next_id) in rotations.items():
-                            _set_frame_local(
-                                frame.frame_obj,
-                                name,
-                                TracedArray(after0[name]._val, tracer, canon_id),
-                            )
-                    if rebound and frame.frame_obj is not None:
-                        for name, body_bid in rebound.items():
-                            _set_frame_local(
-                                frame.frame_obj,
-                                name,
-                                TracedArray(after0[name]._val, tracer, body_bid),
-                            )
-                tracer.finish_record_step(frame)
-                tracer.start_validation_step(frame)
-                self._index = 2
-                return _TracedInt(self._start + 1, tracer, frame.dyn_idx)
-            if frame.mode == "validate":
-                if frame.peel_phase:
-                    tracer.advance_nested_peel_validation(frame)
-                else:
-                    tracer.finish_validation_step(frame)
-                    tracer.reset_validation_step(frame)
-                self._index = 2
-                return _TracedInt(self._start + 1, tracer, frame.dyn_idx)
-            raise _LoopCaptureFailed("unexpected loop mode at second iteration")
-        if frame.mode == "record" and frame.peeled:
-            after1 = dict(frame.frame_obj.f_locals) if frame.frame_obj is not None else {}
-            tracer.finish_peel_record(frame, after1)
+        if frame.mode == "plain":
+            return self._start + idx
+        state = LoopState(frame.frame_obj, tracer, frame.state_before)
+        if frame.mode == "record" and not frame.peeled:
+            self._after_recorded(frame, state)
+        elif frame.mode == "record":
+            frame.state_after = state
+            tracer.finish_peel_record(frame, state.values)
             tracer.start_validation_step(frame)
-            self._index = 3
-            return _TracedInt(self._start + 2, tracer, frame.dyn_idx)
-        if frame.mode == "validate":
-            tracer.finish_validation_step(frame)
+        elif idx == 1:
+            frame.state_after = state
+            if frame.peel_phase:
+                tracer.advance_nested_peel_validation(frame)
+            else:
+                tracer.finish_validation_step(frame)
+                tracer.reset_validation_step(frame)
+        else:
+            self._compare_iterations(frame, state)
             frame.mode = "plain"
             frame.validation = None
-            self._index += 1
             return self._start + idx
-        if frame.mode == "plain":
-            self._index += 1
-            return self._start + idx
-        raise _LoopCaptureFailed("unexpected loop mode")
+        return self._index_at(frame, idx)
+
+    def _index_at(self, frame: _LoopFrame, idx: int) -> _TracedInt:
+        """Make the recording object of the loop's index.
+
+        Args:
+            frame: The active loop.
+            idx: Number of the iteration, from 0.
+
+        Returns:
+            The index.
+        """
+        self._tracer.index_values[frame.dyn_idx] = self._start + idx
+        return _TracedInt(self._start + idx, self._tracer, frame.dyn_idx)
+
+    def _first(self, caller: Any) -> _TracedInt:
+        """Start recording or validating the loop.
+
+        Args:
+            caller: The running frame that holds the `for` statement.
+
+        Returns:
+            The index of the first iteration.
+        """
+        tracer = self._tracer
+        count_dyn_idx = self._trip.dyn_idx if self._trip is not None else -1
+        if tracer.current_mode() == "validate":
+            frame = tracer.begin_nested_validation(self._start, self._count, count_dyn_idx)
+        else:
+            frame = tracer.begin_record_loop(self._start, self._count, count_dyn_idx)
+        frame.trip = self._trip
+        frame.frame_obj = caller
+        frame.state_before = LoopState(caller, tracer)
+        frame.locals_before = frame.state_before.values
+        self._frame = frame
+        return self._index_at(frame, 0)
+
+    def _after_recorded(self, frame: _LoopFrame, state: LoopState) -> None:
+        """Decide after the first iteration whether it can be the template of the loop.
+
+        A loop that carries a value from one iteration to the next keeps the
+        first iteration as a prologue, and the second one becomes the template.
+
+        Args:
+            frame: The loop, whose first iteration has been recorded.
+            state: State after that iteration.
+        """
+        from .replay_array import TracedArray, _TracedFloat, _TracedScalar
+
+        tracer = self._tracer
+        frame.state_after = state
+        after = state.values
+        changed = _carried_changes(frame.locals_before, after)
+        scalar_changed = any(isinstance(after[name], (_TracedScalar, _TracedFloat)) for name in changed)
+        arrays_ok, rotations, _rebound = self._classify_array_changes(frame, frame.locals_before, after, changed)
+        if not arrays_ok or scalar_changed:
+            if self._count < MIN_PEELED_ITERATIONS:
+                raise _LoopCaptureFailed("too few iterations to compare")
+            tracer.prepare_peel(frame, after)
+            return
+        frame.rotations = rotations
+        _set_frame_locals(frame.frame_obj, {
+            name: TracedArray(after[name]._val, tracer, canon_id) for name, (canon_id, _) in rotations.items()
+        })
+        tracer.finish_record_step(frame)
+        tracer.start_validation_step(frame)
 
 
-class _TracedRange:
-    """Callable replacing `range` in function globals during tracing."""
+class _TracedRange(FailClosed):
+    """Recording form of `range`."""
 
     def __init__(self, tracer: _Tracer) -> None:
         """Initialise the range proxy.
@@ -1910,19 +1687,31 @@ class _TracedRange:
         """
         self._tracer = tracer
 
-    def __call__(self, *args: Any) -> _TracedRangeIter:
-        """Return a tracing range iterator.
+    def __call__(self, *args: Any) -> Any:
+        """Start a loop that is recorded, or give the real range.
 
         Args:
             *args: range() arguments.
 
         Returns:
-            A `_TracedRangeIter`.
+            A `_TracedRangeIter` when a `for` statement iterates over the result
+            directly, else a `range`, whose iterations are recorded one by one.
         """
-        return _TracedRangeIter(self._tracer, args)
+        tracer = self._tracer
+        trips = [a for a in args if isinstance(a, _TripCount)]
+        if any(isinstance(a, RecordedValue) for a in args) and tracer.current_mode() != "plain":
+            raise _TraceAbort("the bound of a range depends on the data or on a loop index")
+        real = range(*[a.value if isinstance(a, _TripCount) else _unwrap_plain(a) for a in args])
+        caller = sys._getframe(1)
+        if (tracer.capture_loops and tracer.current_mode() != "plain" and real.step == 1 and len(real) > 1
+                and caller.f_lasti in code_facts(caller.f_code).loop_sites):
+            return _TracedRangeIter(tracer, real, trips[0] if trips else None)
+        for trip in trips:
+            trip.fixed = trip.fixed or tracer.current_mode() != "plain"
+        return real
 
 
-class _TracedArange:
+class _TracedArange(RecordedValue):
     """Marker for `np.arange(n)` used in 2D fancy indexing `arr[np.arange(n), idx]`."""
 
     def __init__(self, val: np.ndarray, tracer: _Tracer, n: int) -> None:
@@ -1937,3 +1726,6 @@ class _TracedArange:
         self._tracer = tracer
         self._n = n
 
+    def _state(self) -> tuple:
+        """Name the array, for the comparison of two iterations."""
+        return (self._n,)
