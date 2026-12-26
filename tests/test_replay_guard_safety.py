@@ -40,6 +40,8 @@ CHANGE = 4
 ALARM_SECONDS = 0.02
 # Iterations of a loop that a tape runs for about a tenth of a second.
 LONG_TRIPS = 1_000_000
+# Additions of a thread to an array that a tape changes too.
+THREAD_ADDITIONS = 10
 # Number of the tool that a test registers with `sys.monitoring`. Debuggers, coverage and profilers use others.
 MONITORING_TOOL = 3
 # NumPy's version as numbers, for what later versions deprecate.
@@ -905,6 +907,43 @@ def test_returned_nan_that_the_function_made() -> None:
     assert replay.stats()["hits"] > 0
 
 
+def test_loop_that_takes_from_a_set_and_puts_back() -> None:
+    """`pop` goes round a set whose order of iteration stays the same, so no two iterations need be equal."""
+    source = """
+def f(x):
+    todo = {2, 4, 5}
+    for i in range(12):
+        k = todo.pop()
+        x[:] = x * 0.5 + (1.0 if k % 2 else 2.0)
+        todo.add(k)
+        k = None
+    return x
+"""
+    _, hits = _run_calls(source, _vector)
+    assert hits > 0
+
+
+@pytest.mark.parametrize("result", ["low", "min(low, 1.0)", "(low, 1.0)[0]"])
+def test_one_nan_passed_for_two_parameters(result: str) -> None:
+    """The trace got one NaN object twice. A later call with two objects gets back the right one."""
+    scope: dict[str, Any] = {"np": np}
+    exec(f"def f(x, low, high):\n    x += 1.0\n    return {result}", scope)  # noqa: S102 - written in this file
+    replay.enable()
+    for call in range(CALLS):
+        low = NAN if call < CHANGE else float("nan")
+        assert scope["f"](*_vector(call), low, NAN) is low
+    assert replay.stats()["hits"] > 0
+
+
+def test_nan_inside_a_returned_frozenset() -> None:
+    """Each call of a function that puts a NaN of its own into a set gives another set."""
+    scope: dict[str, Any] = {"np": np}
+    exec("def f(x, v): return x * 2.0, frozenset((-v,))", scope)  # noqa: S102 - the source is written in this file
+    replay.enable()
+    results = [scope["f"](*_vector(call), NAN)[1] for call in range(CALLS)]
+    assert all(one != other for one, other in zip(results, results[1:]))
+
+
 def test_slices_with_a_nan() -> None:
     """Python compares two slices as tuples, and so finds one NaN object equal to itself."""
     source = "def f(x, a, b): return x * (1.0 if slice(a) == slice(b) else 2.0)"
@@ -997,28 +1036,37 @@ def test_signal_handler_ends_a_long_loop_of_a_tape() -> None:
     assert took < whole / 2
 
 
-def test_other_threads_run_during_a_long_loop_of_a_tape() -> None:
-    """A tape in a loop gives the interpreter lock to a thread that waits for it."""
-    whole = _time_of_long_loop()
-    ticks: list[float] = []
-    done = threading.Event()
+def _count_and_work(total: np.ndarray, x: np.ndarray, n: int) -> np.ndarray:
+    """Add one to a shared counter, then work for long on another array."""
+    total[0] += 1.0
+    for _ in range(n):
+        x[0] = x[0] * 0.5 + 1.0
+        x[1] = x[0] + x[1] * 0.5
+    return x
 
-    def tick() -> None:
-        """Note the time again and again."""
-        while not done.is_set():
-            ticks.append(time.perf_counter())
-            time.sleep(whole / 200)
 
-    thread = threading.Thread(target=tick)
+def test_writes_of_another_thread_during_a_long_loop_are_kept() -> None:
+    """What another thread adds to an argument while a tape runs is not overwritten when the tape ends."""
+    replay.enable()
+    for _ in range(3):
+        _count_and_work(np.zeros(2), np.ones(8), LONG_TRIPS)
+    total, hits = np.zeros(2), replay.stats()["hits"]
+
+    def add() -> None:
+        """Add to the counter, again and again, while the calls run."""
+        for _ in range(THREAD_ADDITIONS):
+            time.sleep(0.005)
+            total[0] += 1.0
+
+    thread = threading.Thread(target=add)
     thread.start()
-    hits = replay.stats()["hits"]
-    started = time.perf_counter()
-    _long_loop(np.ones(8), LONG_TRIPS)
-    ended = time.perf_counter()
-    done.set()
+    calls = 0
+    while thread.is_alive():
+        _count_and_work(total, np.ones(8), LONG_TRIPS)
+        calls += 1
     thread.join()
-    assert replay.stats()["hits"] == hits + 1
-    assert sum(started < tick < ended for tick in ticks) >= 3
+    assert replay.stats()["hits"] == hits + calls
+    assert total[0] == calls + THREAD_ADDITIONS
 
 
 def test_planning_grows_with_the_length_of_a_loop(monkeypatch: pytest.MonkeyPatch) -> None:

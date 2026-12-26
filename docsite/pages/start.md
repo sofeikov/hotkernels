@@ -336,10 +336,12 @@ print(len(history))               # 10
 print(hotkernels.replay.stats())  # hits: calls that ran from a recording; trace_rejects: functions left alone
 ```
 
-**Replay takes** functions made of NumPy operations on arrays, with helper functions of the same module, `for` loops over `range`, in-place updates, and arithmetic with sums and other results.
+**Replay takes** functions made of array operations, with helper functions of the same module, `for` loops over `range`, in-place updates, and arithmetic with sums and other results. It knows arithmetic and comparisons, the elementwise functions such as `np.exp` and `np.maximum`, `np.where` and `np.clip`, `sum`, `mean`, `var`, `max`, `min`, `argmax` and `argmin`, products of two matrices, `x[mask]`, slices, `reshape`, `astype`, and arrays made by `np.zeros`, `np.ones` and `np.full`.
 
 **Replay leaves alone** functions that
 
+- call another NumPy function, such as `np.std`, `np.cumsum`, `np.sort`, `np.concatenate` or `np.linalg.norm`;
+- work on arrays of more than 262,144 elements without a loop, or of more than 4 million elements in one. The time of such a call goes into the arrays, where `install()` helps already;
 - print, log, draw random numbers, assign to a global, or change a list, a dictionary or an object that exists outside the call (writing into an array is fine);
 - catch exceptions or use `with`;
 - choose a branch by the data, such as `if x.sum() > 0`;
@@ -355,6 +357,7 @@ To let replay take part of such a function, move the array work into a function 
 
 - **Each recording runs the function's body once more,** or twice when it cannot summarise a loop, on copies of its arrays, and compiles what it found. The call that records is slower than the others.
 - **A new shape, element type or scalar argument needs a new recording.** There are at most four for each function; calls that fit none of them run as plain NumPy.
+- **Other Python threads wait while a replayed call runs,** as they do for many C extensions. A signal such as Ctrl-C does not have to wait for the end of a loop.
 - **A call that gives a warning runs as plain NumPy,** so that the warning is not lost. That includes the `DeprecationWarning` that NumPy gives from version 2.5 on for `x.shape = s`; write `x = x.reshape(s)` to let replay take the function.
 - **pandas does not give its `ChainedAssignmentError` warning for a method that works in place on a selection,** such as `df["a"].fillna(0, inplace=True)`, while replay is on. It counts references to find a chained assignment, and Python holds one more while a hook like this is installed. An assignment such as `df["a"][0] = 5` still gives the warning. The data are the same. For the same reason `x.resize(n)` raises `ValueError` in a function that was called with a temporary array, as in `grow(np.arange(4.0))`.
 

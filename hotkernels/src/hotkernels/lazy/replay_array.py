@@ -5006,6 +5006,32 @@ def _dot(left: Any, right: Any) -> TracedArray:
     return left._matmul(right, keep_zero_sign)
 
 
+def _check_clip_runs(actual: list[tuple[str, Any, int]], loop_in: tuple[int, ...] | list[int], result: np.ndarray) -> None:
+    """Refuse a `np.clip` whose elements NumPy divides into runs that the tape does not follow.
+
+    The loop of `clip` has one path for a run whose bounds do not change and another for all else, and the two choose
+    another zero when a bound and the element are zeros of different sign. NumPy converts a bound inside its iterator,
+    in pieces, and a tape does it before. For a single element NumPy gives steps of zero to some shapes only.
+
+    Args:
+        actual: Kind, value and type number of the array and the two bounds.
+        loop_in: Type numbers that the loop reads.
+        result: The clipped array.
+
+    Raises:
+        _TraceAbort: When an array is a bound and the runs are not known.
+    """
+    if all(kind != "array" for kind, _, _ in actual[1:]):
+        return
+    if result.size == 1:
+        raise _TraceAbort("np.clip of one element with an array as a bound")
+    arrays = [(operand._val, typenum, wanted) for (kind, operand, typenum), wanted in zip(actual, loop_in)
+              if kind == "array"]
+    if (any(typenum != wanted for _, typenum, wanted in arrays)
+            and any(value.shape != result.shape for value, _, _ in arrays)):
+        raise _TraceAbort("np.clip that converts an array and repeats a bound")
+
+
 def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: dict) -> Any:
     """Handle high-level NumPy functions during dual execution.
 
@@ -5518,6 +5544,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         loop_types = _resolve_ufunc_types(clip_ufunc, (actual[0][2], actual[1][2], actual[2][2]))
         loop_in = loop_types[:3]
         loop_out = loop_types[3]
+        _check_clip_runs(actual, loop_in, out_val)
         _ufunc_loop_index(clip_ufunc, tuple(loop_in), loop_out)
 
         if out_ta is None:

@@ -157,7 +157,10 @@ class LoopState:
         if isinstance(value, dict):
             return (name, self._identity(value),
                     *((self._token(k, seen), self._token(v, seen)) for k, v in value.items()))
-        if isinstance(value, (set, frozenset)):
+        if isinstance(value, set):
+            # Where `pop` looks next is part of a set, and nothing shows it.
+            raise _LoopCaptureFailed("a loop beside a set, whose state cannot be compared")
+        if isinstance(value, frozenset):
             # In the order of iteration, which two equal sets need not share.
             return (name, self._identity(value), *(self._token(item, seen) for item in value))
         if type(value) is np.ndarray:

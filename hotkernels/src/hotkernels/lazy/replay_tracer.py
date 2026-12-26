@@ -251,7 +251,7 @@ class _Tracer:
     # Private tracing copy for each BUF_INPUT root, keyed by buffer ID.
     input_shadows: dict[int, np.ndarray] = field(default_factory=dict)
     # Arguments that are a NaN, by identity, each with the description of its guard.
-    nan_inputs: dict[int, tuple[Any, dict[str, Any]]] = field(default_factory=dict)
+    nan_inputs: dict[int, tuple[Any, list[dict[str, Any]]]] = field(default_factory=dict)
     # Selections `x[mask]` that no operation of the tape has made.
     masked_slices: list[Any] = field(default_factory=list)
     # Whether counted `range` loops may be captured as loop nodes.
@@ -810,7 +810,8 @@ class _Tracer:
             _TraceAbort: When the function made the NaN itself, so that each call has another one.
         """
         if id(value) in self.nan_inputs:
-            self.nan_inputs[id(value)][1]["same_object"] = value
+            for spec in self.nan_inputs[id(value)][1]:
+                spec["same_object"] = value
         elif value is not np.nan and not any(value is known for known in self.f_globals.values()):
             raise _TraceAbort("returning a NaN that is neither an argument nor a global")
 

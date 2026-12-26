@@ -1296,15 +1296,10 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             npy_intp cur = dyn[op->dyn_idx];
             npy_intp trip = (op->count_dyn_idx >= 0) ? dyn[op->count_dyn_idx] : op->n;
             if (cur - op->m + 1 < trip) {
-                /* A plain loop lets signal handlers and other threads run at each backward jump. The tape
-                 * holds its arrays and is marked as in use, so another thread may run here. A handler may
-                 * raise, so the call starts again as plain Python, with the arrays as they were. */
-                int waiting = interpreter_waits_for(tstate);
-                if (waiting == WAITING_EVENT) goto runtime_fallback;
-                if (waiting == WAITING_THREAD) {
-                    Py_BEGIN_ALLOW_THREADS
-                    Py_END_ALLOW_THREADS
-                }
+                /* A plain loop lets signal handlers run at each backward jump. A handler may raise, so the
+                 * call starts again as plain Python, with the arrays as they were. Other threads wait until
+                 * the loop is over: the tape works on copies, so what they wrote meanwhile would be lost. */
+                if (interpreter_has_event(tstate)) goto runtime_fallback;
                 set_dyn_int(t, op->dyn_idx, cur + 1);
                 pc = (int)op->k + 1;
                 continue;

@@ -622,6 +622,25 @@ def test_clip_picks_the_zero_that_numpy_picks(dtype: str, body: str, shape: tupl
     assert _compare(f"def f(x, high):\n    return {body}", calls) > 0
 
 
+@pytest.mark.parametrize(("shape", "bound", "dtype", "replayed"), [
+    ((), (), "f8", False),
+    ((1,), (1,), "f8", False),
+    ((1, 1), (1, 1), "f4", False),
+    ((2, 8), (2, 1), "f4", False),
+    ((8, 2), (1, 2), "i4", False),
+    ((2, 8), (2, 1), "f8", True),
+    ((2, 8), (2, 8), "f4", True),
+])
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_clip_with_bounds_that_numpy_converts(shape: tuple[int, ...], bound: tuple[int, ...], dtype: str,
+                                              replayed: bool, order: str) -> None:
+    """The zero that `clip` picks also depends on where NumPy converts a bound, and on arrays of one element."""
+    values = [0.0, -0.0, 1.0, -1.0] if dtype != "i4" else [0, 1, -1]
+    calls = [(np.full(shape, x, order=order), np.full(bound, low, dtype), np.full(bound, high, dtype))
+             for x, low, high in itertools.product((0.0, -0.0), values, values)]
+    assert (_compare("def f(x, low, high):\n    return np.clip(x, low, high)", calls) > 0) == replayed
+
+
 @pytest.mark.parametrize("name", ["argmax", "argmin"])
 def test_position_in_an_array_of_no_dimensions(name: str) -> None:
     """`argmax(keepdims=True)` of an array without dimensions is a scalar."""

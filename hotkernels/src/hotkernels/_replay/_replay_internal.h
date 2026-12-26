@@ -1636,30 +1636,21 @@ frame_clear_and_pop_fast(PyThreadState *tstate, struct _PyInterpreterFrame *fram
     tstate->datastack_top = (PyObject **)frame;
 }
 
-/* What waits for the interpreter while a tape runs a long loop. */
-enum { WAITING_NOTHING = 0, WAITING_THREAD, WAITING_EVENT };
-
-/* Ask what the interpreter would do at a backward jump: give the lock to another thread, or run a
- * signal handler or raise an exception that another thread has sent. */
+/* Say whether the interpreter would run a signal handler, or raise an exception that another thread has
+ * sent, at a backward jump. */
 static inline int
-interpreter_waits_for(PyThreadState *tstate)
+interpreter_has_event(PyThreadState *tstate)
 {
 #if PY_VERSION_HEX >= 0x030D0000
     uintptr_t bits = _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker);
-    if (bits & (_PY_SIGNALS_PENDING_BIT | _PY_ASYNC_EXCEPTION_BIT)) {
-        return WAITING_EVENT;
-    }
-    return (bits & _PY_GIL_DROP_REQUEST_BIT) ? WAITING_THREAD : WAITING_NOTHING;
+    return (bits & (_PY_SIGNALS_PENDING_BIT | _PY_ASYNC_EXCEPTION_BIT)) != 0;
 #else
     PyInterpreterState *interp = tstate->interp;
     if (!_Py_atomic_load_relaxed(&interp->ceval.eval_breaker)) {
-        return WAITING_NOTHING;
+        return 0;
     }
-    if (tstate->async_exc != NULL ||
-        (_Py_atomic_load_relaxed(&_PyRuntime.ceval.signals_pending) && _Py_ThreadCanHandleSignals(interp))) {
-        return WAITING_EVENT;
-    }
-    return _Py_atomic_load_relaxed(&interp->ceval.gil_drop_request) ? WAITING_THREAD : WAITING_NOTHING;
+    return tstate->async_exc != NULL ||
+           (_Py_atomic_load_relaxed(&_PyRuntime.ceval.signals_pending) && _Py_ThreadCanHandleSignals(interp));
 #endif
 }
 

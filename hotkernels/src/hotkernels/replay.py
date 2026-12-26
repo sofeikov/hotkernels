@@ -179,10 +179,21 @@ class _ReturnTemplate:
             children = tuple([self.add(item) for item in val.values()])
             return self._add(kind=_replay.RET_DICT, keys=tuple(val), children=children)
         if is_immutable_value(val):
-            if val != val:
-                self._tracer.keep_nan(val)
+            self._keep_nans(val)
             return self._add(kind=_replay.RET_CONST, value=val)
         raise _TraceAbort(f"unsupported return type {type(val).__name__}")
+
+    def _keep_nans(self, val: Any) -> None:
+        """Guard each NaN in a constant, which a caller can tell from another NaN.
+
+        Args:
+            val: A plain value, or a tuple or a frozenset of such values.
+        """
+        if isinstance(val, (tuple, frozenset)):
+            for item in val:
+                self._keep_nans(item)
+        elif val != val:
+            self._tracer.keep_nan(val)
 
     def _add_array(self, val: TracedArray) -> int:
         """Describe a returned array.
@@ -435,7 +446,8 @@ def _wrap_scalar(tracer: _Tracer, arg: Any, arg_idx: int, uses_containers: bool)
     else:
         raise _TraceAbort(f"unsupported scalar type {type(arg).__name__} at pos {arg_idx}")
     if arg != arg:
-        tracer.nan_inputs[id(arg)] = (arg, spec)
+        # The same NaN may be passed for several parameters, and the trace cannot tell which of them it uses.
+        tracer.nan_inputs.setdefault(id(arg), (arg, []))[1].append(spec)
         if uses_containers:
             # `a in (b,)` is true for one NaN object and false for two.
             tracer.keep_nan(arg)
