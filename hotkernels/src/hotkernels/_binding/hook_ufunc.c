@@ -170,6 +170,19 @@ static PyObject *positional_deprecated[LANE_POSITIONAL_DEPRECATED];
 // pointers). On Linux x86-64, where NumPy's `array_*` slots omit `%rbp`, the
 // single NumPy frame is bridged using its compile-time `(jump_ret_off,
 // jump_rbp_off)` verified at install time across two stack depths.
+//
+// A weak reference adds nothing to the reference count, so an array that only
+// a `weakref.WeakValueDictionary` still holds looks like a temporary too, and
+// the dictionary would hand out the overwritten array: `elide_has_weakrefs`
+// refuses it.
+//
+// Other threads can run ufuncs while `elide_calibrate` runs its Python code,
+// since the interpreter lock changes hands between bytecodes. A call site is
+// therefore learned only from a call the calibrating thread makes on the
+// probe's own arrays (`elide_is_probe_call`), and until the sites are verified
+// only that thread reuses an array (`elide_may_reuse`). A call from anywhere
+// else, `np.multiply(*pair)` for one, reaches the lane by a path that proves
+// nothing about its operands, and must not teach it.
 
 #if HK_LANE_ELIDE_PLATFORM
 
@@ -200,8 +213,23 @@ typedef struct {
     int verified_count;
 } elide_op_entry;
 
-static bool elide_enabled = false;
-static bool elide_probing = false;
+// How far calibration has come. The stages belong to the whole process; what a
+// thread other than the calibrating one may do in each is in the comment above.
+typedef enum {
+    ELIDE_OFF,       // no reuse: not calibrated, or this build failed calibration
+    ELIDE_PROBING,   // the probe is running and its call sites are recorded
+    ELIDE_VERIFYING, // the recorded sites are being tested
+    ELIDE_ON,        // verified: every thread may reuse a temporary
+} elide_stage_t;
+
+static elide_stage_t elide_stage = ELIDE_OFF;
+// The thread that runs `elide_calibrate`, while it runs.
+static unsigned long elide_calibrator = 0;
+// The arrays the probe computes with, borrowed from its namespace while the
+// stage is ELIDE_PROBING. Compared, never read.
+#define ELIDE_PROBE_ARRAYS 3
+static PyObject *elide_probe_arrays[ELIDE_PROBE_ARRAYS];
+// Arrays the calibrating thread reused while the stage was ELIDE_VERIFYING.
 static uint64_t elide_hits = 0;
 
 static void *elide_eval_saddr = NULL;
@@ -235,6 +263,34 @@ static inline bool elide_is_unique_temp(PyObject *obj) {
 #else
     return Py_REFCNT(obj) == 1;
 #endif
+}
+
+// True when a weak reference to `obj`, an exact ndarray, exists. Its holder can
+// still reach the array, whatever the reference count says.
+static inline bool elide_has_weakrefs(PyObject *obj) {
+    return *(PyObject **)((char *)obj + hk_ndarray_type->tp_weaklistoffset) != NULL;
+}
+
+static bool elide_is_calibrator(void) {
+    return PyThread_get_thread_ident() == elide_calibrator;
+}
+
+// True for a call made by the probe itself: by the calibrating thread, on one
+// of the probe's arrays. A signal handler or a finalizer that runs on that
+// thread in the middle of the probe has arrays of its own.
+static bool elide_is_probe_call(PyObject *const *args, int nin) {
+    if (elide_stage != ELIDE_PROBING || !elide_is_calibrator()) return false;
+    for (int i = 0; i < nin; i++) {
+        for (int a = 0; a < ELIDE_PROBE_ARRAYS; a++) {
+            if (args[i] == elide_probe_arrays[a]) return true;
+        }
+    }
+    return false;
+}
+
+// True when this thread may reuse a temporary now.
+static inline bool elide_may_reuse(void) {
+    return elide_stage == ELIDE_ON || (elide_stage == ELIDE_VERIFYING && elide_is_calibrator());
 }
 
 static bool elide_is_eval_pc(void *pc) {
@@ -588,8 +644,9 @@ static bool elide_caller_ok(void **fp0) {
 }
 
 static void elide_reset(void) {
-    elide_enabled = false;
-    elide_probing = false;
+    elide_stage = ELIDE_OFF;
+    elide_calibrator = 0;
+    for (int a = 0; a < ELIDE_PROBE_ARRAYS; a++) elide_probe_arrays[a] = NULL;
     elide_hits = 0;
     elide_eval_caller_pc = NULL;
     elide_n_direct = 0;
@@ -599,7 +656,7 @@ static void elide_reset(void) {
 
 // Calibrate and self-verify temporary elision once when `ufunc.call` is
 // installed. On any unexpected build (omitted libpython FPs, unrecognized
-// frame layout, failed negative test), leaves `elide_enabled = false`.
+// frame layout, failed negative test), leaves the stage at ELIDE_OFF.
 static void elide_calibrate(PyObject *numpy) {
     elide_reset();
     Dl_info np_info;
@@ -624,6 +681,23 @@ static void elide_calibrate(PyObject *numpy) {
         return;
     }
 
+    // The probe's arrays, made before the probe so that its calls can be told
+    // from any other by their operands.
+    static const char arrays_code[] =
+        "_a = np.full(8, 2.0)\n"
+        "_b = np.full(8, 3.0)\n"
+        "_m = np.ones(8, dtype=np.int64)\n";
+    static const char *const array_names[ELIDE_PROBE_ARRAYS] = {"_a", "_b", "_m"};
+    PyObject *made = PyRun_String(arrays_code, Py_file_input, ns, ns);
+    if (made == NULL) {
+        PyErr_Clear();
+        Py_DECREF(ns);
+        return;
+    }
+    Py_DECREF(made);
+    for (int a = 0; a < ELIDE_PROBE_ARRAYS; a++) elide_probe_arrays[a] = PyDict_GetItemString(ns, array_names[a]);
+    elide_calibrator = PyThread_get_thread_ident();
+
     // Positive calibration: run every operator (left, reflected, unary, power
     // fast paths, direct ufunc calls) through two distinct code objects at two
     // different call depths (both cold and warmed past PEP 659 specialization)
@@ -644,15 +718,13 @@ static void elide_calibrate(PyObject *numpy) {
         "    if d > 0:\n"
         "        return _deep(fn, a, b, m, d - 1)\n"
         "    fn(a, b, m)\n"
-        "_a = np.ones(8, dtype=np.float64) + 1.0\n"
-        "_b = np.ones(8, dtype=np.float64) + 2.0\n"
-        "_m = np.ones(8, dtype=np.int64)\n"
+        "_a + _b\n"
         "_make_sweep()(_a, _b, _m)\n"
         "_deep(_make_sweep(), _a, _b, _m, 5)\n";
 
-    elide_probing = true;
+    elide_stage = ELIDE_PROBING;
     PyObject *res = PyRun_String(probe_code, Py_file_input, ns, ns);
-    elide_probing = false;
+    elide_stage = ELIDE_OFF;
     if (res == NULL) {
         PyErr_Clear();
         Py_DECREF(ns);
@@ -669,7 +741,7 @@ static void elide_calibrate(PyObject *numpy) {
 
     // Enable and verify both positive elision and negative safety (object
     // array `obj + 1` and direct C `PyNumber_Add(t, one)` with refcount 1).
-    elide_enabled = true;
+    elide_stage = ELIDE_VERIFYING;
     elide_hits = 0;
 
     static const char verify_code[] =
@@ -714,8 +786,13 @@ static void elide_calibrate(PyObject *numpy) {
     }
     PyErr_Clear();
     Py_DECREF(ns);
-    if (!verified) elide_reset();
-    elide_hits = 0;
+    if (!verified) {
+        elide_reset();
+        return;
+    }
+    for (int a = 0; a < ELIDE_PROBE_ARRAYS; a++) elide_probe_arrays[a] = NULL;
+    elide_calibrator = 0;
+    elide_stage = ELIDE_ON;
 }
 
 #else
@@ -1250,11 +1327,14 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
         data[row_input] = rows;
     }
 
+#if HK_LANE_ELIDE_PLATFORM
+    const bool probe_call = out == NULL && elide_is_probe_call(args, nin);
+#endif
     if (out == NULL) {
 #if HK_LANE_ELIDE_PLATFORM
-        if (elide_probing) {
+        if (probe_call) {
             elide_record_probe((void **)__builtin_frame_address(0));
-        } else if (elide_enabled && row_input < 0) {
+        } else if (elide_may_reuse() && row_input < 0) {
             PyArrayObject *cand = NULL;
             for (int i = 0; i < nin; i++) {
                 if (!is_array_kind(kinds[i])) continue;
@@ -1263,7 +1343,8 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
                     ((unsigned int)PyArray_FLAGS(arr) &
                      (NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE | LANE_WARN_ON_WRITE | NPY_ARRAY_WRITEBACKIFCOPY)) ==
                         (NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE) &&
-                    PyArray_BASE(arr) == NULL && (nin == 1 || args[0] != args[1])) {
+                    PyArray_BASE(arr) == NULL && (nin == 1 || args[0] != args[1]) &&
+                    !elide_has_weakrefs((PyObject *)arr)) {
                     cand = arr;
                     break;
                 }
@@ -1271,7 +1352,7 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
             if (cand != NULL && elide_caller_ok((void **)__builtin_frame_address(0))) {
                 out = cand;
                 Py_INCREF(out);
-                elide_hits++;
+                if (elide_stage == ELIDE_VERIFYING) elide_hits++;
             }
         }
 #endif
@@ -1323,7 +1404,7 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
         }
     }
 #if HK_LANE_ELIDE_PLATFORM
-    if (!elide_probing) hk_take(HK_UFUNC_LANE);
+    if (!probe_call) hk_take(HK_UFUNC_LANE);
 #else
     hk_take(HK_UFUNC_LANE);
 #endif

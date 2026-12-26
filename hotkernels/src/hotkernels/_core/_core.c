@@ -5704,6 +5704,10 @@ static int core_elide_calibrated = 0;
 static int core_elide_calibrating = 0;
 static int core_elide_probing = 0;
 static int core_elide_enabled = 0;
+/* The thread that calibrates, while `core_elide_calibrating`. Only it records call chains, and only it reuses an
+ * operand until they are verified: another thread can run between two bytecodes of the probe, and its calls reach
+ * this file by paths that prove nothing about their operands. */
+static unsigned long core_elide_calibrator = 0;
 static Py_ssize_t core_elide_hits = 0;
 static void *core_elide_eval_saddr = NULL;
 static void *core_elide_eval_code_saddr = NULL;
@@ -5727,6 +5731,22 @@ core_is_unique_temp(PyObject *obj)
 #else
     return Py_REFCNT(obj) == 1;
 #endif
+}
+
+/* True when a weak reference to `obj` exists: its holder can still reach the object, whatever the reference count
+ * says, so the object is no temporary. */
+static inline int
+core_has_weakrefs(PyObject *obj)
+{
+    Py_ssize_t offset = Py_TYPE(obj)->tp_weaklistoffset;
+    return offset > 0 && *(PyObject **)((char *)obj + offset) != NULL;
+}
+
+/* True unless another thread is calibrating now. */
+static inline int
+core_elide_is_ours(void)
+{
+    return !core_elide_calibrating || PyThread_get_thread_ident() == core_elide_calibrator;
 }
 
 static int
@@ -5909,6 +5929,7 @@ core_elide_calibrate(void)
         PyErr_Clear();
         return;
     }
+    core_elide_calibrator = PyThread_get_thread_ident();
     core_elide_calibrating = 1;
     core_elide_calibrated = 1;
     core_elide_enabled = 0;
@@ -6116,7 +6137,9 @@ made_by_its_loop(PyObject *callable, PyObject *const *operands, PyObject *const 
     int elided = 0;
 #if CORE_ELIDE_PLATFORM
     if (caller_fp != NULL) {
-        if (core_elide_probing) {
+        if (!core_elide_is_ours()) {
+            /* Another thread calibrates: this call neither teaches it a chain nor reuses an operand. */
+        } else if (core_elide_probing) {
             core_elide_record(caller_fp);
         } else {
             if (!core_elide_calibrated && !core_elide_calibrating) {
@@ -6134,6 +6157,9 @@ made_by_its_loop(PyObject *callable, PyObject *const *operands, PyObject *const 
                         continue;
                     }
                     PyArrayObject *arr = (PyArrayObject *)values[place];
+                    if (core_has_weakrefs(op) || core_has_weakrefs((PyObject *)arr)) {
+                        continue;
+                    }
                     if (((unsigned int)PyArray_FLAGS(arr)
                          & (NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE | WARNS_ON_WRITE
                             | NPY_ARRAY_WRITEBACKIFCOPY))
