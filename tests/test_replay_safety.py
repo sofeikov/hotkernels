@@ -617,11 +617,17 @@ def test_nan_in_the_data_still_replays(fn: Callable[..., Any], dtype: type) -> N
     _compare(fn, lambda call: (np.roll(values, call),), replayed=True)
 
 
+def scale_selected(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Multiply the elements that a mask selects."""
+    x[y.real > -0.5] *= y[0, 0]
+    return x
+
+
 @pytest.mark.parametrize("fn", [
     lambda x, y: np.square(x), lambda x, y: x * y, lambda x, y: x / y, lambda x, y: x * y[0], lambda x, y: y[:, :1] * x,
     lambda x, y: x[::-1] * y, lambda x, y: x[:, ::2] * y[:, 1::2] if x.shape[1] % 2 == 0 else x + y,
-    lambda x, y: np.abs(x), lambda x, y: np.exp(x)],
-    ids=["square", "multiply", "divide", "row", "column", "reversed", "steps", "abs", "exp"])
+    lambda x, y: np.abs(x), lambda x, y: np.exp(x), scale_selected],
+    ids=["square", "multiply", "divide", "row", "column", "reversed", "steps", "abs", "exp", "selected"])
 @pytest.mark.parametrize("order", ["CC", "FF", "CF"])
 @pytest.mark.parametrize("shape", [(4, 5), (3, 17), (6, 4)])
 def test_elements_are_divided_into_runs_as_numpy_does(

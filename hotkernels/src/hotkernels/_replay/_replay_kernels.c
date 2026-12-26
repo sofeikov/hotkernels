@@ -2299,30 +2299,20 @@ replay_exec_mask_set_scalar(const BufSpec *mask, BufSpec *dst, const void *scala
     }
 }
 
-void
-replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
-                              PyUFuncGenericFunction fn, void *data, int dst_type)
+/* Copy the elements that a mask selects to a packed array, in C order, or back from it.
+ *
+ *   mst     strides of the mask along the axes of `dst`
+ *   packed  the packed array
+ *   back    0 to pack, 1 to unpack
+ *
+ * Returns the number of elements selected. */
+static npy_intp
+mask_copy_packed(const BufSpec *mask, BufSpec *dst, const npy_intp *mst, char *packed, npy_intp es, int back)
 {
-    if (dst->nelems <= 0) return;
-    const char *mp = (const char *)mask->base_ptr;
-    char *dp = (char *)dst->base_ptr;
-    npy_intp es = (npy_intp)dtype_itemsize(dst_type);
-    npy_intp one = 1;
-    npy_intp steps[3] = {es, 0, es};
     int nd = dst->ndim;
-    if (nd == 0) {
-        if (*(const npy_bool *)mp) {
-            char *args[3] = {dp, (char *)scalar_bytes, dp};
-            fn(args, &one, steps, data);
-        }
-        return;
-    }
-    if (nd > MAX_DIMS) return;
-    npy_intp mst[MAX_DIMS] = {0};
-    mask_leading_strides(mask, dst, mst);
-    npy_intp inner = dst->dims[nd - 1];
-    npy_intp m_in = mst[nd - 1], d_in = dst->strides[nd - 1];
-    npy_intp outer = 1;
+    npy_intp inner = nd > 0 ? dst->dims[nd - 1] : 1;
+    npy_intp m_in = nd > 0 ? mst[nd - 1] : 0, d_in = nd > 0 ? dst->strides[nd - 1] : 0;
+    npy_intp outer = 1, count = 0;
     for (int d = 0; d < nd - 1; d++) outer *= dst->dims[d];
     for (npy_intp oi = 0; oi < outer; oi++) {
         npy_intp rem = oi, moff = 0, doff = 0;
@@ -2332,16 +2322,41 @@ replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *sca
             moff += coord * mst[d];
             doff += coord * dst->strides[d];
         }
-        const char *mr = mp + moff;
-        char *dr = dp + doff;
+        const char *mr = (const char *)mask->base_ptr + moff;
+        char *dr = (char *)dst->base_ptr + doff;
         for (npy_intp j = 0; j < inner; j++) {
             if (*(const npy_bool *)(mr + j * m_in)) {
-                char *elem = dr + j * d_in;
-                char *args[3] = {elem, (char *)scalar_bytes, elem};
-                fn(args, &one, steps, data);
+                char *elem = dr + j * d_in, *slot = packed + count++ * es;
+                memcpy(back ? elem : slot, back ? slot : elem, (size_t)es);
             }
         }
     }
+    return count;
+}
+
+/* Compute `dst[mask] = fn(dst[mask], scalar)` as NumPy does, on a packed copy of the selection. A loop may
+ * round differently in its vector part and in the elements left over, so the elements must not be computed
+ * one at a time. Returns 1, or 0 if there is no memory. */
+int
+replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
+                              PyUFuncGenericFunction fn, void *data, int dst_type)
+{
+    if (dst->nelems <= 0) return 1;
+    if (dst->ndim > MAX_DIMS) return 0;
+    npy_intp es = (npy_intp)dtype_itemsize(dst_type);
+    char *packed = (char *)malloc((size_t)dst->nelems * (size_t)es);
+    if (packed == NULL) return 0;
+    npy_intp mst[MAX_DIMS] = {0};
+    mask_leading_strides(mask, dst, mst);
+    npy_intp count = mask_copy_packed(mask, dst, mst, packed, es, 0);
+    if (count > 0) {
+        char *args[3] = {packed, (char *)scalar_bytes, packed};
+        npy_intp steps[3] = {es, 0, es};
+        fn(args, &count, steps, data);
+        mask_copy_packed(mask, dst, mst, packed, es, 1);
+    }
+    free(packed);
+    return 1;
 }
 
 int

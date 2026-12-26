@@ -1756,7 +1756,9 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
                 void *data = op->ufunc->data ? op->ufunc->data[op->ufunc_type_idx] : NULL;
                 if (!scalar_to_bytes(sv, op->in_typenums[1], sbuf)) goto runtime_fallback;
-                replay_exec_mask_ufunc_scalar(&t->bufs[op->in_bufs[0]], db, sbuf, fn, data, db->typenum);
+                if (!replay_exec_mask_ufunc_scalar(&t->bufs[op->in_bufs[0]], db, sbuf, fn, data, db->typenum)) {
+                    goto runtime_fallback;
+                }
             } else {
                 if (!scalar_to_bytes(sv, db->typenum, sbuf)) goto runtime_fallback;
                 replay_exec_mask_set_scalar(&t->bufs[op->in_bufs[0]], db, sbuf, dtype_itemsize(db->typenum));

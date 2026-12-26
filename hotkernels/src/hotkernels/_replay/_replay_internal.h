@@ -1601,7 +1601,7 @@ void replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSp
                              int t0, int t1, int t2, int tout);
 void replay_exec_fill_view(BufSpec *dst, const void *scalar_bytes, int itemsize);
 void replay_exec_mask_set_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes, int itemsize);
-void replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
+int replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
                                    PyUFuncGenericFunction fn, void *data, int dst_type);
 int replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int axis);
 int replay_exec_gather_2d(const BufSpec *src, const BufSpec *row_idx, const BufSpec *col_idx, BufSpec *out);
