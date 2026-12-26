@@ -702,7 +702,10 @@ static void elide_calibrate(PyObject *numpy) {
     // fast paths, direct ufunc calls) through two distinct code objects at two
     // different call depths (both cold and warmed past PEP 659 specialization)
     // so both cold and hot PCs are captured and every jump offset is verified
-    // independently across stack depths.
+    // independently across stack depths. The two additions of a number stand
+    // outside the sweep: in some builds (Ubuntu's CPython 3.14) an array plus a
+    // number is called from another place than an array plus an array, and a
+    // site that jumps over a NumPy frame counts once it was seen twice.
     static const char probe_code[] =
         "def _make_sweep():\n"
         "    def _sweep(a, b, m):\n"
@@ -718,7 +721,8 @@ static void elide_calibrate(PyObject *numpy) {
         "    if d > 0:\n"
         "        return _deep(fn, a, b, m, d - 1)\n"
         "    fn(a, b, m)\n"
-        "_a + _b\n"
+        "_a + 1.0\n"
+        "_a + 2.0\n"
         "_make_sweep()(_a, _b, _m)\n"
         "_deep(_make_sweep(), _a, _b, _m, 5)\n";
 

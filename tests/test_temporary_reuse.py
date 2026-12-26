@@ -138,7 +138,11 @@ def test_weak_cache_keeps_its_values(installed: None) -> None:
 
 
 def test_temporary_is_still_reused(installed: None) -> None:
-    """A temporary with no weak reference is overwritten, which is what makes chained operators fast."""
+    """A temporary with no weak reference is overwritten, which is what makes chained operators fast.
+
+    The operation is an array plus a number: Ubuntu's CPython calls NumPy for
+    that from a place of its own, which the calibration has to learn too.
+    """
     addresses: list[int] = []
 
     def fresh() -> np.ndarray:
@@ -147,7 +151,7 @@ def test_temporary_is_still_reused(installed: None) -> None:
         addresses.append(array.ctypes.data)
         return array
 
-    result = fresh() * 0.5
+    result = fresh() + 1.0
     assert result.ctypes.data == addresses[0]
 
 
