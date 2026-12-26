@@ -57,7 +57,8 @@ hotkernels.install(replay=True)
 def step(x, y):
     return (x * y + x) - y
 
-# Warmed loops trace once, lower to C/fused kernels, and replay bit-identically.
+# From the third call on, step() runs in C, with NumPy's bits. A function that a recording cannot
+# hold (it prints, appends to a list, catches exceptions, ...) runs as plain Python and NumPy.
 ```
 
 ```python
@@ -75,7 +76,7 @@ hotkernels.fuse.disable()
 
 - **Run unmodified scripts or test suites:** `python -m hotkernels script.py` (or `-m pytest`, `--replay`, `--threads 4`, `--report`, `--profile usage.json`).
 - **Opt-in multi-core execution:** `hotkernels.install(threads=4)` (or `threads=0` / `HOTKERNELS_THREADS=auto`, capped at 4 and by BLAS/OpenMP thread env vars) runs large compute-bound eager calls across a shared persistent POSIX worker pool with bit-identical results and FP exception flags. Default `threads=1` has zero pool overhead.
-- **Opt-in PEP 523 replay:** `hotkernels.install(replay=True)` enables trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is active) for unmodified NumPy loops on CPython 3.12–3.14 GIL builds (clean no-op on 3.11 and unsupported platforms).
+- **Opt-in PEP 523 replay:** `hotkernels.install(replay=True)` enables trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is active) for unmodified NumPy loops on CPython 3.12–3.14 GIL builds (clean no-op on 3.11 and unsupported platforms). It replays a function only when everything the function does is known to repeat exactly, and runs every other function as plain NumPy: see [What replay takes](https://sofeikov.github.io/hotkernels/start/#what-replay-takes).
 - **Opt-in inexact kernels:** `hotkernels.install(inexact=True)` adds 30 within-tolerance kernels (float32/float64 `np.cumsum`, clean-room float64 `arctan2`/`cos`/`sin`/`exp`/`cbrt`/`tanh`/`log`/`log1p`/`tan`/`hypot`/`power` and float32 `cos`/`sin`/`exp`/`log`/`tanh`/`arctan2` within 1 ULP, clean-room `scipy.special.erf`/`erfc`/`expit` on float64 and float32 when `scipy.special` is imported, and power-of-two/smooth `np.fft.fft`/`ifft`/`rfft`/`irfft`), and unlocks 25 L1-tiled inexact math steps in `_fused` so fused expressions keep transcendental calls in L1 cache.
 - **Scoped activation:** `with hotkernels.enabled():` installs kernels for one block and restores the prior state on exit.
 - **Portable everywhere:** Prebuilt wheels target macOS Apple Silicon (ARM64) and Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI1/2, LZCNT, MOVBE, POPCNT). On older CPUs or other platforms, `install()` is a safe no-op and `report()` explains why.

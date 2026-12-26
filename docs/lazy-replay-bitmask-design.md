@@ -69,7 +69,7 @@ Elementwise `OP_UFUNC_UNARY`, `OP_UFUNC_BINARY`, and `OP_REDUCE` also gain dynam
 ### Counted-loop capture for dynamic-length compaction
 
 1. **Peeling iteration 0:** Iteration 0 maps static initial buffers (`capacity = xn * yn`) to dynamic-length buffers (`len_dyn_idx >= 0`). Iteration 1 records the steady-state dynamic-to-dynamic loop body, pairing carried locals as 2-cycle ping-pong rotations (`canon <-> next`) plus `OP_COPY_DYN` for carried active lengths.
-2. **Sound early-exit capture (`if not len(Z): break`):** During tracing, `len` is shadowed (when not already in `f_globals`) to return `_TracedLen` for dynamic-length `TracedArray`s. `_TracedLen.__bool__` inspects the caller bytecode at `f_lasti` and emits `OP_LOOP_BREAK_IF_ZERO` only when the false branch jumps directly to the enclosing `FOR_ITER` loop's exit (`END_FOR` or the instruction after it, with only `POP_TOP` cleanup). Any other branch (such as `return`) or a zero length during tracing fails loop capture cleanly.
+2. **Sound early-exit capture (`if not len(Z): break`):** During tracing, the traced call's private namespace holds a `len` that returns `_TracedLen` for dynamic-length `TracedArray`s. `_TracedLen.__bool__` inspects the caller bytecode at `f_lasti` and emits `OP_LOOP_BREAK_IF_ZERO` only when the false branch jumps directly to the enclosing `FOR_ITER` loop's exit (`END_FOR` or the instruction after it, with only `POP_TOP` cleanup). Any other branch (such as `return`) or a zero length during tracing fails loop capture cleanly.
 3. **Same-mask length sharing:** Bool `TracedArray` caches `(mutation_epoch, len_dyn_idx)` so consecutive `Xi[I]`, `Yi[I]`, `Z[I]`, and `C[I]` on the same unmodified mask share one dynamic length slot.
 
 ### Bit-exactness and transactional safety
@@ -86,7 +86,7 @@ Elementwise `OP_UFUNC_UNARY`, `OP_UFUNC_BINARY`, and `OP_REDUCE` also gain dynam
 - **Pairwise sum split alignment:** NumPy's `pairwise_sum_DOUBLE` and `pairwise_sum_FLOAT` split at `m = n / 2; m -= m % 8;`. Updating all four `numpy_pairwise_sum*` helpers in `_replay_kernels.c` to match made `azimint_naive` bin means bit-exact.
 - **Quiet NaN comparisons on ARM64:** In `_bitmask.c`, scalar float helpers (`cmp_f64`, `cmp_f32`) switched to `isgreater`/`isgreaterequal`/`isless`/`islessequal`, and ARM64 NEON float compare paths save and restore `FE_INVALID` when previously clear so quiet NaNs never trigger spurious replay `fp_fallbacks` (matching NumPy).
 - **Zero-element contiguity:** `buf_is_c_contiguous` in `_replay_internal.h` returns `1` for `nelems == 0` so empty NumPy arrays carrying stride `0` are accepted by `OP_BM_PACK` and other bitmask ops.
-- **Dynamic `min`/`max` reductions:** `replay_exec_reduce_dyn_all` in `_replay_kernels.c` now routes `NPY_DOUBLE` `RED_MAX` and `RED_MIN` (for `L > 0`) to `replay_exec_reduce_last`, matching the `NPY_FLOAT` fast path.
+- **Dynamic `min`/`max` reductions:** `replay_exec_reduce_dyn_all` in `_replay_kernels.c` gives `RED_MAX` and `RED_MIN` to NumPy's own loop, on which the sign of a zero depends ([replay-safety-design.md](replay-safety-design.md)).
 - **Loop peeling and scatter probe:** `finish_peel_record` in `replay_tracer.py` filters out loop-local temporaries not read in `body_read_roots` (such as `I` in `mandelbrot2`). `TracedArray.__setitem__` skips its `__getitem__` view probe for paired 2D integer scatter (`is_paired_scatter2d`), eliminating discarded static `OP_GATHER_2D` allocations.
 - **Masked augmented assignment and `len(z)` writes:** `_masked_inplace_writeback` refreshes `self._mask_slice` with the updated `mutation_epoch` so the trailing `a[m] = tmp` emitted by Python for `a[m] += s` does not overwrite `a` with the pre-op compressed copy. `_dyn_int_to_scalar`, `_dynamic_set`, and `_static_write` now convert `_TracedLen` via `OP_DYN_TO_SCALAR` instead of baking in a constant.
 - **CPython 3.13 threaded `break` and `np.zeros`:** `_is_break_if_zero_site` also accepts a `break` block threaded directly to an identical post-`END_FOR` return sequence (without matching distinct early `return` statements). `np.zeros(shape, dtype)` accepts positional `dtype`.
@@ -113,5 +113,7 @@ Seven-program regression check (same session, all 7 programs in one run):
 | `hdiff` | 124.96 | 127.94 | 61.49 | 45.95 | 2.78x | 2.72x | 1.34x | 0 | 0 | yes |
 | `azimint_naive` | 233.77 | 108.67 | 105.49 | 34.72 | 3.13x | 6.73x | 3.04x | 5 | 15 | yes |
 | `mandelbrot2` | 292.41 | 271.23 | 268.60 | 169.83 | 1.60x | 1.72x | 1.58x | 5 | 42 | yes |
+
+The program assigns to `.shape`, of which NumPy warns from version 2.5 on. A call that warns is not replayed ([replay-safety-design.md](replay-safety-design.md)), so the vendored program runs as plain NumPy on such a version, and its rows above describe the same program with `reshape`.
 
 `mandelbrot2` collapses from 449 unrolled ops (28.4 MB scratch) to 42 rolled ops (5.1 MB scratch) with `OP_MGRID_2D`, `OP_LOOP_BREAK_IF_ZERO`, `OP_BM_CMP_SCALAR`, `OP_BM_SCATTER_2D`, `OP_BM_NOT`, in-place `OP_BM_COMPRESS`, and `OP_COPY_DYN`.

@@ -357,7 +357,7 @@ def test_replay_outer_loop_ops_and_guards() -> None:
     den_bad = den_ok.copy()
     den_bad[3, 7] = 0.0
 
-    ref_3_2 = rotating_nested(p, 3, 2)
+    ref_3_3 = rotating_nested(p, 3, 3)
     ref_0_2 = rotating_nested(p, 0, 2)
     ref_1_3 = rotating_nested(p, 1, 3)
 
@@ -366,15 +366,15 @@ def test_replay_outer_loop_ops_and_guards() -> None:
         replay.clear()
         replay.enable(warmup=1)
         try:
-            # 1. Dynamic outer/inner trip counts reuse a single compiled tape.
-            got_3_2 = rotating_nested(p, 3, 2)
+            # 1. Trip counts from one up to the recorded ones reuse a tape. A call without an iteration gets its own.
+            got_3_3 = rotating_nested(p, 3, 3)
             got_0_2 = rotating_nested(p, 0, 2)
             got_1_3 = rotating_nested(p, 1, 3)
-            assert _same_bits(got_3_2, ref_3_2)
+            assert _same_bits(got_3_3, ref_3_3)
             assert _same_bits(got_0_2, ref_0_2)
             assert _same_bits(got_1_3, ref_1_3)
             st = replay.stats()
-            assert st["tapes_compiled"] == 1 and st["hits"] == 2
+            assert st["tapes_compiled"] == 2 and st["hits"] == 1
 
             # 2. Mutating a read-only input aborts replay cleanly without partial writes.
             u_ro = p.copy()

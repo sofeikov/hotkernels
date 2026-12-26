@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from hotkernels.lazy import graph
 from prototypes.lazy import fuse, get_lazy, replay
 
 pytestmark = pytest.mark.skipif(
@@ -497,10 +498,13 @@ def test_weakref_collection_refcounts_and_lru_eviction() -> None:
     fuse.enable(install=False)
     replay.enable(warmup=1)
     try:
-        _assert_bit_exact(fn(lazy_np, x), np.exp(x * 2.0 + 0.5))
+        # The recording call returns what the plain call returns, which is lazy here.
+        _assert_bit_exact(np.asarray(fn(lazy_np, x)), np.exp(x * 2.0 + 0.5))
         assert replay.stats()["code_cache_entries"] == 1
     finally:
         fuse.disable()
+    # The lazy layer remembers the lines that made pending arrays, with their code, whether or not replay runs.
+    graph._origins.clear()
 
     # Drop all user references BEFORE calling replay.clear().
     del fn, scope, token, lazy_np

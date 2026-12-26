@@ -1,6 +1,6 @@
 # Zero-friction straight-line tape replay via CPython frame interception (PEP 523)
 
-This design answers [issue 511](https://github.com/sofeikov/hotkernels/issues/511), following up on [docs/lazy-replay-design.md](lazy-replay-design.md) and [issue 405](https://github.com/sofeikov/hotkernels/issues/405), and its CPython 3.13 and 3.14 port answers [issue 528](https://github.com/sofeikov/hotkernels/issues/528). Nothing here is in the shipped `hotkernels` package; it lives in `prototypes/lazy/`. It targets **CPython 3.12, 3.13 and 3.14 GIL builds** (via PEP 523 [[1]](#ref-1)) and **NumPy 2.x** (the original measurements were taken on CPython 3.12.7 / NumPy 2.5.5, Apple M1 Pro). Free-threaded (`Py_GIL_DISABLED`) builds and other CPython versions are a clean no-op.
+This design answers [issue 511](https://github.com/sofeikov/hotkernels/issues/511), following up on [docs/lazy-replay-design.md](lazy-replay-design.md) and [issue 405](https://github.com/sofeikov/hotkernels/issues/405), and its CPython 3.13 and 3.14 port answers [issue 528](https://github.com/sofeikov/hotkernels/issues/528). The package ships it as `hotkernels.replay`, turned on by `hotkernels.install(replay=True)`. Which functions it may replay is in [replay-safety-design.md](replay-safety-design.md). It targets **CPython 3.12, 3.13 and 3.14 GIL builds** (via PEP 523 [[1]](#ref-1)) and **NumPy 2.x** (the original measurements were taken on CPython 3.12.7 / NumPy 2.5.5, Apple M1 Pro). Free-threaded (`Py_GIL_DISABLED`) builds and other CPython versions are a clean no-op.
 
 ## Problem and motivation
 
@@ -25,7 +25,7 @@ In both programs, the hot function executes a **fixed straight-line sequence of 
 The MVP consists of three small components in `prototypes/lazy/`:
 
 1. **`_replay.c`** (built by **`build_replay.py`**): the CPython 3.12–3.14 PEP 523 frame evaluation hook (`_PyInterpreterState_SetEvalFrameFunc` [[1]](#ref-1)) behind a per-version frame shim, per-code-object cache (`PyUnstable_Code_GetExtra`), `PyDict_Watch` global/builtin/dict version watchers, fast guard checker, and flat C instruction-tape VM with pre-allocated scratch buffers.
-2. **`replay.py`**: the dual-execution tracer (`TracedArray`, `_TracedFloat`, `_TracedInt`), static side-effect checker (`dis.get_instructions` run once at trace time), tape optimizer (dead-buffer reuse, AOT fused kernel matching), and public API (`enable()`, `disable()`, `stats()`, `clear()`).
+2. **`replay.py`**: the dual-execution tracer (`TracedArray`, `_TracedFloat`, `_TracedInt`), static check of the bytecode (once for each code object), tape optimizer (dead-buffer reuse, AOT fused kernel matching), and public API (`enable()`, `disable()`, `stats()`, `clear()`).
 3. **`_fused.c` capsule export** (small addition): exports a `PyCapsule` table of the existing AOT fused kernel C function pointers (`fuse_sum_squares_f64`, `fuse_add_scaled_f64`, `fuse_max_s_v_f64`, `fuse_sum3_f64`, etc.) so `_replay.c` invokes them directly without Python overhead.
 
 ```
@@ -33,17 +33,17 @@ Python calls f(args...)
   │
   ▼
 replay_eval_frame (PEP 523 hook in _replay.c)
-  ├─ throwflag / debugger / profiler / generator / in_trace? ──► _PyEval_EvalFrameDefault
+  ├─ throwflag / debugger / profiler / generator / this thread is recording? ──► _PyEval_EvalFrameDefault
   ├─ code extra == REJECTED_SENTINEL? ─────────────────────────► _PyEval_EvalFrameDefault (~5 ns)
   ├─ code extra == NULL? ──► quick filter + allocate CodeEntry, calls = 1 ──► default
   ├─ calls < WARMUP_CALLS (2)? ──► calls++ ──► default
   ├─ tapes exist?
-  │    └─ check guards (globals_ver, builtins_ver, arg shapes/dtypes/strides, list len, errstate)
+  │    └─ check guards (globals and builtins that the function uses, arg shapes/dtypes/strides, list len, errstate)
   │         ├─ HIT  ──► run C tape on pre-allocated scratch buffers
   │         │             ├─ FP flag raised & active in errstate? ──► discard & fallback to default!
   │         │             └─ clean ──► box outputs, clear+pop frame, return result
   │         └─ MISS ──► if n_tapes < MAX_TAPES (4), trace new specialization; else default
-  └─ calls == WARMUP_CALLS ──► run Python dual-execution tracer once, compile C tape, return real result
+  └─ calls == WARMUP_CALLS ──► run Python dual-execution tracer once on copies, compile C tape, then make the ordinary call
 ```
 
 ## Key design decisions
@@ -80,16 +80,18 @@ The shim supplies four operations used by the hook:
 
 ### 3. Dual-execution tracing (no bytecode interpreter)
 
+Which functions may be traced, and why the traced call has no effect that anyone can see, is in [replay-safety-design.md](replay-safety-design.md). In short:
+
 When a function reaches `WARMUP_CALLS` (default 2, so one-shot functions like `run()` are never traced):
 
-1. **Static purity check (once per `PyCodeObject`):** using stdlib `dis.get_instructions(code)` (and recursively for any pure Python helpers called during tracing, like `forward` inside `loss_and_gradients`), reject if the bytecode contains `STORE_GLOBAL`, `DELETE_GLOBAL`, `STORE_DEREF`, `DELETE_DEREF`, `YIELD_VALUE`, `YIELD_FROM`, `IMPORT_NAME`, or `LOAD_BUILD_CLASS`.
+1. **Static check (once per `PyCodeObject`):** using stdlib `dis.get_instructions(code)` (and again for each Python helper called during tracing, like `forward` inside `loss_and_gradients`), refuse code that can have an effect outside the call: it stores a global or a closure variable, sets an attribute other than `shape`, imports, defines a class, catches an exception or opens a `with` block, among others. The hot function itself may not be a generator; a helper may.
 2. **Input wrapping:** inspect `frame->localsplus[0..co_argcount-1]` and global `ndarray`s named in `code->co_names`:
-   - `np.ndarray` (float64 or int64, C-contiguous or simple 2D view) → copied into a private layout-preserving shadow and wrapped in `TracedArray(shadow, buf_id)`; a successful trace commits only mutated shadows back to the caller's array (#543).
-   - `dict` of arrays (e.g., `params` in `perceptron`) → shallow-copied dict with traced shadow leaves; original dict is watched via `PyDict_Watch` so unchanged dict objects validate in O(1).
+   - `np.ndarray` (float64 or int64, C-contiguous or simple 2D view) → copied into a private layout-preserving shadow and wrapped in `TracedArray(shadow, buf_id)`. Nothing is copied back.
+   - `dict` of arrays (e.g., `params` in `perceptron`) → a dictionary that can be read and not written, with traced shadow leaves; original dict is watched via `PyDict_Watch` so unchanged dict objects validate in O(1).
    - A NumPy module or `LazyNumPy` argument is guarded by exact identity (`IN_MODULE`) and replaced by the tracing proxy; an `np.float64` argument is guarded by exact value and type (`IN_NP_FLOAT64`).
-   - `list[int]` (e.g., `inputs`, `targets` in `char_rnn`) → list of `_TracedInt(val, arg_idx, pos)` (a `int` subclass) so fixed-length loops unroll naturally while dynamic element indices become symbolic tape operands rather than baked constants.
-   - `f_globals` NumPy binding (whether plain `numpy` or `LazyNumPy`) → temporarily bound to a tracing `TracedNumPy` proxy for the single tracing call, restored in `finally`.
-3. **Dual execution:** every NumPy operation runs eagerly on the real `np.ndarray`s (producing the exact real result for the tracing call itself) **and** appends one IR op to the trace list. Helper functions like `forward(params, x)` inline automatically because Python executes them directly while `in_trace` is set!
+   - `list[int]` (e.g., `inputs`, `targets` in `char_rnn`) → list of `_TracedInt(val, arg_idx, pos)` (a recording object, and not an `int` subclass, since C code would read the number inside one) so fixed-length loops unroll naturally while dynamic element indices become symbolic tape operands rather than baked constants.
+   - `f_globals` NumPy binding (whether plain `numpy` or `LazyNumPy`) → a tracing `TracedNumPy` proxy in a namespace built for the single traced call. The module's own dictionary is never written.
+3. **Dual execution:** every NumPy operation runs eagerly on the private copies **and** appends one IR op to the trace list. Helper functions like `forward(params, x)` inline automatically because Python executes them directly while `in_trace` is set!
 4. **Automatic soundness aborts:** tracing aborts and marks the code object `REJECTED` if:
    - `__bool__`, `__int__`, or `__index__` is called on any **computed** `TracedArray` (data-dependent control flow).
    - An in-place write cannot be staged exactly: a non-contiguous or read-only input root, aliasing between different input roots, an overlapping in-place operand view inside one root (`a[1:] += a[:-1]`), a transposed shared-buffer write, or an unsupported in-place indexed pattern. Writes to contiguous caller/global roots and static strided/offset views are allowed since #543: they execute on private shadows and commit only after a clean replay (see [lazy-loop-design.md](lazy-loop-design.md#phase-2-transactional-writes-and-writable-views-543)).
@@ -230,11 +232,11 @@ On CPython 3.13 `perceptron` drops from 37.23 ms under `install()` to **27.65 ms
 
 1. **Per-key global guard re-validation is essential for script-level loops.** In `min-char-rnn.py`, top-level loop variables (`n`, `p`, `smooth_loss`, `inputs`, `targets`) live in the same `f_globals` dict as `lossFun`. Guarding only on the whole-dict `PyDict_Watch` version invalidated the tape on every single iteration (0 hits). Adding a slow-path re-check of only the specific keys referenced by the tape (advancing `globals_ver` when all referenced bindings still match) brought `char_rnn` from 0 hits to 100% hit rate while keeping the untouched-dict fast path at 1 integer comparison.
 2. **Branchless NEON for `OP_MASK_ZERO_LE` mattered by 5.4 ms.** A naïve `if (cond[j] <= thr) dst[j] = rep;` in `dhidden[hidden <= 0] = 0` suffered ~760,000 branch mispredictions across real mini-batches (+5.41 ms on Apple M1 Pro, completely erasing the replay win on real data while staying hidden on repeated identical batches!). A branchless `restrict` helper compiles to NEON `fcmge` + `bsl` and eliminates the stall; on quiet NaNs, ARM64 NEON's signaling `fcmge` sets `FPSR.IOC`, which our hardware FP check catches transactionally and falls back cleanly to NumPy.
-3. **Trace aborts must release `in_trace` before running the fallback call.** When an outer driver function like `mlp_train.run` hits `_TraceAbort` (e.g., on `np.random.default_rng`), running `func(*args)` inside Python while C's `in_trace == 1` suppressed replay for all nested calls (`loss_and_gradients`) for the entire epoch. Returning a `TRACE_ABORTED` sentinel so C clears `in_trace = 0` before invoking `func(*args)` eliminated that penalty.
+3. **A recording must end before the fallback call runs.** When an outer driver function like `mlp_train.run` hits `_TraceAbort` (e.g., on `np.random.default_rng`), running `func(*args)` inside Python while the hook still took the thread for a recording one suppressed replay for all nested calls (`loss_and_gradients`) for the entire epoch. Returning a `TRACE_ABORTED` sentinel so that the hook ends the recording before it makes the ordinary call eliminated that penalty.
 4. **CPython 3.12 `code->_co_instrumentation_version` persists after `sys.settrace(None)`.** Checking `code->_co_instrumentation_version != 0` permanently disabled replay after any tracer/debugger attached and detached once in the process. Checking `tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL || tstate->tracing != 0` preserves full debugger/profiler coexistence while resuming replay immediately after detach; the 3.13/3.14 port extends the check to live PEP 669 monitoring tables (finding 10).
 5. **Dynamic negative indices cannot be pre-normalized per list slot.** The same `list[int]` element can index arrays of different leading dimensions inside one function (`x` of length 8 and `p` of length 16). Storing the raw signed integer and normalizing against each op's own `op->n` keeps negative indices and out-of-bounds checks 100% exact.
 6. **`fuse_sum3_f64` operand order.** `fuse_sum3_f64(a, b, c)` computes `a + (b + c)`, so `(a + b) + c` must pass `(c, a, b)` to stay bit-identical to NumPy.
-7. **`float(traced_scalar)` subclass stripping.** CPython's `float(...)` coerces a `float` subclass returned by `__float__` back to plain `float`; shadowing `float` in `f_globals` during the single tracing call (after capturing `global_guards`, restored in `finally`) preserves `_TracedFloat` cleanly for the return template.
+7. **`float(traced_scalar)` would lose the recording object.** CPython's `float(...)` returns a plain `float` whatever `__float__` gives it. The private namespace of the traced call therefore holds a `float` that returns the recording object, and the return template keeps it.
 8. **The 3.13/3.14 frame cleanup routines are not exported.** `_PyFrame_ClearLocals`, `_PyFrame_ClearExceptCode`, `_PyEval_FrameClearAndPop` and `_PyThreadState_PopFrame` are internal-only, so the fast pop replicates each version's cleanup. On 3.14 the saved `stackpointer` is authoritative and every `localsplus` stackref up to it must be closed with `PyStackRef_XCLOSE`; default arguments are already filled into those slots by `initialize_locals`, so clearing only `co_nlocalsplus` slots or using raw `Py_DECREF` on tagged refs leaks one reference per replay. The default-argument test runs 5,000 replays and checks `sys.getrefcount` is unchanged on all three versions.
 9. **`f_executable` is not always a code object.** CPython 3.13 stores the executable in `f_executable` (with `Py_None` in trampoline/entry frames), and 3.14 stores it as a `_PyStackRef` that can be null, tagged-int, or non-code. `_PyFrame_GetCode` asserts `PyCode_Check`; the shim checks first and falls back to `_PyEval_EvalFrameDefault` instead of passing a non-code pointer to `PyUnstable_Code_GetExtra`. On 3.14 scalar-integer guards decode tagged integers with `PyStackRef_UntagInt`, and `frame_get_func_new_ref` uses `PyStackRef_AsPyObjectNew`.
 10. **Active PEP 669 monitoring has to be read live.** Checking only `c_tracefunc`/`c_profilefunc`/`tracing` left `sys.monitoring` callbacks bypassed when a compiled tape short-circuited the frame. Reading the live `interp->monitors.tools` and `code->_co_monitoring->local_monitors.tools` bytes on every intercepted frame makes global `PY_START`/`CALL` and per-code `LINE` events fire while attached, and clears the fallback immediately when events are cleared; tests cover all three on 3.12, 3.13 and 3.14.
@@ -316,7 +318,7 @@ The previous section covered `float32`, `complex128`, `bool`, and static slice v
 - **Boolean masks:**
   - `_TracedMask` (used for the `OP_MASK_ZERO_LE` fast path on contiguous `float64` `dhidden[hidden <= 0] = 0`) now materializes on demand via `_TracedMask._materialize()` when combined with `&`, `|`, `^`, `~`, or `np.where`.
   - `a[mask]` returns a `_TracedMaskedSlice` proxy that supports `a[mask] = scalar` (`OP_MASK_SET_SCALAR`, accepting `mask.ndim <= a.ndim` matching leading dimensions), `a[mask] = b[mask]` (`OP_WHERE`), and `a[mask] += s` / `-=` / `*=` / `/=` (`OP_MASK_UFUNC_SCALAR`). `OP_MASK_UFUNC_SCALAR` invokes NumPy's typed ufunc loop only on `True` elements so masked-out elements never raise spurious floating-point warnings or exceptions.
-  - Variable-length boolean mask extraction (`y = a[mask]`), `np.where(cond)` (1-arg), `np.nonzero`, and `np.argwhere` remain unsupported and abort tracing because their output shape is data-dependent.
+  - `np.where(cond)` with one argument and `np.argwhere` abort tracing. `y = a[mask]` and `np.nonzero` are recorded with a length that depends on the data ([lazy-replay-bitmask-design.md](lazy-replay-bitmask-design.md)).
 - **Integer-array indexing:**
   - 1-axis gather (`a[idx]`, `a[:, idx]`, `np.take(a, idx, axis=...)`) records `OP_TAKE_AXIS` for `int32` and `int64` N-D index arrays over strided sources.
   - 2-axis paired gather (`a[i_arr, j_arr]`, `a[np.arange(n), idx]`) records `OP_GATHER_2D` across all supported dtypes (preserving the `OP_GATHER_2D_ARANGE` fast path for contiguous `float64`).
@@ -345,7 +347,7 @@ The previous section covered `float32`, `complex128`, `bool`, and static slice v
 ### What changed in the building
 
 - **Volatile FP sinks for software binary16 casts:** `replay_fp_raise_invalid()`, `replay_fp_raise_overflow()`, and `replay_fp_raise_underflow()` store to a `volatile double` sink so `-O3` compilers never optimize away hardware `FPSR`/`MXCSR` flags during inline `float64`/`float32` ↔ `float16` conversions.
-- **Zero-op view tapes:** Functions that only slice or transpose an input array (`return x[::2]`, `return x.T`) pass the empty-op gate when `RET_VIEW` return nodes are present and compile as view-returning tapes; `_unwrap_value()` also reconstructs input-rooted views on trace fallback so ownership matches NumPy.
+- **Zero-op view tapes:** Functions that only slice or transpose an input array (`return x[::2]`, `return x.T`) pass the empty-op gate when `RET_VIEW` return nodes are present and compile as view-returning tapes.
 - **Raw `float64` scalar payloads in `loop_transforms.py`:** `_constant_double()` unpacks 8-byte IEEE-754 `bytes` payloads alongside numeric constants emitted by `_cast_scalar()`.
 - **Cross-platform fallback test dtype:** Because `np.longdouble` aliases `float64` on macOS ARM64, the cross-platform unsupported-dtype factory fallback test uses `np.timedelta64` alongside `float64`/`float32`/`int64`/`uint8`/`complex128`/`bool`.
 
@@ -410,13 +412,13 @@ For example, in `attention` at `--size large`, `block` runs four times in a chai
 - **Strictness and view rejection:** Strict `LazyArray`s (`node.strict` or `_seen[1]`) and lazy views (`_steps != ()`) are rejected during both tracing and C guard checking.
 - **Exclusive ownership for mutable `LazyArray` leaves:** A `LazyArray` leaf may be mutated in place (for example `seidel_2d` on a large concrete `LazyArray`) only when `graph.observer is None`, the underlying `ndarray` is writeable, `held.doubted` is False and `held.doubtful is None`, and no pending graph node or view holds another reference (`Py_REFCNT(held) == 2` and `Py_REFCNT(node) == 2` in C). If any consumer or view shares the cell, replay rejects and falls back to `lazy+fuse`, preserving pre-mutation values for pending reads.
 - **Identity and view returns:** `RET_INPUT_ARRAY` returns `in->cur_obj`, so returning a mutated `LazyArray` leaf preserves object identity (`res is a`). Returning a view of a `LazyArray` input remains aborted (`RET_VIEW`).
-- **Large-tensor kernel fast paths:** Profiling large `attention` (`256 × 1024`) showed two bottlenecks in generic C loops: `replay_exec_cast_gen` ran a per-element switch for every N-D contiguous cast, and `replay_exec_reduce_last` ran a single-lane scalar branch for `RED_MAX`/`RED_MIN`. We add N-D contiguous and inner-contiguous typed loops to `replay_exec_cast_gen` for common exact widening/narrowing pairs (`float32 <-> float64`, `int32/int64/bool -> float32/float64`, `float32/float64/complex64 -> complex128`), and a 4-lane fast path for finite non-zero `RED_MAX`/`RED_MIN` that delegates any row containing `NaN` or `0.0` to the exact scalar NaN/signed-zero handler.
+- **Large-tensor kernel fast paths:** Profiling large `attention` (`256 × 1024`) showed a bottleneck in a generic C loop: `replay_exec_cast_gen` ran a per-element switch for every N-D contiguous cast. We add N-D contiguous and inner-contiguous typed loops to `replay_exec_cast_gen` for common exact widening/narrowing pairs (`float32 <-> float64`, `int32/int64/bool -> float32/float64`, `float32/float64/complex64 -> complex128`). A maximum or a minimum is made by NumPy's own loop, because the sign of a zero and the NaN that is returned depend on how that loop is built ([replay-safety-design.md](replay-safety-design.md)).
 
 ### What changed in the building (issue 535)
 
 - **Immediate tape teardown on `replay.clear()`:** `CodeEntry` nodes are tracked on an intrusive `replay_live_entries` list so `replay.clear()` immediately frees every compiled tape and its `scratch_arena`, returning `stats()["scratch_bytes"]` to `0` instead of waiting for code re-entry or garbage collection.
 - **CPython 3.12–3.14 exclusive-ownership calibration:** CPython 3.14 uses borrowed stack references, so `_lazy_input_is_mutable()` calibrates `_UNSHARED_SLOT_RC` at import time (`sys.getrefcount` of an object held by one slot and one local) alongside the C `Py_REFCNT == 2` check on `_Cell` and `Node`.
-- **Zero-op and lazy-input post-trace fallback:** When post-trace compilation aborts with zero recorded ops or with `lazy_inputs`, `_trace_and_compile_attempt()` returns `TRACE_ABORTED` instead of `_unwrap_value()` so CPython re-runs the function with the caller's original `LazyArray` objects.
+- **Zero-op and lazy-input post-trace fallback:** The traced call's result is always thrown away, and the ordinary call runs with the caller's original `LazyArray` objects, whether or not a tape came out of the trace.
 - **Outer-loop convergence test thresholds:** `tests/test_lazy_loop_convergence.py` raises its large-vector and grid test sizes (`_OUTER_VEC = 270_000`, `_OUTER_GRID = (520, 520)`) to stay above the new `MAX_TAPE_ELEMS = 262_144` limit.
 
 ### Native benchmarks (issue 535)
@@ -464,20 +466,21 @@ Each cacheable tape is indexed by a canonical `CodeKey` serialized from the immu
 - Function identity strings (`co_name`, `co_qualname`).
 - Unspecialized bytecode bytes from `PyCode_GetCode(code)` (never `co_code_adaptive`, which mutates during adaptive specialization).
 - Name tuples (`co_names`, `PyCode_GetVarnames(code)`, `PyCode_GetCellvars(code)`, `PyCode_GetFreevars(code)`) and `co_exceptiontable`.
-- Type-tagged and bit-exact `co_consts`: `None`, `bool` (distinct from `int`), `int` (`int64` fast path or canonical decimal digits for big ints), `float` (64-bit IEEE-754 representation so `+0.0`, `-0.0`, and NaN payloads stay distinct), `complex` (128-bit representation), `str` (UTF-8 bytes), `bytes`, `Ellipsis`, recursive `tuple`, canonicalized `frozenset` (elements serialized and sorted lexicographically), and nested `PyCodeObject` up to depth 8. Any unknown constant object or key exceeding 256 KiB returns `NULL` and opts out of cross-code caching cleanly.
+- Type-tagged and bit-exact `co_consts`: `None`, `bool` (distinct from `int`), `int` (`int64` fast path or canonical decimal digits for big ints), `float` (64-bit IEEE-754 representation so `+0.0` and `-0.0` stay distinct; a NaN opts out, since `x in (nan,)` depends on the object), `complex` (128-bit representation), `str` (UTF-8 bytes), `bytes`, `Ellipsis`, recursive `tuple`, `frozenset` (elements serialized in the order of iteration, which a `for` over the set shows), and nested `PyCodeObject` up to depth 8. Any unknown constant object or key exceeding 256 KiB returns `NULL` and opts out of cross-code caching cleanly.
 
 `CodeKey` omits `co_filename`, `co_firstlineno`, and `co_linetable` because warnings, exceptions, and tracebacks fall back to the live Python frame (`_PyEval_EvalFrameDefault`). Lookup compares both a 64-bit FNV-1a hash and full byte equality (`memcmp`), so hash collisions never alias distinct code objects.
 
-### Four-kind `GlobalGuard` and atomic `f_globals` rebinding
+### Five-kind `GlobalGuard` and atomic `f_globals` rebinding
 
-To validate a tape safely against a new `f_globals` dict (or mutated globals on the same dict), each referenced global entry is classified at registration time into one of four guard kinds:
+To validate a tape safely against a new `f_globals` dict (or mutated globals on the same dict), each referenced global entry is classified at registration time into one of five guard kinds:
 
 | Guard kind | Matches | Validation rule | Held reference |
 |---|---|---|---|
 | `GG_ABSENT` | Name not in `f_globals` | Key absent in `f_globals` | None (`obj == NULL`) |
 | `GG_EXACT_REF` | Immutable primitive (`None`, `bool`, `int`, `float`, `complex`, `str`, `bytes`, primitive `tuple` up to depth 4), or non-weakrefable custom object | Type + exact value/bits match (`replay_primitive_equal`) for primitives; pointer identity for non-weakrefable custom objects (`t->cacheable = 0`) | Strong ref to guard value |
-| `GG_WEAKREF` | Modules, `LazyNumPy`, imported functions, classes, and any other weakrefable object | `PyWeakref_GetRef` (CPython 3.13+) / `PyWeakref_GetObject` (3.12) yields live pointer `== cur` | Weakref only (zero strong ref to user object) |
-| `GG_HELPER` | Same-module pure helper `PyFunctionObject` (`__globals__ is f_globals`, empty `__closure__`, empty `__dict__`, primitive `__defaults__`/`__kwdefaults__`) | `cur` is a `PyFunctionObject` in the current `f_globals` with empty closure and `__dict__`, matching `CodeKey`, and equal defaults/kwdefaults | `CodeKey` + primitive defaults/kwdefaults (zero strong ref to helper or its `__globals__`) |
+| `GG_BOUND` | Any object that the traced call did not look at | The name is bound, and not to `None`, `True`, `False` or `...` | None |
+| `GG_WEAKREF` | `numpy`, `LazyNumPy`, and functions and types imported from `numpy` | `PyWeakref_GetRef` (CPython 3.13+) / `PyWeakref_GetObject` (3.12) yields live pointer `== cur` | Weakref only (zero strong ref to user object) |
+| `GG_HELPER` | Same-module pure helper `PyFunctionObject` (`__globals__ is f_globals`, the caller's builtins, empty `__closure__`, primitive `__defaults__`/`__kwdefaults__`) | `cur` is a `PyFunctionObject` in the current `f_globals` with empty closure, matching `CodeKey`, and equal defaults/kwdefaults | `CodeKey` + primitive defaults/kwdefaults (zero strong ref to helper or its `__globals__`) |
 
 `IN_MODULE` inputs use the same weakref rule: weakrefable module/namespace objects (including `LazyNumPy`) store a weakref so a cached tape never keeps user namespace instances alive; non-weakrefable stand-ins fall back to a strong ref and set `t->cacheable = 0`.
 
@@ -492,14 +495,14 @@ When `replay_tape_check_guards` sees either `f_globals != t->expected_globals` o
 
 - **Cold-path preservation:** `replay_eval_frame` checks `code_is_permanently_ineligible`, `frame_is_instrumented`, `frame_can_pop_fast`, and `args_or_globals_suggest_numpy` before touching the cache. Functions with `co_nfreevars > 0` or `func->__closure__ != NULL` never attach from or insert into the code-content cache.
 - **Zero-warmup reuse:** When a fresh `CodeEntry` (or one reset after `replay_generation` bump) passes `args_or_globals_suggest_numpy` and `replay_cache_size() > 0`, `replay_cache_attach` hashes the function's `CodeKey`, prunes any dead tapes (`replay_tape_is_dead`), attaches matching live tapes into `entry->tapes[]` with `replay_tape_incref`, increments `code_cache_hits`, and runs the fast path on call 1.
-- **Dead-tape and LRU eviction:** A tape is dead when its `builtins_wd` died or changed version, or when any `GG_WEAKREF` or weakref `IN_MODULE` target was collected. Dead tapes are evicted first on attach or insert; full cache keys are evicted least-recently-used.
+- **Dead-tape and LRU eviction:** A tape is dead when its builtins dictionary died, when a builtin that it uses was replaced, or when any `GG_WEAKREF` or weakref `IN_MODULE` target was collected. Dead tapes are evicted first on attach or insert; full cache keys are evicted least-recently-used.
 - **Lifecycle:** `replay.clear()` clears the code-content cache (`replay_cache_clear()`) and increments `replay_generation`. `replay.disable()` preserves the cache across enable/disable rounds, matching the `replay_time.py` contract.
 - **Stats:** `replay.stats()` exposes `code_cache_hits`, `code_cache_entries`, and `globals_rebinds`.
 
 ### What changed in the building (issue 538)
 
 1. **Weakrefable `LazyNumPy` stand-ins:** `LazyNumPy` in `prototypes/lazy/namespace.py` used `__slots__` without `"__weakref__"`, which prevented `PyWeakref_NewRef` from referencing `get_lazy()` instances passed into `exec` scopes (such as `char_rnn`). Adding `"__weakref__"` at the end of `LazyNumPy.__slots__` keeps `_core.c`'s name-resolved slot offsets intact and lets `LazyNumPy` namespaces use `GG_WEAKREF` and weakref `IN_MODULE` guards without keeping stand-ins alive.
-2. **Helper function attributes:** In addition to checking empty `__closure__`, matching `__globals__`, and primitive `__defaults__`/`__kwdefaults__`, `GG_HELPER` requires an empty helper `__dict__` so custom function attributes cannot bypass guards.
+2. **Helper function attributes:** `GG_HELPER` does not look at the helper's `__dict__`. The traced call can only call the helper, and a look at any attribute of it stops the trace, so attributes cannot bypass the guards.
 
 ### Verification and native measurements (issue 538)
 

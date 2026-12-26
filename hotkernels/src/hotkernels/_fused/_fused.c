@@ -1906,6 +1906,10 @@ build_channel_groups(operand **gathered, int gathered_count, const int *inner_of
                 continue;
             }
             npy_intp r = (npy_intp)(diff / elem);
+            /* Two unrelated arrays can lie farther apart than an `int` counts, so this comes before the cast. */
+            if (r <= -k || r >= k) {
+                continue;
+            }
             int lo = r < min_rel ? (int)r : min_rel;
             int hi = r > max_rel ? (int)r : max_rel;
             if (hi - lo >= k) {

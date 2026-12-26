@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: implemented through Phase 6 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#547](https://github.com/sofeikov/hotkernels/issues/547)). A full polyhedral tiling/skewing scheduler and speculative runtime conflict checking remain optional future backends.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: implemented through Phase 6 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#547](https://github.com/sofeikov/hotkernels/issues/547)). A full polyhedral tiling/skewing scheduler and speculative runtime conflict checking remain optional future backends.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). The package ships it as part of `hotkernels.install(replay=True)`; the lazy graph around it is developed in [`prototypes/lazy/`](../prototypes/lazy/).
 
 ## Summary
 
@@ -401,8 +401,8 @@ before Phase 1 (`#542`) added structured counted-loop capture on top of it.
 - **Trace-time isolation.** Every `BUF_INPUT` root (array argument, dict leaf,
   module-global array) is copied to a private layout-preserving `_shadow_array`
   before dual execution. Tracing executes on the copies. On a successful trace
-  the mutated roots are copied back to the caller's arrays (`commit_inputs`)
-  and a direct input return maps to the caller's original object. On a trace
+  the shadows are thrown away with the traced result, and the ordinary call
+  runs on the caller's arrays ([replay-safety-design.md](replay-safety-design.md)). On a trace
   abort or any Python exception, the originals were never touched; the C hook
   reruns the original function on the untouched inputs, so exceptions,
   warnings and partial mutations match eager NumPy exactly once.
@@ -680,8 +680,8 @@ and optimizer.
 
 ### Capture, validation and fallback invariants
 
-- **Instrumented `range`.** During tracing only, `range` is shadowed in the
-  function globals and yields affine `_TracedInt` induction values for counted
+- **Instrumented `range`.** During tracing only, `range` is replaced in the
+  private namespace that the traced copy of the function runs in, and yields affine `_TracedInt` induction values for counted
   loops with step 1 and at least two iterations. Iteration 0 is recorded as a
   template (ops, canonical buffers, scalar slots and dynamic slots), iteration
   1 is validated against the template with the exact same canonical IDs and
@@ -1481,7 +1481,7 @@ Existing narrower issues remain relevant: #536 (loop support in the tape VM), #5
 ## What changed in the building
 
 1. **Loop detection mechanism:** instrumented `range` yielding affine `_TracedInt` induction values during the single trace call was chosen over `sys.monitoring`/bytecode CFG rewriting, preserving zero cold-path cost while validating the first iteration body before accepting a loop node.
-2. **Transaction cost:** whole-root 64-byte-aligned shadow buffers in `#543` (`commit_inputs` on trace, shadow alloc/copy/commit in `tape_execute`) gave exact NumPy mutation and FP-flag rollback semantics with net speedups on `loops.py`; touched-range checkpoints were not needed.
+2. **Transaction cost:** whole-root 64-byte-aligned shadow buffers in `#543` (shadow alloc/copy/commit in `tape_execute`) gave exact NumPy mutation and FP-flag rollback semantics with net speedups on `loops.py`; touched-range checkpoints were not needed.
 3. **Loop-classification scope:** Phases 1–5 cover single and nested counted scalar/row/stencil loops in the replay VM, leaving explicit outer-loop nodes inside `fuse.py` open in `#547`.
 4. **Reduction bit-exactness:** dependent reductions compile to `OP_FUSED_SCALAR_LOOP` executing in strict left-to-right Python source order with `-ffp-contract=off`, preserving NaNs, signed zeros, and NumPy rounding bits.
 5. **Convergence boundary:** Phase 6 initially added a separate `outer_loop.py` tracer and `_fused.compile_loop`/`run_loop` runner (`#547`). Those were later unified into the single PEP 523 `_replay` VM using `OP_FUSED_PROGRAM` (calling `_fused.c`'s `exec_program_raw` via a C capsule), `OP_ROTATE`, `IN_DYN_INT`, `BUF_LARGE_SCRATCH`, and loop-local array rebinding in `replay_tracer.py`. `outer_loop.py` and `_fused.compile_loop`/`run_loop` were deleted.

@@ -38,8 +38,8 @@ Power users and diagnostics can call `hotkernels.replay` directly without touchi
 | `is_enabled() -> bool` | Return whether replay is active in this interpreter. |
 | `clear() -> None` | Drop all cached tapes and code-object metadata. |
 | `stats() -> dict[str, int]` | Return counters for traces, replays, fallbacks, and loop lowerings. |
-| `loop_classes(code) -> dict` | Return loop classification details for a compiled code object. |
-| `loop_transforms(code) -> dict` | Return applied loop-IR transforms for a compiled code object. |
+| `loop_classes(code) -> list[str]` | Return loop classification details for a compiled code object. |
+| `loop_transforms(code) -> list[str]` | Return applied loop-IR transforms for a compiled code object. |
 
 For example, raising the warm-up threshold before timing a cold script looks like:
 
