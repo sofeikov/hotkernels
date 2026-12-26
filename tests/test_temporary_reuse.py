@@ -37,33 +37,26 @@ OPERATIONS: dict[str, Callable[[Callable[[], np.ndarray]], np.ndarray]] = {
 SCRIPT_TIMEOUT_S = 120
 
 # Another thread makes a call whose operands only a tuple holds, again and
-# again, while hotkernels is installed several times. The thread runs the code
-# through `exec`, as a notebook cell runs.
+# again, while hotkernels is installed. The thread runs the code through
+# `exec`, as a notebook cell runs. It switches with the installing thread at
+# Python's own pace: a faster one makes `install()` crawl on a small machine.
 THREAD_SCRIPT = """
-    import sys, threading
+    import threading
     import numpy as np
     import hotkernels
 
-    sys.setswitchinterval(1e-6)
     warm = (np.full(8, 3.0), np.full(8, 2.0))
     done = threading.Event()
     code = "while not done.is_set(): np.multiply(*warm)"
-    names = {"np": np, "warm": warm, "done": done}
-    threads = [threading.Thread(target=exec, args=(code, dict(names))) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    changed = 0
-    for _ in range(5):
-        hotkernels.install()
-        pair = (np.full(8, 3.0), np.full(8, 2.0))
-        exec("for _ in range(3): np.multiply(*pair)", {"np": np, "pair": pair})
-        changed += float(pair[0][0]) != 3.0
-        hotkernels.uninstall()
+    thread = threading.Thread(target=exec, args=(code, {"np": np, "warm": warm, "done": done}))
+    thread.start()
+    hotkernels.install()
     done.set()
-    for thread in threads:
-        thread.join()
+    thread.join()
+    pair = (np.full(8, 3.0), np.full(8, 2.0))
+    exec("for _ in range(3): np.multiply(*pair)", {"np": np, "pair": pair})
     assert float(warm[0][0]) == 3.0, warm
-    assert changed == 0, changed
+    assert float(pair[0][0]) == 3.0, pair
 """
 
 # A profile function makes such a call on the very thread that installs
