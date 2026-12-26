@@ -1298,8 +1298,8 @@ static HK_NOINLINE PyObject *try_interp(PyObject *const *args, Py_ssize_t nargs,
     if (!interp_operand(bound[X]) || !interp_operand(bound[XP]) || !interp_operand(bound[FP])) HK_DECLINE(NULL);
     if (PyArray_NDIM((PyArrayObject *)bound[XP]) != 1 || PyArray_NDIM((PyArrayObject *)bound[FP]) != 1) HK_DECLINE(NULL);
 
-    const npy_intp queries = PyArray_SIZE((PyArrayObject *)bound[X]);
-    const npy_intp points = PyArray_SIZE((PyArrayObject *)bound[XP]);
+    npy_intp queries = PyArray_SIZE((PyArrayObject *)bound[X]);
+    npy_intp points = PyArray_SIZE((PyArrayObject *)bound[XP]);
     // NumPy raises on empty sample points and on lengths that differ.
     if (points < 1 || points != PyArray_SIZE((PyArrayObject *)bound[FP])) HK_DECLINE(NULL);
     if (points / INTERP_MAX_POINTS_PER_QUERY > queries) HK_DECLINE(NULL);
@@ -1312,6 +1312,16 @@ static HK_NOINLINE PyObject *try_interp(PyObject *const *args, Py_ssize_t nargs,
         arrays[i] = interp_as_f64(bound[i]);
         if (arrays[i] == NULL) goto done;
     }
+    // A conversion can run Python code: the handler of a floating-point error,
+    // set with np.seterrcall, or of a warning. An argument that is float64
+    // already is the caller's own array, which that code may have resized or
+    // given another type. So everything the kernel relies on is read again
+    // here, and nothing from here to the kernel runs Python code.
+    if (!hk_is_flat((PyObject *)arrays[X], NPY_DOUBLE) || !hk_is_flat_1d((PyObject *)arrays[XP], NPY_DOUBLE) ||
+        !hk_is_flat_1d((PyObject *)arrays[FP], NPY_DOUBLE)) goto done;
+    queries = PyArray_SIZE(arrays[X]);
+    points = PyArray_SIZE(arrays[XP]);
+    if (points < 1 || points != PyArray_SIZE(arrays[FP])) goto done;
     result = PyArray_SimpleNew(PyArray_NDIM(arrays[X]), PyArray_DIMS(arrays[X]), NPY_DOUBLE);
     if (result == NULL) {
         PyErr_Clear();

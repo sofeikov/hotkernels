@@ -1398,7 +1398,10 @@ Lslow_right:
     add     x16, x0, #1
     b       Lslow_search
 Lslow_found:
-    sub     x16, x16, #1            // j
+    // No sample point <= v means that another thread raised xp[0] after it was
+    // read above: j is then 0, not -1, and the kernel stays inside xp and fp.
+    subs    x16, x16, #1            // j
+    csel    x16, xzr, x16, lo
     ldr     d1, [x1, x16, lsl #3]   // xp[j]
     ldr     d2, [x2, x16, lsl #3]   // fp[j]
     fmov    d7, d2

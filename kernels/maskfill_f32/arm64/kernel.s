@@ -10,30 +10,63 @@
 //   no load from x and no branch per element.
 // - Two bits per half (<= 2 set bits per half; Ldense_lo/Ldense_hi): two 4-byte
 //   stores per half to the highest and lowest set bytes.
-// - Dense (BLEND): cmtst + four tbls + four bsls over four q registers.
-//   Unselected elements are written back with their own bits.
+// - Dense (FILL): one 4-byte store per element, an unselected one's to the
+//   block's highest selected element. As there, no path loads an element of x
+//   or writes one the mask does not select (issue 674).
 .section __TEXT,__const
 .p2align 4
-Lidx:
-    .byte 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3
-    .byte 4,4,4,4, 5,5,5,5, 6,6,6,6, 7,7,7,7
-    .byte 8,8,8,8, 9,9,9,9, 10,10,10,10, 11,11,11,11
-    .byte 12,12,12,12, 13,13,13,13, 14,14,14,14, 15,15,15,15
+Lpositions:
+    .byte 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16
 
-.macro BLEND
-    ldp     q24, q25, [x0]
-    ldp     q26, q27, [x0, #32]
-    cmtst   v1.16b, v1.16b, v1.16b
-    tbl     v2.16b, {v1.16b}, v16.16b
-    tbl     v3.16b, {v1.16b}, v17.16b
-    tbl     v4.16b, {v1.16b}, v18.16b
-    tbl     v5.16b, {v1.16b}, v19.16b
-    bsl     v2.16b, v0.16b, v24.16b
-    bsl     v3.16b, v0.16b, v25.16b
-    bsl     v4.16b, v0.16b, v26.16b
-    bsl     v5.16b, v0.16b, v27.16b
-    stp     q2, q3, [x0]
-    stp     q4, q5, [x0, #32]
+// Store value to the selected ones of the 16 elements at x0; v1 holds their 16
+// raw mask bytes. Each element gets one store: a selected one to itself, any
+// other to the block's highest selected element, so nothing else is written.
+// Positions count from 1, so a highest position of 0 means none is selected.
+// Uses x2, x4 to x7, x9, x11 and v1 to v3.
+.macro FILL
+    cmtst   v1.16b, v1.16b, v1.16b  // 0xFF where the mask byte is set
+    and     v2.16b, v1.16b, v16.16b // position where selected, else 0
+    umaxv   b3, v2.16b              // the highest selected position
+    fmov    w2, s3
+    cbz     w2, 1f                  // no element selected
+    dup     v3.16b, v3.b[0]
+    bsl     v1.16b, v16.16b, v3.16b // selected ? own position : the highest
+    fmov    x4, d1
+    mov     x5, v1.d[1]
+    sub     x2, x0, #4             // element at position 1 is x[0]
+    and     x6, x4, #0xff
+    ubfx    x7, x4, #8, #8
+    ubfx    x9, x4, #16, #8
+    ubfx    x11, x4, #24, #8
+    str     s0, [x2, x6, lsl #2]
+    str     s0, [x2, x7, lsl #2]
+    str     s0, [x2, x9, lsl #2]
+    str     s0, [x2, x11, lsl #2]
+    ubfx    x6, x4, #32, #8
+    ubfx    x7, x4, #40, #8
+    ubfx    x9, x4, #48, #8
+    lsr     x11, x4, #56
+    str     s0, [x2, x6, lsl #2]
+    str     s0, [x2, x7, lsl #2]
+    str     s0, [x2, x9, lsl #2]
+    str     s0, [x2, x11, lsl #2]
+    and     x6, x5, #0xff
+    ubfx    x7, x5, #8, #8
+    ubfx    x9, x5, #16, #8
+    ubfx    x11, x5, #24, #8
+    str     s0, [x2, x6, lsl #2]
+    str     s0, [x2, x7, lsl #2]
+    str     s0, [x2, x9, lsl #2]
+    str     s0, [x2, x11, lsl #2]
+    ubfx    x6, x5, #32, #8
+    ubfx    x7, x5, #40, #8
+    ubfx    x9, x5, #48, #8
+    lsr     x11, x5, #56
+    str     s0, [x2, x6, lsl #2]
+    str     s0, [x2, x7, lsl #2]
+    str     s0, [x2, x9, lsl #2]
+    str     s0, [x2, x11, lsl #2]
+1:
 .endm
 
 .text
@@ -42,11 +75,8 @@ Lidx:
 _maskfill_f32:
     cmp     x2, #16
     b.lo    Lsmall
-    adrp    x8, Lidx@PAGE
-    add     x8, x8, Lidx@PAGEOFF
-    ldp     q16, q17, [x8]
-    ldp     q18, q19, [x8, #32]
-    dup     v0.4s, v0.s[0]
+    adrp    x8, Lpositions@PAGE
+    ldr     q16, [x8, Lpositions@PAGEOFF]
     add     x12, x0, x2, lsl #2         // end of x
     add     x13, x1, x2                 // end of mask
     sub     x3, x2, #32
@@ -57,7 +87,7 @@ _maskfill_f32:
 
 Lrun:
     ldr     q1, [x1], #16
-    BLEND
+    FILL
     add     x0, x0, #64
     subs    x14, x14, #1
     b.ne    Lrun
@@ -171,7 +201,7 @@ Ldense_hi:
     and     x6, x6, x5
     sub     x7, x6, #1
     tst     x7, x6
-    b.ne    Lblend
+    b.ne    Lfill
     str     s0, [x10, #28]
     str     s0, [x8, #60]
     rbit    x6, x5
@@ -199,12 +229,12 @@ Ldense_lo:
     and     x6, x6, x4
     sub     x7, x6, #1
     tst     x7, x6
-    b.ne    Lblend
+    b.ne    Lfill
     sub     x6, x5, #1
     and     x6, x6, x5
     sub     x7, x6, #1
     tst     x7, x6
-    b.ne    Lblend
+    b.ne    Lfill
     str     s0, [x10, #28]
     rbit    x6, x4
     clz     x6, x6
@@ -231,9 +261,9 @@ Ldense_lo:
     b.pl    Lloop1
     b       Ltail
 
-Lblend:
+Lfill:
     ldur    q1, [x1, #-16]
-    BLEND
+    FILL
     add     x0, x0, #64
     subs    x3, x3, #32
     b.hs    Lloop2

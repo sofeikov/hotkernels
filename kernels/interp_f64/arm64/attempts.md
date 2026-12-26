@@ -484,6 +484,14 @@ waiting 20 minutes, at the load given.
   to run at the same ratio and the walk did not: the walk was ahead at 4 to
   5 queries per point and behind from 6, at 5.5 either way. Five it is.
 
+## 17. Keep the interval inside the table when `xp[0]` changes during the call
+
+- **Idea:** required by [issue 674](https://github.com/sofeikov/hotkernels/issues/674): the path for one query at a time compares the query with the `xp[0]` read at the start, and the search then reads `xp[0]` again. When another thread raised it in between, the search found no point at or below the query and the interval was -1, before both tables. The interval is now held at 0 or more (`subs`, `csel`).
+- **check:** pass (398,354 cases)
+- **compare:** no significant difference, 0.999x [0.993 – 1.005]
+- **Kept:** yes: the exemption for a required change keeps it when `compare` is not significantly slower
+- **Notes:** the other paths cannot go below 0: their searches start there and only add, and the walk over the sample points tests for 0 before it reads the point below.
+
 ## Not tried, or left
 
 - **Fewer misses in the walk below three queries per point.** Below three,

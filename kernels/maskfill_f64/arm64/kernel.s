@@ -17,15 +17,21 @@
 // (rbit + clz & ~7) set bits; a single byte with two bits set stores to that
 // element twice.
 //
-// Blend (three or more set bits in a half; BLEND). The mask bytes are turned
-// into 0x00/0xFF bytes with cmtst, each pair of bytes is spread over a vector
-// of two 64-bit lanes with tbl, and bsl selects between the broadcast value
-// and the loaded data. Unselected elements are stored back with their own bits.
+// Fill (three or more set bits in a half; FILL). One 8-byte store per element:
+// a selected element's goes to itself, an unselected one's to the highest
+// selected element of the block, which gets value anyway. The 16 positions are
+// chosen at once as bytes, with cmtst, umaxv and bsl, and taken out of two
+// 64-bit words. A block with no mask byte set is left alone.
 //
-// The first block is always blended. After that every block is tested, until
+// So no path loads an element of x or writes one the mask does not select, and
+// a write to such an element by another thread or process is never undone
+// (issue 674). NEON has no masked store; until then the dense blocks were
+// loaded, blended and stored back whole.
+//
+// The first block is always filled. After that every block is tested, until
 // three blocks in a row have failed the sparse test (the first block counts
 // as two that failed). The third starts a run of
-// four blended blocks that are not tested (Lgrow, Lrun), and each run that is
+// four filled blocks that are not tested (Lgrow, Lrun), and each run that is
 // followed directly by another failing block is followed by a run four times
 // as long, up to 64 blocks. So a dense mask pays for one test per 64 blocks,
 // and a sparse mask loses little to a few dense blocks.
@@ -39,43 +45,58 @@
 // gives the same result. Fewer than 16 elements take a scalar loop.
 .section __TEXT,__const
 .p2align 4
-Lidx:
-    .byte 0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1
-    .byte 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3
-    .byte 4,4,4,4,4,4,4,4, 5,5,5,5,5,5,5,5
-    .byte 6,6,6,6,6,6,6,6, 7,7,7,7,7,7,7,7
-    .byte 8,8,8,8,8,8,8,8, 9,9,9,9,9,9,9,9
-    .byte 10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11
-    .byte 12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13
-    .byte 14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15
+Lpositions:
+    .byte 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16
 
-// Blend the 16 elements at x0 with the 16 raw mask bytes in v1.
-.macro BLEND
-    ldp     q24, q25, [x0]
-    ldp     q26, q27, [x0, #32]
-    ldp     q28, q29, [x0, #64]
-    ldp     q30, q31, [x0, #96]
+// Store value to the selected ones of the 16 elements at x0; v1 holds their 16
+// raw mask bytes. Each element gets one store: a selected one to itself, any
+// other to the block's highest selected element, so nothing else is written.
+// Positions count from 1, so a highest position of 0 means none is selected.
+// Uses x2, x4 to x7, x9, x11 and v1 to v3.
+.macro FILL
     cmtst   v1.16b, v1.16b, v1.16b  // 0xFF where the mask byte is set
-    tbl     v2.16b, {v1.16b}, v16.16b
-    tbl     v3.16b, {v1.16b}, v17.16b
-    tbl     v4.16b, {v1.16b}, v18.16b
-    tbl     v5.16b, {v1.16b}, v19.16b
-    tbl     v6.16b, {v1.16b}, v20.16b
-    tbl     v7.16b, {v1.16b}, v21.16b
-    bsl     v2.16b, v0.16b, v24.16b // mask ? value : x
-    bsl     v3.16b, v0.16b, v25.16b
-    bsl     v4.16b, v0.16b, v26.16b
-    bsl     v5.16b, v0.16b, v27.16b
-    bsl     v6.16b, v0.16b, v28.16b
-    bsl     v7.16b, v0.16b, v29.16b
-    tbl     v24.16b, {v1.16b}, v22.16b
-    tbl     v25.16b, {v1.16b}, v23.16b
-    bsl     v24.16b, v0.16b, v30.16b
-    bsl     v25.16b, v0.16b, v31.16b
-    stp     q2, q3, [x0]
-    stp     q4, q5, [x0, #32]
-    stp     q6, q7, [x0, #64]
-    stp     q24, q25, [x0, #96]
+    and     v2.16b, v1.16b, v16.16b // position where selected, else 0
+    umaxv   b3, v2.16b              // the highest selected position
+    fmov    w2, s3
+    cbz     w2, 1f                  // no element selected
+    dup     v3.16b, v3.b[0]
+    bsl     v1.16b, v16.16b, v3.16b // selected ? own position : the highest
+    fmov    x4, d1
+    mov     x5, v1.d[1]
+    sub     x2, x0, #8             // element at position 1 is x[0]
+    and     x6, x4, #0xff
+    ubfx    x7, x4, #8, #8
+    ubfx    x9, x4, #16, #8
+    ubfx    x11, x4, #24, #8
+    str     d0, [x2, x6, lsl #3]
+    str     d0, [x2, x7, lsl #3]
+    str     d0, [x2, x9, lsl #3]
+    str     d0, [x2, x11, lsl #3]
+    ubfx    x6, x4, #32, #8
+    ubfx    x7, x4, #40, #8
+    ubfx    x9, x4, #48, #8
+    lsr     x11, x4, #56
+    str     d0, [x2, x6, lsl #3]
+    str     d0, [x2, x7, lsl #3]
+    str     d0, [x2, x9, lsl #3]
+    str     d0, [x2, x11, lsl #3]
+    and     x6, x5, #0xff
+    ubfx    x7, x5, #8, #8
+    ubfx    x9, x5, #16, #8
+    ubfx    x11, x5, #24, #8
+    str     d0, [x2, x6, lsl #3]
+    str     d0, [x2, x7, lsl #3]
+    str     d0, [x2, x9, lsl #3]
+    str     d0, [x2, x11, lsl #3]
+    ubfx    x6, x5, #32, #8
+    ubfx    x7, x5, #40, #8
+    ubfx    x9, x5, #48, #8
+    lsr     x11, x5, #56
+    str     d0, [x2, x6, lsl #3]
+    str     d0, [x2, x7, lsl #3]
+    str     d0, [x2, x9, lsl #3]
+    str     d0, [x2, x11, lsl #3]
+1:
 .endm
 
 .text
@@ -84,13 +105,8 @@ Lidx:
 _maskfill_f64:
     cmp     x2, #16
     b.lo    Lsmall
-    adrp    x8, Lidx@PAGE
-    add     x8, x8, Lidx@PAGEOFF
-    ldp     q16, q17, [x8]
-    ldp     q18, q19, [x8, #32]
-    ldp     q20, q21, [x8, #64]
-    ldp     q22, q23, [x8, #96]
-    dup     v0.2d, v0.d[0]          // value in both lanes
+    adrp    x8, Lpositions@PAGE
+    ldr     q16, [x8, Lpositions@PAGEOFF]
     add     x12, x0, x2, lsl #3     // end of x
     add     x13, x1, x2             // end of mask
     // x3 = (elements from x1 onwards) - 16, for the x1 that follows the
@@ -101,9 +117,9 @@ _maskfill_f64:
     mov     x17, #2                 // so that a dense second block starts a run
     add     x15, x1, #16            // mask address where the last run ends
 
-Lrun:                               // blend x14 blocks without testing them
+Lrun:                               // fill x14 blocks without testing them
     ldr     q1, [x1], #16
-    BLEND
+    FILL
     add     x0, x0, #128
     subs    x14, x14, #1
     b.ne    Lrun
@@ -231,7 +247,7 @@ Ldense_hi:
     and     x6, x6, x5
     sub     x7, x6, #1
     tst     x7, x6
-    b.ne    Lblend
+    b.ne    Lfill
     str     d0, [x10, #56]          // first half (<= 1 bit)
     str     d0, [x8, #120]          // second half, highest
     rbit    x6, x5
@@ -260,12 +276,12 @@ Ldense_lo:
     and     x6, x6, x4
     sub     x7, x6, #1
     tst     x7, x6
-    b.ne    Lblend
+    b.ne    Lfill
     sub     x6, x5, #1
     and     x6, x6, x5
     sub     x7, x6, #1
     tst     x7, x6
-    b.ne    Lblend
+    b.ne    Lfill
     str     d0, [x10, #56]          // first half, highest (x10 already updated)
     rbit    x6, x4
     clz     x6, x6
@@ -292,11 +308,11 @@ Ldense_lo:
     b.pl    Lloop1
     b       Ltail
 
-Lblend:
-    // Blend this block alone and carry on testing. x10 and x8 stay valid:
+Lfill:
+    // Fill this block alone and carry on testing. x10 and x8 stay valid:
     // with more than one byte set clz still finds a selected element.
     ldur    q1, [x1, #-16]
-    BLEND
+    FILL
     add     x0, x0, #128
     subs    x3, x3, #32
     b.hs    Lloop2
@@ -305,7 +321,7 @@ Lblend:
     b       Ltail
 
 Lgrow:
-    // Blend four times as many blocks as the last run asked for (at most 64),
+    // Fill four times as many blocks as the last run asked for (at most 64),
     // but never more than the full blocks that are left.
     mov     x1, x7                  // back to this block
     lsl     x6, x16, #2

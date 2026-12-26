@@ -99,10 +99,6 @@ Not bit-identical, by necessity ([chapter 6]([[ root ]]report/arithmetic/#floats
 
 Timed at 5% and 50% selected. Near 10% the switch between the sparse and dense plans mispredicts, and `nonzero_bool` measured about 2.8 times its 5% cost per element there. From Python, `x[mask]` on float64 keeps the kernel's speed, and on float32 nine tenths of it with half the elements selected and about five sixths with few, the rest being the scan that checks and counts the mask; `np.nonzero` keeps about nine tenths with half selected and three quarters with few, since on ARM64 a kernel that is told where its piece of the mask starts spared it a second pass over its indices ([chapter 7]([[ root ]]report/delivery/#scratch-output-and-the-cost-of-allocation)).
 
-### `x[mask] = v`: writes elements it does not change
-
-Identical results, but on ARM64 unselected elements in dense regions are stored back with their own bits. The array must be writable throughout. The binding holds the interpreter lock during the kernel so that no other Python thread can write in between. The x86-64 kernel writes only the selected elements, with masked stores, and runs without the lock above 8,192 elements.
-
 ### Scalar arguments: verified for the values listed, and no others
 
 `clip` is checked with twelve pairs of bounds; `histogram` with sixteen bin counts and ranges; masked assignment with six values. Beside them every run draws four more combinations at random, from the ordinary to the extremes of each scalar's type. The judge has value classes for arrays and none for scalars, so a combination nobody listed is tried only when a run draws it, or one near enough.
@@ -143,7 +139,7 @@ Three choices were made provisionally, each with a recommendation the implementa
 
 | Question | Why it is a question | Current answer |
 |---|---|---|
-| May masked assignment rewrite unselected elements? | It is the whole of the gain on dense masks, and it is observable by a concurrent writer | Yes on ARM64, with the interpreter lock held. On x86-64 it no longer arises: the kernel never writes them |
+| May masked assignment rewrite unselected elements? | It was the whole of the ARM64 kernel's gain on dense masks, and another process that shares the array can observe it | No, on either architecture. The ARM64 kernels did until [issue 674](https://github.com/sofeikov/hotkernels/issues/674) |
 | May `clip` read and write the floating-point status register? | Without it the kernel is the compare-and-select loop, which ties the compiler in cache. It is more than "a pure function over its buffers" suggests | Yes, as a stated exception; flags are only ever added |
 | Should float `cumsum` test for overflow once per block instead of four times? | About 12% faster from 256 to 16,384 elements. The proof that infinities land where NumPy has them would no longer hold near the largest finite value | No |
 

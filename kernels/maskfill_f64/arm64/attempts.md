@@ -4,14 +4,13 @@ All timings were taken with `--unlocked` (the spec was not on `main` yet) while
 other agents were timing other kernels on the same machine, so intervals are
 wider than usual.
 
-**What the store-back means for a caller.** From attempt 1 on, the kernel
-loads elements of `x`, blends in `value`, and stores the result back. Elements
-the mask did not select are therefore written with their own bits. The result
-is bit-identical to `x[mask] = value`, but it is not the same memory behaviour:
-another thread that writes one of those elements at the same time can have its
-write undone, the pages of `x` are dirtied even when nothing was selected, and
-`x` must be writable everywhere, not only where the mask is true. The naive C
-loop (and NumPy) only store to selected elements.
+**What the kernel writes.** Only the elements the mask selects, since attempt
+18 ([issue 674](https://github.com/sofeikov/hotkernels/issues/674)). Attempts 1 to 17 loaded elements of `x`, blended in `value` and
+stored the result back, so elements the mask did not select were written with
+their own bits. The result was the same, but another process or thread that
+wrote one of those elements at the same time could have its write undone, and
+`x` had to be writable everywhere. The blend is not to come back, however much
+faster it is.
 
 ## 1. Scalar branch-free baseline
 
@@ -149,12 +148,22 @@ loop (and NumPy) only store to selected elements.
 - **Kept:** yes
 - **Notes:** no dirty-byte branch anywhere in the kernel, and faster than the 0/1-only baseline.
 
+## 18. Write only the selected elements in the dense path
+
+- **Idea:** required by [issue 674](https://github.com/sofeikov/hotkernels/issues/674): the blend undid writes that another process made to unselected elements. NEON has no masked store, so a dense block of 16 now makes one 8-byte store per element, always, and only the address depends on the mask. A selected element's store goes to that element, an unselected one's to the block's highest selected element, which gets the value anyway. The 16 positions are made at once in one byte vector: `cmtst`, `and` with 1 to 16, `umaxv` for the highest, `bsl` against it. A block with nothing selected is skipped. `x` is never loaded.
+- **check:** pass (103,706 cases)
+- **compare:** significantly slower, 0.807x [0.801 – 0.813]. half_selected 0.66x (0.73x at 16, 0.54x at 1,024, 0.75x at 65,536, 0.72x at 1,048,576, 0.80x at 16,777,216); few_selected 0.98x.
+- **Kept:** yes, for correctness, although the exemption for a required change asks for "not significantly slower". No faster form that keeps to the selected elements was found, and the maintainer decides on the pull request.
+- **Notes:** the cost is the number of stores, 16 for each block against 8 of the blend, at two per cycle on the Apple M1 Pro. The 1-minute load average was 78, so these figures are to be read as ratios.
+
 ## Not tried, and why
 
 - **Wider or fewer stores in the blend.** The blend is at the core's limit of about three memory operations per cycle (attempt 6); NEON has no store wider than 16 bytes, and attempt 4 showed loop overhead is not the limit.
 - **Testing blocks at a finer grain than 16 elements** (four stores per block chosen per 4 elements): about 40 instructions per block, no faster than the blend.
 - **A scratch location for unwanted stores** (on the stack) instead of repeating the previous store: a kernel may not write outside its buffers.
+- **Fewer stores by listing the selected positions first** (a table of 256 rows packs the positions of eight mask bytes into a buffer on the stack, and a second loop stores once for each): about 10 stores for 16 elements at half selected against 16. It is the one idea left for the dense path since attempt 18.
+- **Whole vectors for a block that is selected throughout:** a mask of large connected regions would gain, and no timed distribution holds one, so `spec.py` needs that case first.
 
-## Final result
+## Result before attempt 18
 
 `uv run judge run maskfill_f64 --unlocked`, check PASS (30,482 cases): 4.61x [4.57 – 4.65] over naive C across both distributions, 17.1x [17.07 – 17.15] over NumPy. half_selected 7.35x [7.24 – 7.45] over naive C (2.90x–3.62x up to 16,384, where naive C's branches are memorised; 16.6x–20.3x from 65,536 up, where they are not). few_selected 2.90x [2.88 – 2.91] (1.60x at 16, 2.36x–2.83x from 64 to 65,536, 3.13x–4.72x from 262,144 up).
