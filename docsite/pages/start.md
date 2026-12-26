@@ -353,7 +353,7 @@ To let replay take part of such a function, move the array work into a function 
 - **Each recording runs the function's body once more,** on copies of its arrays, and compiles what it found. The call that records is slower than the others.
 - **A new shape, element type or scalar argument needs a new recording.** There are at most four for each function; calls that fit none of them run as plain NumPy.
 - **A call that gives a floating-point warning runs as plain NumPy,** so that the warning is not lost.
-- **pandas does not give its `ChainedAssignmentError` warning while replay is on.** It counts references to find a chained assignment, and Python holds one more while a hook like this is installed. The data are the same.
+- **pandas does not give its `ChainedAssignmentError` warning while replay is on.** It counts references to find a chained assignment, and Python holds one more while a hook like this is installed. The data are the same. For the same reason `x.resize(n)` raises `ValueError` in a function that was called with a temporary array, as in `grow(np.arange(4.0))`.
 
 ## Whole expressions, fused
 

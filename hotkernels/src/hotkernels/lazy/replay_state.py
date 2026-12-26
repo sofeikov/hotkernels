@@ -240,6 +240,74 @@ def _last_value(value: Any, current: Any, frame: _LoopFrame, tracer: Any) -> Any
     return value
 
 
+def _from_earlier_iteration(value: Any, frame: _LoopFrame, tracer: Any, seen: set[int]) -> bool:
+    """Say whether a value was made by an iteration that has ended and would now mean something else.
+
+    A recording object names slots of the tape. Each iteration fills the slots of the loop anew, so an index or
+    an array that is kept from an earlier one would be read as that of the current one.
+
+    Args:
+        value: What a variable holds at the start of an iteration.
+        frame: The loop.
+        tracer: The active trace recorder.
+        seen: Identities of the containers already looked into.
+
+    Returns:
+        True when it is, or holds, such an object.
+    """
+    from .replay_array import TracedArray
+    from .replay_tracer import _TracedInt
+
+    template = frame.template
+    dyns = {frame.dyn_idx, *(template.dyn_ids if template is not None else ())}
+    if isinstance(value, _TracedInt):
+        return any(slot in dyns for slot, _ in value._terms)
+    if isinstance(value, TracedArray):
+        if template is not None and value._buf_id in template.buf_ids:
+            return True
+        buf_id = value._buf_id
+        while buf_id >= 0:
+            info = tracer.bufs[buf_id]
+            if info.len_dyn_idx in dyns or any(slot in dyns for slot, _ in info.dyn_terms):
+                return True
+            buf_id = info.parent
+        return False
+    if isinstance(value, FailClosed) or id(value) in seen:
+        return False
+    if isinstance(value, slice):
+        parts: Any = (value.start, value.stop, value.step)
+    elif isinstance(value, (tuple, list, set, frozenset)):
+        parts = value
+    elif isinstance(value, dict):
+        parts = (*value.keys(), *value.values())
+    elif isinstance(value, types.FunctionType):
+        parts = (value.__defaults__, value.__kwdefaults__)
+    elif isinstance(value, (types.MethodType, types.BuiltinMethodType)):
+        parts = (value.__self__,)
+    else:
+        return False
+    seen.add(id(value))
+    return any(_from_earlier_iteration(part, frame, tracer, seen) for part in parts)
+
+
+def retire_locals(frame: _LoopFrame, tracer: Any) -> None:
+    """Take from a function, before the next iteration, what must not be read in it.
+
+    A variable that the iteration sets before it reads it is not affected. If it reads one that an earlier
+    iteration left, the `StaleLocal` found there stops the loop's recording, and the loop is unrolled. Arrays
+    and scalars that the loop is known to carry have been given their slots before this is called.
+
+    Args:
+        frame: The loop, between two compared iterations.
+        tracer: The active trace recorder.
+    """
+    _set_frame_locals(frame.frame_obj, {
+        name: StaleLocal() for name, value in dict(frame.frame_obj.f_locals).items()
+        if not name.startswith(HIDDEN_PREFIX) and name not in frame.rotations
+        and _from_earlier_iteration(value, frame, tracer, set())
+    })
+
+
 def restore_locals(frame: _LoopFrame, tracer: Any, skip: set[str], broke: bool) -> None:
     """Give the variables of a function their recorded form back after a loop.
 

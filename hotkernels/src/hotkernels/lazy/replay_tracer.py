@@ -35,7 +35,7 @@ from .replay_ir import (
     _set_frame_locals,
     _shadow_array,
 )
-from .replay_state import LoopState, check_same_state
+from .replay_state import LoopState, check_same_state, retire_locals
 
 
 log = logging.getLogger(__name__)
@@ -1620,6 +1620,8 @@ class _TracedRangeIter:
         Returns:
             The index.
         """
+        if idx > 0:
+            retire_locals(frame, self._tracer)
         self._tracer.index_values[frame.dyn_idx] = self._start + idx
         return _TracedInt(self._start + idx, self._tracer, frame.dyn_idx)
 

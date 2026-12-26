@@ -20,6 +20,8 @@ DTYPES = ("float64", "float64", "float64", "float32", "int64", "complex128", "in
 EDGES = (0.0, -0.0, 1.0, -1.0, 2.0, 0.5, -3.0)
 # Python numbers that a program may contain.
 CONSTANTS = ("0", "1", "2", "3", "-1", "0.5", "2.0", "-0.0", "1.5", "True", "1e-3", "np.float32(0.1)", "np.int64(2)")
+# What a loop may keep for a later iteration: its index or a row, from the iteration before or from the first one.
+KEPT_FORMS = ("index", "row", "first index", "first row")
 # Record type that a program may return.
 Pair = collections.namedtuple("Pair", "a b")
 
@@ -190,7 +192,20 @@ class ProgramWriter:
         inside = indent + "    "
         count = self.pick("n", str(ROWS), "3", f"{self.pick(*self.names['m'])}.shape[0]")
         before = {kind: list(names) for kind, names in self.names.items()}
+        keep = self.random.choice(KEPT_FORMS) if self.random.random() < 0.4 else None
+        self._count += keep is not None
+        kept, target = f"p{self._count}", self.pick(*self.names["m"])
+        value = f"{index}{index}" if keep in ("index", "first index") else self.pick(
+            f"{target}[{index}{index}]", f"{self.pick(*self.names['m'])}[{index}{index}] * 2.0")
+        read = f"{self.pick(*self.names['m'])}[{kept}]" if keep in ("index", "first index") else kept
+        if keep is not None:
+            start = "None" if keep.startswith("first") else "0" if keep == "index" else self.pick(*self.names["r"])
+            self.lines.append(f"{indent}{kept} = {start}")
         self.lines.append(f"{indent}for {index}{index} in range({count}):")
+        if keep is not None:
+            if keep.startswith("first"):
+                self.lines += [f"{inside}if {kept} is None:", f"{inside}    {kept} = {value}"]
+            self.lines.append(f"{inside}{target}[{index}{index}] {self.pick('=', '+=')} {read} {self.operator()} 1.5")
         for _ in range(self.random.randrange(1, 4)):
             matrix = self.pick(*self.names["m"])
             form = self.random.choice("arsx")
@@ -203,6 +218,8 @@ class ProgramWriter:
                 self.lines.append(f"{inside}{matrix}[{index}{index}, 2] = {self.number(1)}")
             else:
                 self.statement(inside, depth + 1)
+        if keep in ("index", "row"):
+            self.lines.append(f"{inside}{kept} = {value}")
         if self.random.random() < 0.6:
             # A variable that only the loop sets may be unset, which Python reports by itself.
             self.names = before

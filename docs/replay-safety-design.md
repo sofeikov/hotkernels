@@ -79,6 +79,8 @@ A loop that is not accepted is unrolled: the trace starts again on new copies, a
 
 **Running scalars.** A variable such as `s` in `s += x[i].sum()` keeps one slot for its old and its new value. This is right only when the old value is not read after the new one is written. In `ratio = new / old; old = new` it is, so that loop is unrolled.
 
+**Values kept from an earlier iteration.** A recording object names slots of the tape, and each iteration fills the loop's slots anew. An index, a view or a temporary array that is kept for a later iteration would therefore be read there as that of the later one: with `prev = i` at the end of the body, `x[prev]` would be `x[i]`. Before each iteration the recorder takes such objects out of the variables that still hold them. A variable that the body sets first is not affected. If the body reads what an earlier iteration left, the recording of the loop ends and it is unrolled.
+
 **After the loop.** A variable that was set in the loop refers to the slot of the last iteration when the recorder can name that slot. Otherwise it is replaced by an object that stops the loop's recording if it is used.
 
 ## The engine
@@ -108,7 +110,7 @@ A loop that is not accepted is unrolled: the trace starts again on new copies, a
 
 ## Limits that remain
 
-- **pandas' `ChainedAssignmentError` warning.** CPython runs a Python call in another way while a frame evaluation function is installed, and the caller keeps one more reference to each argument for as long as the call lasts. pandas counts those references to find a chained assignment, so it does not see one while replay is on. The data are the same. Replay needs the frame evaluation function, so this cannot be put right in it.
+- **Code that counts the references to an argument.** CPython runs a Python call in another way while a frame evaluation function is installed, and the caller keeps one more reference to each argument for as long as the call lasts. pandas counts those references to find a chained assignment, so it does not give its `ChainedAssignmentError` warning while replay is on. The data are the same. `x.resize(n)` refuses an array that something else refers to, so in a function that was called with a temporary array, as in `grow(np.arange(4.0))`, it raises `ValueError`, as it does in plain CPython when the function is called from C. Replay needs the frame evaluation function, so this cannot be put right in it.
 - **A call that warns is not recorded.** If an operation of the trace raises a floating-point flag that the caller does not ignore, the trace stops. The ordinary call gives the warning, once, and names the user's line. A function that warns on every call therefore never gets a tape.
 - **Integer arithmetic between NumPy scalars** stops the trace, because NumPy checks it for overflow and its array operations do not. So does a scalar to the power 2, for which NumPy calls another routine than for an array.
 

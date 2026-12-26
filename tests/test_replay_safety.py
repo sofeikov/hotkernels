@@ -470,6 +470,105 @@ def test_loop_without_an_iteration() -> None:
         _compare(fn, lambda call: (np.arange(4.0) + call, counts[call]), replayed=True)
 
 
+def lag_product(x: np.ndarray) -> Any:
+    """Read the element at an index saved in the iteration before."""
+    total, prev = 0.0, 0
+    for i in range(6):
+        total += x[i] * x[prev]
+        prev = i
+    return total
+
+
+def first_index(x: np.ndarray) -> tuple[np.ndarray, Any]:
+    """Keep the index of the first iteration, and return it as well."""
+    first, out = None, np.zeros(6)
+    for i in range(6):
+        if first is None:
+            first = i
+        out[i] = x[i] - x[first]
+    return out, first
+
+
+def next_index(x: np.ndarray) -> np.ndarray:
+    """Use an expression of the index in the iteration after."""
+    out, j = np.zeros(6), 0
+    for i in range(5):
+        out[i] = x[j] + 1.0
+        j = i + 1
+    return out
+
+
+def index_in_tuple(x: np.ndarray) -> np.ndarray:
+    """Keep the index in a tuple and as the default of a function."""
+    out, kept, read = np.zeros(6), (0,), lambda k=0: k
+    for i in range(6):
+        out[i] = x[kept[0]] + x[read()]
+        kept = (i,)
+        read = lambda k=i: k  # noqa: E731
+    return out
+
+
+def index_of_outer_loop(x: np.ndarray) -> np.ndarray:
+    """Save the index of an inner loop for the next outer iteration."""
+    out, prev = np.zeros(6), 0
+    for i in range(4):
+        for j in range(5):
+            out[j] += x[prev] * x[i]
+            prev = j
+    return out
+
+
+def first_row_kept(x: np.ndarray) -> np.ndarray:
+    """Keep a view of the first row."""
+    a = x.reshape(3, 2).copy()
+    first = None
+    for i in range(3):
+        if first is None:
+            first = a[i]
+        a[i] = first + 1.0
+    return a
+
+
+def first_row_sum(x: np.ndarray) -> Any:
+    """Keep a view of the first row beside a running scalar."""
+    a, first, total = x.reshape(3, 2), None, 0.0
+    for i in range(3):
+        if first is None:
+            first = a[i]
+        total += (a[i] * first).sum()
+    return total
+
+
+def first_result_kept(x: np.ndarray) -> np.ndarray:
+    """Keep the temporary array of the first iteration."""
+    a, out, first = x.reshape(3, 2), np.zeros((3, 2)), None
+    for i in range(3):
+        row = a[i] * 2.0
+        if first is None:
+            first = row
+        out[i] = row + first
+    return out
+
+
+def last_row_read(x: np.ndarray) -> np.ndarray:
+    """Read the row of the iteration before."""
+    a, out = x.reshape(3, 2), np.zeros((3, 2))
+    before = a[0]
+    for i in range(3):
+        row = a[i]
+        out[i] = row - before
+        before = row
+    return out
+
+
+@pytest.mark.parametrize("fn", [
+    lag_product, first_index, next_index, index_in_tuple, index_of_outer_loop, first_row_kept, first_row_sum,
+    first_result_kept, last_row_read], ids=lambda fn: fn.__name__)
+def test_value_kept_from_an_earlier_iteration(fn: Callable[..., Any]) -> None:
+    """An index, a view or a temporary of an earlier iteration is not read as that of the current one."""
+    _compare(fn, _vector, replayed=True)
+
+
 def test_integer_argument_keeps_its_type() -> None:
     """An integer beside an array is a Python number, for every element type (bug 21)."""
     def scale(x: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
