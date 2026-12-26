@@ -78,6 +78,26 @@ SAME_THREAD_SCRIPT = """
     assert float(pair[0][0]) == 3.0, pair
 """
 
+# The same on the lazy layer's strict arrays, whose C core learns its call
+# sites at the first small operation.
+LAZY_SAME_THREAD_SCRIPT = """
+    import operator, sys
+    import hotkernels
+
+    lazy = hotkernels.get_lazy(strict=True)
+    hotkernels.fuse.enable()
+    warm = (lazy.ones(8), lazy.ones(8))
+    call = compile("operator.mul(*warm)", "<profile>", "exec")
+    names = {"operator": operator, "warm": warm}
+    sys.setprofile(lambda frame, event, arg: exec(call, names))
+    warm[0] + warm[1]
+    sys.setprofile(None)
+    pair = (lazy.ones(8) * 3.0, lazy.ones(8) * 2.0)
+    exec("for _ in range(3): operator.mul(*pair)", {"operator": operator, "pair": pair})
+    first, = hotkernels.gather(pair[0])
+    assert float(first[0]) == 3.0, first
+"""
+
 
 @pytest.fixture
 def installed() -> Iterator[None]:
@@ -156,23 +176,35 @@ def test_temporary_is_still_reused(installed: None) -> None:
 
 
 def test_lazy_core_does_not_reuse_weakly_referenced_array() -> None:
-    """The lazy layer's own operators leave an array that a weak reference reaches alone."""
-    lazy = hotkernels.get_lazy()
+    """The lazy layer's own operators leave an array that a weak reference reaches alone.
+
+    The arrays are strict: small results are then `LazyArray`s, which only the
+    core reuses. Its count shows that it does reuse one nothing refers to, so
+    that the test cannot pass because the core stood aside.
+    """
+    lazy = hotkernels.get_lazy(strict=True)
+    core = pytest.importorskip("hotkernels._core")
     hotkernels.fuse.enable()
     try:
-        ones = lazy.asarray(np.ones(SIZE))
+        ones = lazy.ones(SIZE)
+        before = core.elide_count()
         for _ in range(3):  # the core learns its call sites at the first operation
             (ones + 1.0) * ones
+        after = core.elide_count()
+        assert after > before
         left, result = _kept_weakly(lambda make: make() * ones, lambda: ones + 1.0)
         assert left is None
-        np.testing.assert_array_equal(np.asarray(result), np.full(SIZE, 2.0))
+        assert core.elide_count() == after
+        values, = hotkernels.gather(result)
+        np.testing.assert_array_equal(values, np.full(SIZE, 2.0))
     finally:
         hotkernels.fuse.disable()
 
 
-@pytest.mark.parametrize("script", [THREAD_SCRIPT, SAME_THREAD_SCRIPT], ids=["other_thread", "same_thread"])
-def test_install_learns_only_from_its_own_calls(script: str) -> None:
-    """A call made while `install()` learns its call sites does not make later calls overwrite their inputs."""
+@pytest.mark.parametrize("script", [THREAD_SCRIPT, SAME_THREAD_SCRIPT, LAZY_SAME_THREAD_SCRIPT],
+                         ids=["other_thread", "same_thread", "lazy_same_thread"])
+def test_calibration_learns_only_from_its_own_calls(script: str) -> None:
+    """A call made while the call sites are being learned does not make later calls overwrite their inputs."""
     done = subprocess.run([sys.executable, "-c", textwrap.dedent(script)], capture_output=True, text=True,
                           timeout=SCRIPT_TIMEOUT_S)
     assert done.returncode == 0, done.stderr
