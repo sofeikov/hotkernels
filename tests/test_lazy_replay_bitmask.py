@@ -401,6 +401,7 @@ def test_where_bitmask_lowering_and_exactness() -> None:
     )
 
 
+@pytest.mark.filterwarnings("ignore:Setting the shape on a NumPy array:DeprecationWarning")
 def test_azimint_naive_and_mandelbrot2_replay_end_to_end() -> None:
     """Full `azimint_naive` and `mandelbrot2` (including fast-escaping region) replay bit-exact."""
     import azimint_naive_numpy as az

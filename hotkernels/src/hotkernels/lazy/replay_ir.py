@@ -304,7 +304,9 @@ def _dtype_to_typenum(dtype: np.dtype) -> int:
     """
     dt = np.dtype(dtype)
     tn = _DTYPE_TO_TYPENUM.get(dt)
-    if tn is None:
+    # A dictionary finds `np.longlong` under `np.int64`, since types of one size and kind are equal, and it finds
+    # a type with metadata under the one without. A program can tell both apart.
+    if tn is None or _TYPENUM_TO_DTYPE[tn].num != dt.num or dt.metadata is not None:
         raise _TraceAbort(f"unsupported dtype {dt}")
     return tn
 

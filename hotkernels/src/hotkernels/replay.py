@@ -186,6 +186,8 @@ class _ReturnTemplate:
         val = val._as_view()
         if val._view:
             root = self._tracer.root_buf(val._buf_id)
+            if root in self._tracer.reshaped_roots:
+                raise _TraceAbort("returning an array whose shape was set in place")
             if root in self._tracer.lazy_inputs:
                 raise _TraceAbort("returning view of lazy input array unsupported")
             buf_id = val._buf_id
@@ -202,6 +204,9 @@ class _ReturnTemplate:
         if val._len_dyn_idx >= 0 and val._buf_id in self.output_bufs:
             raise _TraceAbort("returning one selection twice")
         self.output_bufs.add(val._buf_id)
+        if val._len_dyn_idx >= 0 and val._val.base is not None:
+            # `np.nonzero` returns a view of a column, which `base_slot` asks for.
+            return self._add(kind=_replay.RET_ARRAY, slot=val._buf_id, base_slot=val._buf_id)
         return self._add(kind=_replay.RET_ARRAY, slot=val._buf_id)
 
 
