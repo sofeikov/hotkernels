@@ -2307,7 +2307,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         replay_g_stats.fp_fallbacks++;
         goto discard_and_fallback;
     }
-    if (PyErr_Occurred()) goto runtime_fallback;
+    if (last_may_raise && PyErr_Occurred()) goto runtime_fallback;
 
     PyObject *ret = build_return_node(t, t->ret_root);
     if (ret == NULL) {
