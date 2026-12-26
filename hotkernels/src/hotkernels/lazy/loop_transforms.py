@@ -14,7 +14,7 @@ import struct
 from dataclasses import dataclass
 from typing import Any
 
-from . import dependences
+from . import dependences, replay_ir, replay_opt
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +129,9 @@ def _root_1d_contiguous(bufs: list[Any], bid: int) -> tuple[int, int] | None:
         return None
     info = bufs[bid]
     if int(info.parent) >= 0 or len(info.shape) != 1 or int(info.shape[0]) < 1:
+        return None
+    if int(info.len_dyn_idx) >= 0:
+        # The shape is the capacity; how many elements are in use is known only at run time.
         return None
     replay = _replay()
     itemsize = int(replay._typenum_to_dtype(info.typenum).itemsize)
@@ -378,16 +381,12 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
     binary_gen = int(codes.OP_UFUNC_BINARY)
     reduce_code = int(codes.OP_REDUCE)
     red_sum = int(codes.RED_SUM)
-    red_scalar_flag = int(codes.RED_FLAG_SCALAR_OUT)
     set_elem = int(codes.OP_SET_ELEM)
 
     def is_sum_all(op: dict[str, Any]) -> bool:
-        """Return True for a scalar-returning float64 sum reduction."""
-        return (
-            int(op.get("opcode", -1)) == reduce_code
-            and int(op.get("subop", -1)) == red_sum
-            and bool(int(op.get("k", 0)) & red_scalar_flag)
-        )
+        """Return True for a scalar-returning float64 sum without `where` or `initial`."""
+        return (int(op.get("opcode", -1)) == reduce_code and int(op.get("subop", -1)) == red_sum
+                and replay_opt._is_plain_f64_sum(op))
 
     if not ops or int(ops[-1].get("opcode", -1)) != set_elem or ops[-1].get("idx_exprs") is None:
         return None
@@ -604,16 +603,12 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
     scalar_ufunc = int(codes.OP_UFUNC_SCALAR)
     reduce_code = int(codes.OP_REDUCE)
     red_sum = int(codes.RED_SUM)
-    red_scalar_flag = int(codes.RED_FLAG_SCALAR_OUT)
     set_elem = int(codes.OP_SET_ELEM)
 
     def is_sum_all(op: dict[str, Any]) -> bool:
-        """Return True for a scalar-returning float64 sum reduction."""
-        return (
-            int(op.get("opcode", -1)) == reduce_code
-            and int(op.get("subop", -1)) == red_sum
-            and bool(int(op.get("k", 0)) & red_scalar_flag)
-        )
+        """Return True for a scalar-returning float64 sum without `where` or `initial`."""
+        return (int(op.get("opcode", -1)) == reduce_code and int(op.get("subop", -1)) == red_sum
+                and replay_opt._is_plain_f64_sum(op))
 
     allowed = {unary_gen, binary_gen, scalar_ufunc, reduce_code, set_elem}
     if not ops or any(int(op.get("opcode", -1)) not in allowed for op in ops):
@@ -1233,8 +1228,93 @@ def _pair_loops(ops: list[dict[str, Any]]) -> list[tuple[int, int, dict[str, Any
     return pairs
 
 
-def lower_loops(ops: list[dict[str, Any]], bufs: list[Any],
-                classes: list[Any]) -> list[str]:
+def _reads_and_writes(op: dict[str, Any]) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+    """Return the scalar slots and buffers that an op reads and writes.
+
+    Args:
+        op: Tape op dict.
+
+    Returns:
+        `(reads, writes)`, each a set of `("scalar", slot)` and `("buffer", id)`.
+    """
+    scalar_reads, _written = dependences._scalar_reads_writes(op)
+    # `OP_FUSED_SCALAR_LOOP` loads all its registers from their slots and stores them back.
+    registers = [int(slot) for slot in op.get("flap", {}).get("reg_slots", ())]
+    buffer_reads, _written_buf = replay_ir._op_reads_writes(op)
+    reads = {("scalar", int(slot)) for slot in (*scalar_reads, *registers)}
+    reads |= {("buffer", int(bid)) for bid in buffer_reads}
+    writes = {("scalar", int(slot)) for slot in replay_opt._scalar_writes(op)}
+    writes |= {("buffer", int(bid)) for bid in replay_ir._op_writes(op)}
+    return reads, writes
+
+
+def _read_first(path: list[dict[str, Any]], names: set[tuple[str, int]]) -> bool:
+    """Say whether a path of ops reads one of `names` before it writes it again.
+
+    Args:
+        path: Tape ops in the order they run.
+        names: Scalar slots and buffers, as `_reads_and_writes` names them.
+
+    Returns:
+        True when some value is read that was written before the path began.
+    """
+    codes = _replay()._replay
+    waiting = set(names)
+    depth = 0
+    for op in path:
+        oc = int(op.get("opcode", -1))
+        if oc == int(codes.OP_LOOP_BEGIN):
+            depth += 1
+        elif oc == int(codes.OP_LOOP_END):
+            depth = max(depth - 1, 0)
+        elif oc == int(codes.OP_LOOP_BREAK_IF_ZERO):
+            # What follows may not run, so no later write counts.
+            depth = len(path)
+        reads, writes = _reads_and_writes(op)
+        if reads & waiting:
+            return True
+        if depth == 0:
+            # A loop may run zero times, so only a write outside later loops replaces the value for certain.
+            waiting -= writes
+    return False
+
+
+def _values_leave_loop(ops: list[dict[str, Any]], bpos: int, epos: int, live_scalars: set[int],
+                       live_bufs: set[int]) -> bool:
+    """Say whether something outside a loop uses a scalar or a scratch array that its body computes.
+
+    The batch lowerings compute these values into buffers of their own, one row for each iteration, and leave the
+    slot or the buffer of the body as it was. For example `for i in range(n): t = x[i] * 2; y[i] = t` can be
+    batched, but not when the function goes on to return `t`.
+
+    Args:
+        ops: Tape ops list.
+        bpos: Position of the loop's BEGIN marker.
+        epos: Position of its END marker.
+        live_scalars: Scalar slots that the function returns.
+        live_bufs: Buffers that the function returns.
+
+    Returns:
+        True when the loop must leave the values of its last iteration behind.
+    """
+    codes = _replay()._replay
+    names: set[tuple[str, int]] = set()
+    for op in ops[bpos + 1:epos]:
+        if int(op.get("opcode", -1)) != int(codes.OP_SET_ELEM):
+            names |= _reads_and_writes(op)[1]
+    if names & ({("scalar", slot) for slot in live_scalars} | {("buffer", bid) for bid in live_bufs}):
+        return True
+    if _read_first(ops[epos + 1:], names):
+        return True
+    return any(
+        _read_first(ops[epos + 1:end] + ops[begin + 1:bpos], names)
+        for begin, end in replay_opt._loop_spans(ops) if begin < bpos and epos < end
+    )
+
+
+def lower_loops(ops: list[dict[str, Any]], bufs: list[Any], classes: list[Any],
+                live_scalars: set[int] | frozenset[int] = frozenset(),
+                live_bufs: set[int] | frozenset[int] = frozenset()) -> list[str]:
     """Apply dependence-proven loop transformations in place.
 
     Args:
@@ -1242,6 +1322,8 @@ def lower_loops(ops: list[dict[str, Any]], bufs: list[Any],
         bufs: Tape buffer metadata list, modified in place with synthesized buffers.
         classes: Classifications for the original loop nodes, aligned with
             the paired markers in tape order.
+        live_scalars: Scalar slots that the function returns.
+        live_bufs: Buffer IDs that the function returns, or returns views of.
 
     Returns:
         Names of the transformations applied, in application order.
@@ -1277,7 +1359,12 @@ def lower_loops(ops: list[dict[str, Any]], bufs: list[Any],
         result: tuple[list[dict[str, Any]], int] | list[dict[str, Any]] | None = None
         kind = ""
         try:
-            if cls.kind == dependences.INDEPENDENT:
+            if cls.kind == dependences.INDEPENDENT and _values_leave_loop(
+                    ops, bpos, epos, set(live_scalars), set(live_bufs)):
+                # The fused scalar loop leaves every scalar in its slot, as the loop itself does.
+                result = _fused_scalar_loop_body(body, bufs, target_slot, start, count)
+                kind = FUSED_SCALAR_LOOP
+            elif cls.kind == dependences.INDEPENDENT:
                 result = _scalar_elementwise_body(body, bufs, target_slot, start, count)
                 kind = SCALAR_ELEMENTWISE_BATCH
                 if result is None:

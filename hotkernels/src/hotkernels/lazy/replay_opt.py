@@ -1,6 +1,7 @@
 """Bit-exact tape optimizer: local CSE, AOT fused-kernel matching, DCE, and scratch reuse."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,7 @@ from .replay_ir import (
     _fused_table,
     _op_reads_writes,
     _op_writes,
+    _op_writes_scalar,
     _replay,
     _root_of,
     _typenum_to_dtype,
@@ -33,6 +35,25 @@ FUSED_MAX_DESCS = 257
 # Element byte widths for float64 (`double`) and float32 (`float`).
 FUSED_ELEMENT_BYTES = 8
 FUSED_ELEMENT_BYTES_F32 = 4
+# Elements a fused kernel loads and stores together: `kblock` in `_fused.c`. A kernel computes a length that is
+# no multiple of this with a last block that ends with the array and overlaps the one before; a length below it is
+# computed one element at a time.
+FUSED_KERNEL_BLOCK = 8
+FUSED_KERNEL_BLOCK_F32 = 16
+
+
+@dataclass
+class _LiveRanges:
+    """The tape positions between which each buffer holds a value that is still needed."""
+
+    # Position of the first op that reads or writes a buffer, by buffer ID.
+    first: dict[int, int]
+    # Position of the last op that reads or writes a buffer, by buffer ID.
+    last: dict[int, int]
+    # IDs of buffers whose first access writes every element that is read later.
+    starts_full: set[int]
+    # IDs of buffers that some op writes in part, in place or through a view.
+    partly_written: set[int]
 
 
 def _is_fusible_float_typenum(typenum: int) -> bool:
@@ -43,6 +64,18 @@ def _is_fusible_float_typenum(typenum: int) -> bool:
 def _elem_bytes_for(typenum: int) -> int:
     """Return element size in bytes for `NPY_FLOAT` (4) or `NPY_DOUBLE` (8)."""
     return FUSED_ELEMENT_BYTES_F32 if typenum == _replay.NPY_FLOAT else FUSED_ELEMENT_BYTES
+
+
+def _kernel_block_for(typenum: int) -> int:
+    """Return the block length of the fused kernels of one element type.
+
+    Args:
+        typenum: `NPY_FLOAT` or `NPY_DOUBLE`.
+
+    Returns:
+        The number of elements a kernel loads before it stores any of them.
+    """
+    return FUSED_KERNEL_BLOCK_F32 if typenum == _replay.NPY_FLOAT else FUSED_KERNEL_BLOCK
 
 
 def _active_inexact() -> bool:
@@ -424,6 +457,70 @@ def _scalar_desc_of(op: dict[str, Any], side: int) -> tuple[int, int, float]:
     return (0, -1, float(op.get(f"c{side}", 0.0)))
 
 
+def _scalar_writes(op: dict[str, Any]) -> list[int]:
+    """Return the scalar slots that a tape instruction writes.
+
+    Args:
+        op: Tape instruction dictionary.
+
+    Returns:
+        List of scalar slot IDs. `OP_FUSED_SCALAR_LOOP` writes the slots of all its registers.
+    """
+    if op["opcode"] == _replay.OP_FUSED_SCALAR_LOOP:
+        return [int(sid) for sid in op.get("flap", {}).get("reg_slots", ()) if int(sid) >= 0]
+    out = op.get("out")
+    if _op_writes_scalar(op) and isinstance(out, int) and out >= 0:
+        return [out]
+    return []
+
+
+def _split_in_place_elem(op: dict[str, Any], bufs: list[_BufInfo]) -> list[dict[str, Any]]:
+    """Split an in-place `OP_FUSED_ELEM` so that no element is read after it was written.
+
+    A kernel loads a block from every input before it stores the block, so it may write where it reads. Only the
+    last block of a length that is no multiple of the block is different: it overlaps the one before it, and would
+    read elements that are already updated. The call is therefore made in two parts, as `_fused.c` does: the whole
+    blocks, and the elements left over, which are fewer than a block and are computed one at a time.
+
+    For example, `w -= lr * g` on 100 float32 elements becomes one call on elements 0 to 95 and one on 96 to 99.
+
+    Args:
+        op: The `OP_FUSED_ELEM` instruction. Its buffers are contiguous and of one shape.
+        bufs: Tape buffer metadata list; views of the two parts are appended to it.
+
+    Returns:
+        `[op]` when the output is none of the inputs or the length is a whole number of blocks, otherwise the
+        instructions of the two parts.
+    """
+    out_b = op["out"]
+    typenum = bufs[out_b].typenum
+    n = int(op["n"])
+    block = _kernel_block_for(typenum)
+    whole = n - n % block
+    out_root = _root_of(bufs, out_b)
+    if whole in (0, n) or all(_root_of(bufs, b) != out_root for b in op["in_bufs"]):
+        return [op]
+    itemsize = _elem_bytes_for(typenum)
+    parts: list[dict[str, Any]] = []
+    for start, length in ((0, whole), (whole, n - whole)):
+        views: dict[int, int] = {}
+        for bid in (*op["in_bufs"], out_b):
+            if bid in views:
+                continue
+            views[bid] = len(bufs)
+            bufs.append(_BufInfo(
+                kind=_replay.BUF_VIEW,
+                typenum=typenum,
+                shape=(length,),
+                strides=(itemsize,),
+                parent=bid,
+                offset=start * itemsize,
+                contiguous=True,
+            ))
+        parts.append({**op, "in_bufs": tuple(views[b] for b in op["in_bufs"]), "out": views[out_b], "n": length})
+    return parts
+
+
 def _fuse_elementwise_dags(
     ops: list[dict[str, Any]],
     bufs: list[_BufInfo],
@@ -597,6 +694,7 @@ def _fuse_elementwise_dags(
             leaf_bufs: dict[int, int] = {}
             leaf_by_key: dict[tuple[Any, ...], Any] = {}
             leaf_first_use: dict[int, int] = {}
+            slot_first_use: dict[int, int] = {}
             op_idx_to_node: dict[int, Any] = {}
             counter = [0]
 
@@ -616,6 +714,14 @@ def _fuse_elementwise_dags(
                 leaf_bufs[id(node)] = bid
                 leaf_by_key[key] = node
                 return node
+
+            def _scalar_arg(op: dict[str, Any], side: int, use_idx: int) -> float:
+                """Return the constant of a scalar operand, or the placeholder of its slot read at `use_idx`."""
+                kind, slot, value = _scalar_desc_of(op, side)
+                if kind != 1:
+                    return value
+                slot_first_use[slot] = min(use_idx, slot_first_use.get(slot, use_idx))
+                return _alloc_placeholder(slot)
 
             def _build_node(idx: int) -> Any:
                 """Recursively build a `fuse.Node` for `seg[idx]` and inline eligible producers."""
@@ -637,8 +743,7 @@ def _fuse_elementwise_dags(
                     sub = op.get("subop")
                     in_bufs = op["in_bufs"]
                     if sub == _replay.BCAST_SCALAR_L or in_bufs[0] < 0:
-                        k, s, cv = _scalar_desc_of(op, 0)
-                        args.append(_alloc_placeholder(s) if k == 1 else cv)
+                        args.append(_scalar_arg(op, 0, idx))
                         in_b = in_bufs[1]
                         if _can_inline(in_b, idx) and def_pos[in_b] not in consumed:
                             args.append(_build_node(def_pos[in_b]))
@@ -650,8 +755,7 @@ def _fuse_elementwise_dags(
                             args.append(_build_node(def_pos[in_b]))
                         else:
                             args.append(_make_leaf(in_b, idx))
-                        k, s, cv = _scalar_desc_of(op, 1)
-                        args.append(_alloc_placeholder(s) if k == 1 else cv)
+                        args.append(_scalar_arg(op, 1, idx))
                     else:
                         for b in in_bufs[:2]:
                             if _can_inline(b, idx) and def_pos[b] not in consumed:
@@ -668,8 +772,7 @@ def _fuse_elementwise_dags(
                         args.append(_make_leaf(cond_b, idx))
                     for side, b in ((0, x_b), (1, y_b)):
                         if b < 0:
-                            k, s, cv = _scalar_desc_of(op, side)
-                            args.append(_alloc_placeholder(s) if k == 1 else cv)
+                            args.append(_scalar_arg(op, side, idx))
                         elif _can_inline(b, idx) and def_pos[b] not in consumed:
                             args.append(_build_node(def_pos[b]))
                         else:
@@ -702,7 +805,8 @@ def _fuse_elementwise_dags(
             ):
                 continue
 
-            # Ensure no intervening op between min(dag) and root_idx writes to any leaf root or out_b.
+            # The whole DAG is computed where its root stands. Ensure that no op between the first use of an
+            # operand and the root writes the operand: a leaf's root buffer, or a scalar slot.
             dag_indices = set(op_idx_to_node.keys())
             if trailing_copy:
                 dag_indices.add(root_idx)
@@ -727,6 +831,8 @@ def _fuse_elementwise_dags(
                     if wr in leaf_first_use and mid > leaf_first_use[wr]:
                         blocked = True
                         break
+                if any(mid > slot_first_use.get(sid, root_idx) for sid in _scalar_writes(seg[mid])):
+                    blocked = True
                 if blocked:
                     break
             if blocked:
@@ -815,10 +921,15 @@ def _fuse_elementwise_dags(
                                 new_op[f"in_scalar{pos}"] = scalar_slots[si]
                             else:
                                 new_op[f"c{pos}"] = scalar_consts[si]
-                        replacements[root_idx] = [new_op]
+                        replacements[root_idx] = _split_in_place_elem(new_op, bufs)
                         consumed.update(dag_indices - {root_idx})
                         continue
 
+            # A program is given addresses and strides only, and reads every array as its own element type.
+            # The planner may keep an operand of another type, such as a mask, as an array.
+            scalar_arrays = [slot for kind, slot in zip(scalar_kinds, scalar_slots) if kind == 2]
+            if any(not _is_float_buf(bufs, b, out_tn) for b in (*array_bufs, *scalar_arrays)):
+                continue
             # Mirror `_fused.c:exec_program_raw` layout and short-run gates before compiling.
             target_check_b = out_b
             step0 = group.steps[0]
@@ -1061,6 +1172,27 @@ def _buf_nelems(b: _BufInfo) -> int:
     for d in b.shape:
         n *= int(d)
     return n
+
+
+def _is_bm_branch(bufs: list[_BufInfo], bid: int, out_b: int) -> bool:
+    """Return True when a bitmask `where` may read `bid` element for element beside its output.
+
+    `bm_where` and `bm_maskfill` walk their operands as flat arrays of the output's length and element type.
+    An operand that must be broadcast, or is of another type or length, is left to `OP_WHERE`.
+
+    Args:
+        bufs: Tape buffer metadata list.
+        bid: Buffer ID of the branch, or -1 for a scalar branch.
+        out_b: Buffer ID of the result.
+
+    Returns:
+        True for a scalar, and for a contiguous array of the output's shape, element type and length slot.
+    """
+    if bid < 0:
+        return True
+    branch, out = bufs[bid], bufs[out_b]
+    return (_is_contig_buf(bufs, bid) and branch.kind != _replay.BUF_BITMASK and branch.typenum == out.typenum
+            and branch.shape == out.shape and branch.len_dyn_idx == out.len_dyn_idx)
 
 
 def _is_bm_producer_op(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
@@ -1386,6 +1518,7 @@ def _lower_bitmasks(
             if (bufs[msk_b].kind == _replay.BUF_BITMASK
                     and _is_contig_buf(bufs, out_b)
                     and bufs[msk_b].shape == bufs[out_b].shape
+                    and bufs[msk_b].len_dyn_idx == bufs[out_b].len_dyn_idx
                     and _typenum_to_dtype(bufs[out_b].typenum).itemsize in (1, 4, 8, 16)):
                 new_op = {
                     "opcode": _replay.OP_BM_MASKFILL,
@@ -1403,8 +1536,9 @@ def _lower_bitmasks(
             if (bufs[msk_b].kind == _replay.BUF_BITMASK
                     and _is_contig_buf(bufs, out_b)
                     and bufs[msk_b].shape == bufs[out_b].shape
-                    and (x_b < 0 or _is_contig_buf(bufs, x_b))
-                    and (y_b < 0 or _is_contig_buf(bufs, y_b))
+                    and bufs[msk_b].len_dyn_idx == bufs[out_b].len_dyn_idx
+                    and _is_bm_branch(bufs, x_b, out_b)
+                    and _is_bm_branch(bufs, y_b, out_b)
                     and _typenum_to_dtype(bufs[out_b].typenum).itemsize in (1, 4, 8, 16)):
                 if y_b == out_b and x_b >= 0 and x_b != out_b:
                     lowered.append({
@@ -1449,9 +1583,20 @@ def _lower_bitmasks(
         for w in _op_writes(op):
             write_counts[w] = write_counts.get(w, 0) + 1
 
+    # `buf_ver` counts the writes to each root buffer, so that a write through a view of an operand is seen too.
     cmp_defs: dict[int, tuple[int, dict[str, Any], int, int]] = {}
     buf_ver: dict[int, int] = {}
     scalar_ver: dict[int, int] = {}
+
+    def _version(bid: int) -> int:
+        """Return how often the memory that `bid` lies in has been written so far."""
+        return buf_ver.get(_root_of(bufs, bid), 0)
+
+    def _count_write(bid: int) -> None:
+        """Count one write to the memory that `bid` lies in."""
+        root = _root_of(bufs, bid)
+        buf_ver[root] = buf_ver.get(root, 0) + 1
+
     dead_indices: set[int] = set()
     fused_range: list[dict[str, Any]] = []
     for op in lowered:
@@ -1467,8 +1612,8 @@ def _lower_bitmasks(
             s_v = scalar_ver.get(s_id, 0) if s_id >= 0 else 0
             idx = len(fused_range)
             fused_range.append(op)
-            buf_ver[out_b] = buf_ver.get(out_b, 0) + 1
-            cmp_defs[out_b] = (idx, op, buf_ver.get(src_b, 0), s_v)
+            _count_write(out_b)
+            cmp_defs[out_b] = (idx, op, _version(src_b), s_v)
             continue
         if oc == _replay.OP_BM_BINOP:
             m1, m2 = op["in_bufs"][0], op["in_bufs"][1]
@@ -1487,8 +1632,8 @@ def _lower_bitmasks(
                 sid1 = int(op1.get("in_scalar0", -1))
                 sid2 = int(op2.get("in_scalar0", -1))
                 if (src1 == src2
-                        and buf_ver.get(src1, 0) == src_v1
-                        and buf_ver.get(src2, 0) == src_v2
+                        and _version(src1) == src_v1
+                        and _version(src2) == src_v2
                         and (sid1 < 0 or scalar_ver.get(sid1, 0) == s_v1)
                         and (sid2 < 0 or scalar_ver.get(sid2, 0) == s_v2)):
                     range_op: dict[str, Any] = {
@@ -1506,17 +1651,12 @@ def _lower_bitmasks(
                     cmp_defs.pop(m1, None)
                     cmp_defs.pop(m2, None)
                     fused_range.append(range_op)
-                    buf_ver[out_b] = buf_ver.get(out_b, 0) + 1
+                    _count_write(out_b)
                     continue
-        if op.get("opcode") in (
-            _replay.OP_UFUNC_SCALAR, _replay.OP_DYN_TO_SCALAR, _replay.OP_BUF_TO_SCALAR,
-            _replay.OP_GET_ELEM, _replay.OP_FUSED_REDUCE, _replay.OP_BM_REDUCE,
-        ) or (oc == _replay.OP_REDUCE and bool(int(op.get("k", 0)) & _replay.RED_FLAG_SCALAR_OUT)):
-            so = op.get("out")
-            if isinstance(so, int) and so >= 0:
-                scalar_ver[so] = scalar_ver.get(so, 0) + 1
+        for sid in _scalar_writes(op):
+            scalar_ver[sid] = scalar_ver.get(sid, 0) + 1
         for w in _op_writes(op):
-            buf_ver[w] = buf_ver.get(w, 0) + 1
+            _count_write(w)
             cmp_defs.pop(w, None)
         fused_range.append(op)
 
@@ -1536,8 +1676,10 @@ def _lower_bitmasks(
             src_b, msk_b = op["in_bufs"][0], op["in_bufs"][1]
             dst_b = op["out"]
             if src_b != dst_b and msk_b != dst_b:
-                comp_defs[dst_b] = (src_b, msk_b, buf_ver.get(src_b, 0), buf_ver.get(msk_b, 0))
-            buf_ver[dst_b] = buf_ver.get(dst_b, 0) + 1
+                comp_defs[dst_b] = (src_b, msk_b, _version(src_b), _version(msk_b))
+            else:
+                comp_defs.pop(dst_b, None)
+            _count_write(dst_b)
             fused_scatter.append(op)
             continue
         if oc == _replay.OP_SCATTER_2D:
@@ -1548,13 +1690,13 @@ def _lower_bitmasks(
             dc = comp_defs.get(cc)
             dv = comp_defs.get(vc) if vc >= 0 else None
             if (dr is not None and dc is not None and dr[1] == dc[1]
-                    and buf_ver.get(dr[0], 0) == dr[2] and buf_ver.get(dr[1], 0) == dr[3]
-                    and buf_ver.get(dc[0], 0) == dc[2] and buf_ver.get(dc[1], 0) == dc[3]
+                    and _version(dr[0]) == dr[2] and _version(dr[1]) == dr[3]
+                    and _version(dc[0]) == dc[2] and _version(dc[1]) == dc[3]
                     and _root_of(bufs, dr[0]) != dst_root
                     and _root_of(bufs, dc[0]) != dst_root
                     and _root_of(bufs, dr[1]) != dst_root
                     and (vc < 0 or (dv is not None and dv[1] == dr[1]
-                                    and buf_ver.get(dv[0], 0) == dv[2]
+                                    and _version(dv[0]) == dv[2]
                                     and _root_of(bufs, dv[0]) != dst_root))):
                 sc_op: dict[str, Any] = {
                     "opcode": _replay.OP_BM_SCATTER_2D,
@@ -1563,12 +1705,12 @@ def _lower_bitmasks(
                 }
                 if vc < 0:
                     _copy_scalar_args(op, 0, sc_op, 0)
-                buf_ver[dst_b] = buf_ver.get(dst_b, 0) + 1
+                _count_write(dst_b)
                 comp_defs.pop(dst_b, None)
                 fused_scatter.append(sc_op)
                 continue
         for w in _op_writes(op):
-            buf_ver[w] = buf_ver.get(w, 0) + 1
+            _count_write(w)
             comp_defs.pop(w, None)
         fused_scatter.append(op)
     ops = fused_scatter
@@ -1612,12 +1754,27 @@ def _lower_bitmasks(
             if global_reads.get(next_id, 0) != 0 or global_writes.get(next_id, 0) != 1:
                 continue
             comp_pos = -1
+            depth = 0
             for k in range(begin_idx + 1, rot_pos):
                 op = ops[k]
-                if op["opcode"] == _replay.OP_BM_COMPRESS and op["out"] == next_id:
-                    comp_pos = k
+                if op["opcode"] == _replay.OP_LOOP_BEGIN:
+                    depth += 1
+                elif op["opcode"] == _replay.OP_LOOP_END:
+                    depth -= 1
+                elif op["opcode"] == _replay.OP_BM_COMPRESS and op["out"] == next_id:
+                    # In an inner loop the source would be compacted once for each inner iteration.
+                    comp_pos = k if depth == 0 else -1
                     break
             if comp_pos < 0:
+                continue
+            # A break between the compress and the swap leaves the loop with the old value in `canon_id`.
+            breaks_between = any(
+                ops[k]["opcode"] == _replay.OP_LOOP_BREAK_IF_ZERO for k in range(comp_pos + 1, rot_pos)
+            )
+            enclosed = any(b < begin_idx and end_idx < e for b, e in _loop_spans(ops))
+            later = ops[end_idx + 1:] + (ops[:begin_idx] if enclosed else [])
+            if breaks_between and (canon_id in output_buf_ids
+                                   or any(canon_id in _op_reads_writes(op)[0] for op in later)):
                 continue
             comp_op = ops[comp_pos]
             src_id, msk_id = comp_op["in_bufs"][0], comp_op["in_bufs"][1]
@@ -1656,10 +1813,285 @@ def _lower_bitmasks(
     return [op for op in ops if not op.get("_dead")]
 
 
+# Ufuncs that leave every floating-point flag as it is, on any input, a signalling NaN included. `np.absolute` and
+# the maxima are silent on real numbers only, so a complex operand is treated as one that may raise. Rounding
+# (`np.floor`, `np.rint`), the logical functions and `np.fabs` raise invalid for a signalling NaN and are left out.
+_SILENT_UFUNCS: frozenset[Any] = frozenset({
+    np.negative, np.positive, np.conjugate, np.copysign, np.signbit, np.absolute,
+    np.isnan, np.isinf, np.isfinite,
+    np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.not_equal,
+    np.maximum, np.minimum, np.fmax, np.fmin,
+})
+# Ufuncs that can raise a flag or a `ValueError` on whole numbers: a division by zero, a negative exponent.
+_LOUD_INTEGER_UFUNCS: frozenset[Any] = frozenset({
+    np.true_divide, np.floor_divide, np.remainder, np.fmod, np.power, np.reciprocal,
+})
+# Opcodes that only move bytes or test them.
+_SILENT_OPCODES: frozenset[int] = (
+    frozenset({
+        _replay.OP_COPY, _replay.OP_CONST_BYTES, _replay.OP_MGRID_2D,
+        _replay.OP_BM_PACK, _replay.OP_BM_UNPACK, _replay.OP_BM_CMP_SCALAR, _replay.OP_BM_CMP_ARRAY,
+        _replay.OP_BM_CMP_RANGE, _replay.OP_BM_UNARY_PRED, _replay.OP_BM_BINOP, _replay.OP_BM_NOT,
+    })
+    if _replay is not None
+    else frozenset()
+)
+# Opcodes that move bytes, and convert a scalar operand to the element type of their output on the way.
+_SCALAR_MOVE_OPCODES: frozenset[int] = (
+    frozenset({
+        _replay.OP_FILL, _replay.OP_WHERE, _replay.OP_BM_WHERE, _replay.OP_BM_MASKFILL, _replay.OP_MASK_ASSIGN,
+    })
+    if _replay is not None
+    else frozenset()
+)
+# Opcodes that store the number of selected elements in the slot `dyn_idx`, beside the selection itself.
+_COUNTING_OPCODES: frozenset[int] = (
+    frozenset({_replay.OP_BM_COMPRESS, _replay.OP_BM_NONZERO}) if _replay is not None else frozenset()
+)
+# Reductions that compare elements and do no arithmetic.
+_COMPARING_REDUCTIONS: frozenset[int] = (
+    frozenset({_replay.RED_MAX, _replay.RED_MIN}) if _replay is not None else frozenset()
+)
+
+
+def _is_plain_f64_sum(op: dict[str, Any]) -> bool:
+    """Return True for a float64 sum of all elements into a scalar, without `where`, `initial` or `dtype`.
+
+    Args:
+        op: An `OP_REDUCE` instruction with `subop` `RED_SUM`.
+
+    Returns:
+        True when `fuse_sum_squares_f64` computes the same number.
+    """
+    flags = int(op.get("k", 0))
+    changes = _replay.RED_FLAG_HAS_INITIAL | _replay.RED_FLAG_WHERE_FALSE
+    types = (*op.get("in_typenums", ()), op.get("out_typenum", _replay.NPY_DOUBLE))
+    return (bool(flags & _replay.RED_FLAG_SCALAR_OUT) and not flags & changes
+            and all(b < 0 for b in op["in_bufs"][1:])
+            and all(int(t) in (-1, _replay.NPY_DOUBLE) for t in types))
+
+
+def _is_whole_number_type(typenum: int) -> bool:
+    """Return True for a boolean or integer typenum."""
+    return _typenum_to_dtype(int(typenum)).kind in "biu"
+
+
+def _is_silent(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
+    """Say whether an op can be left out of the tape without a trace when nothing reads its result.
+
+    The engine finds NumPy's warnings and `FloatingPointError` from the processor's flags at the end of the tape,
+    and an index out of bounds or an empty selection from the op that meets it. An op that can raise a flag, or
+    fail, is therefore part of what the function does even if its result is unused. For example, the quotient in
+    `ratio = a / b; return b + 1.0` must still be computed, because `b` may hold a zero.
+
+    Args:
+        op: Tape instruction dictionary that writes a buffer.
+        bufs: Tape buffer metadata list.
+
+    Returns:
+        True only when the op raises no flag and cannot fail, whatever its operands hold.
+    """
+    oc = op["opcode"]
+    if oc in _SILENT_OPCODES:
+        return True
+    if oc in _SCALAR_MOVE_OPCODES:
+        # A constant was converted when it was recorded; the value of a slot is converted on each call.
+        converts = any(int(op.get(f"in_scalar{side}", -1)) >= 0 for side in (0, 1))
+        checks_count = oc == _replay.OP_BM_MASKFILL and op.get("subop") == _replay.BM_VAL_COMPRESSED
+        computes = oc == _replay.OP_MASK_ASSIGN and op.get("subop") == _replay.MASK_UFUNC
+        return not (converts or checks_count or computes)
+    if oc == _replay.OP_CAST:
+        return _is_whole_number_type(op["in_typenums"][0]) and op["out_typenum"] != _replay.NPY_HALF
+    if oc in (_replay.OP_UFUNC_UNARY, _replay.OP_UFUNC_BINARY, _replay.OP_MATMUL):
+        in_types = tuple(int(t) for t in op.get("in_typenums", ()) if int(t) >= 0)
+        if in_types and all(_is_whole_number_type(t) for t in (*in_types, bufs[op["out"]].typenum)):
+            return op.get("ufunc") not in _LOUD_INTEGER_UFUNCS
+        # Without recorded types the op is the float64 loop.
+        return op.get("ufunc") in _SILENT_UFUNCS and not any(_typenum_to_dtype(t).kind == "c" for t in in_types)
+    if oc == _replay.OP_ARGMIN:
+        return all(b < 0 or bufs[b].len_dyn_idx < 0 for b in op["in_bufs"])
+    if oc == _replay.OP_REDUCE:
+        in_type = int(op.get("in_typenums", (_replay.NPY_DOUBLE,))[0])
+        whole = _is_whole_number_type(in_type) and _is_whole_number_type(bufs[op["out"]].typenum)
+        compares = op.get("subop") in _COMPARING_REDUCTIONS and _typenum_to_dtype(in_type).kind != "c"
+        # The largest of a selection that turns out empty is an error, as is its position.
+        return (whole or compares) and all(b < 0 or bufs[b].len_dyn_idx < 0 for b in op["in_bufs"])
+    return False
+
+
+def _repeated_by_scatter(ops: list[dict[str, Any]], bufs: list[_BufInfo]) -> set[int]:
+    """Find gathers and shifts whose work a later scatter does again.
+
+    `scores[np.arange(n), y] -= 1` is recorded as a gather, a subtraction and an `OP_SCATTER` that adds to the
+    elements where they are. The scatter reads the same elements, checks the same indices and does the same
+    additions, so the first two ops can go when nothing else reads them.
+
+    Args:
+        ops: Tape instruction list.
+        bufs: Tape buffer metadata list.
+
+    Returns:
+        Buffer IDs of the results that the scatters compute again.
+    """
+    repeated: set[int] = set()
+    # Gather result -> (gathered buffer, column index buffer), until something writes to either.
+    gathers: dict[int, tuple[int, int]] = {}
+    # Gather results that one addition or subtraction has changed in place.
+    shifted: set[int] = set()
+    for op in ops:
+        oc = op["opcode"]
+        if oc == _replay.OP_SCATTER and op.get("subop") == _replay.SCATTER_ADD_2D_ARANGE:
+            repeated |= {bid for bid, pair in gathers.items() if pair == (op["out"], op["in_bufs"][0])}
+        out = op.get("out")
+        if (oc == _replay.OP_UFUNC_BINARY and op.get("ufunc") in (np.add, np.subtract) and out in gathers
+                and out not in shifted and tuple(op["in_bufs"]) == (out, -1)):
+            shifted.add(out)
+            continue
+        written = _op_writes(op)
+        written_roots = {_root_of(bufs, w) for w in written}
+        gathers = {
+            bid: pair for bid, pair in gathers.items()
+            if not written_roots & {_root_of(bufs, b) for b in (bid, *pair)}
+        }
+        shifted &= gathers.keys()
+        if oc == _replay.OP_GATHER_2D and op["in_bufs"][1] < 0:
+            gathers[op["out"]] = (op["in_bufs"][0], op["in_bufs"][2])
+    return repeated
+
+
+def _read_dyn_slots(ops: list[dict[str, Any]], bufs: list[_BufInfo], live_bufs: set[int]) -> set[int]:
+    """Collect the dynamic integer slots that the tape reads.
+
+    Args:
+        ops: Tape instruction list.
+        bufs: Tape buffer metadata list.
+        live_bufs: Buffer IDs that some op reads or that are returned.
+
+    Returns:
+        Slots read as a loop count, an index, a copied length or the length of a live buffer.
+    """
+    slots = {bufs[bid].len_dyn_idx for bid in live_bufs}
+    slots |= {slot for b in bufs for slot, _coeff in b.dyn_terms}
+    for op in ops:
+        if op["opcode"] not in _COUNTING_OPCODES:
+            slots.add(int(op.get("dyn_idx", -1)))
+        slots.add(int(op.get("count_dyn_idx", -1)))
+        for _const, terms in op.get("idx_exprs") or ():
+            slots |= {int(slot) for slot, _coeff in terms}
+        for step in op.get("flap", {}).get("steps", ()):
+            slots |= {int(slot) for slot, _coeff in step.get("terms", ())}
+    return slots
+
+
+def _with_ancestors(bufs: list[_BufInfo], ids: list[int]) -> list[int]:
+    """Return buffer IDs together with the buffers that they are views of.
+
+    Args:
+        bufs: Tape buffer metadata list.
+        ids: Buffer IDs to expand.
+
+    Returns:
+        Every ID of `ids` and each of its ancestors, once.
+    """
+    out: list[int] = []
+    seen: set[int] = set()
+    stack = list(ids)
+    while stack:
+        bid = stack.pop()
+        if bid in seen:
+            continue
+        seen.add(bid)
+        out.append(bid)
+        parent = bufs[bid].parent
+        if parent >= 0:
+            stack.append(parent)
+    return out
+
+
+def _is_reusable_kind(b: _BufInfo) -> bool:
+    """Return True for a buffer that lives in the shared scratch arena: an array or a bit mask."""
+    return b.kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK)
+
+
+def _may_skip_writes(ops: list[dict[str, Any]], begin: int, end: int) -> bool:
+    """Say whether a loop can end without having run its whole body once.
+
+    Args:
+        ops: Tape instruction list.
+        begin: Position of the loop's `OP_LOOP_BEGIN`.
+        end: Position of its `OP_LOOP_END`.
+
+    Returns:
+        True when the trip count is read from a slot or is zero, or when the body can break.
+    """
+    if int(ops[begin].get("count_dyn_idx", -1)) >= 0 or int(ops[begin].get("n", 0)) < 1:
+        return True
+    return any(ops[pos]["opcode"] == _replay.OP_LOOP_BREAK_IF_ZERO for pos in range(begin + 1, end))
+
+
+def _live_ranges(ops: list[dict[str, Any]], bufs: list[_BufInfo], pinned: set[int]) -> _LiveRanges:
+    """Compute how long each scratch buffer and bit mask must keep its memory.
+
+    Outside loops a buffer is needed from its first access to its last. Inside a loop the last access of one
+    iteration may be followed by an earlier one of the next, so a buffer keeps its memory for the whole loop
+    unless every iteration writes it in full before it reads it and nothing outside the loop touches it.
+
+    For example, in `wall = s > 0; for ...: u[wall] = 0; u[u > c] = c` the mask `wall` is read once in each
+    iteration, so its range is stretched to the end of the loop and the inner mask gets memory of its own.
+
+    Args:
+        ops: Tape instruction list.
+        bufs: Tape buffer metadata list.
+        pinned: Buffers that are used without an op that names them, such as a base whose view is returned.
+            They are live for the whole tape.
+
+    Returns:
+        The live range of each buffer that is accessed or pinned.
+    """
+    ranges = _LiveRanges({}, {}, set(), set())
+    first, last = ranges.first, ranges.last
+    for idx, op in enumerate(ops):
+        reads, written = _op_reads_writes(op)
+        for b in _with_ancestors(bufs, reads):
+            first.setdefault(b, idx)
+            last[b] = idx
+        for w in _op_writes(op):
+            is_full = (written == w and w not in reads and op["opcode"] not in PARTIAL_WRITE_OPCODES
+                       and _is_reusable_kind(bufs[w]))
+            if not is_full:
+                ranges.partly_written.update(_with_ancestors(bufs, [w]))
+            for anc in _with_ancestors(bufs, [w]):
+                if anc not in first:
+                    first[anc] = idx
+                    if anc == w and is_full:
+                        ranges.starts_full.add(anc)
+                last[anc] = idx
+
+    for bid in pinned:
+        if bid not in first and _is_reusable_kind(bufs[bid]):
+            first[bid], last[bid] = 0, len(ops)
+
+    # Innermost loops come first, so a range stretched over an inner loop is judged again for each outer one.
+    for loop_begin, loop_end in _loop_spans(ops):
+        may_skip = _may_skip_writes(ops, loop_begin, loop_end)
+        for bid in first:
+            if not _is_reusable_kind(bufs[bid]) or not (first[bid] < loop_end and last[bid] > loop_begin):
+                continue
+            leaves = first[bid] < loop_begin or last[bid] > loop_end
+            if leaves or bid not in ranges.starts_full or bid in ranges.partly_written:
+                if may_skip and first[bid] > loop_begin:
+                    # The first write may not happen: an outer iteration can then read the value of the one before.
+                    ranges.starts_full.discard(bid)
+                first[bid] = min(first[bid], loop_begin)
+                last[bid] = max(last[bid], loop_end)
+    return ranges
+
+
 def _optimize_tape(
     ops: list[dict[str, Any]],
     bufs: list[_BufInfo],
     output_buf_ids: set[int],
+    live_dyn_slots: frozenset[int] | set[int] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Apply bit-exact tape optimisations: CSE, AOT kernel fusion, DCE, and scratch reuse.
 
@@ -1667,6 +2099,7 @@ def _optimize_tape(
         ops: Recorded tape instructions.
         bufs: Buffer metadata list (updated in place for scratch reuse).
         output_buf_ids: Buffer IDs returned by the function.
+        live_dyn_slots: Dynamic integer slots returned by the function, such as the length of a selection.
 
     Returns:
         Optimised list of tape instructions.
@@ -1683,16 +2116,29 @@ def _optimize_tape(
         for w in _op_writes(op):
             write_counts[w] = write_counts.get(w, 0) + 1
 
+    rotated = {
+        bid for op in ops if op["opcode"] == _replay.OP_ROTATE
+        for bid in (*op.get("from_bufs", ()), *op.get("to_bufs", ()))
+    }
+
+    def _holds_one_value(bid: int) -> bool:
+        """Say whether a scratch buffer is written once, in full, and never through a view or a rotation."""
+        return (not bufs[bid].mutated and bufs[bid].kind == _replay.BUF_SCRATCH and write_counts.get(bid, 0) == 1
+                and bid not in view_parents and bid not in rotated)
+
     # Pass 1: Local CSE for pure unary ufuncs inside straight-line segments (cleared at loop barriers).
+    # The readers of the second result are given the first, wherever they stand, so both must hold one value.
     unary_cache: dict[tuple[Any, int], int] = {}
     remap: dict[int, int] = {}
 
     for op in ops:
         _remap_op_bufs(op, remap, remap_writes=False)
         oc = op["opcode"]
-        if oc in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST, _replay.OP_ROTATE):
+        if oc in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST, _replay.OP_ROTATE,
+                  _replay.OP_LOOP_BREAK_IF_ZERO):
             unary_cache.clear()
             continue
+        new_entry: tuple[tuple[Any, int], int] | None = None
         if oc == _replay.OP_UFUNC_UNARY:
             in_b = op["in_bufs"][0]
             out_b = op["out"]
@@ -1702,16 +2148,14 @@ def _optimize_tape(
                 and _is_f64_contig(bufs, in_b)
                 and _is_f64_contig(bufs, out_b)
                 and out_b not in output_buf_ids
-                and not bufs[out_b].mutated
-                and bufs[out_b].kind == _replay.BUF_SCRATCH
-                and write_counts.get(out_b, 0) == 1
-                and out_b not in view_parents
+                and _holds_one_value(out_b)
+                and _holds_one_value(unary_cache[key])
             ):
                 remap[out_b] = unary_cache[key]
                 op["_dead"] = True
                 continue
-            if _is_f64_contig(bufs, in_b) and _is_f64_contig(bufs, out_b):
-                unary_cache[key] = out_b
+            if _is_f64_contig(bufs, in_b) and _is_f64_contig(bufs, out_b) and in_b != out_b:
+                new_entry = (key, out_b)
         for written in _op_writes(op):
             # Invalidate any cached unary results depending on `written` or its aliasing views.
             written_root = _root_of(bufs, written)
@@ -1721,6 +2165,8 @@ def _optimize_tape(
             ]
             for k in stale:
                 del unary_cache[k]
+        if new_entry is not None:
+            unary_cache[new_entry[0]] = new_entry[1]
 
     ops = [op for op in ops if not op.get("_dead")]
 
@@ -1748,7 +2194,7 @@ def _optimize_tape(
             and _is_f64_contig(bufs, op["out"])
             and ops[i + 1]["opcode"] == _replay.OP_REDUCE
             and ops[i + 1].get("subop") == _replay.RED_SUM
-            and bool(int(ops[i + 1].get("k", 0)) & _replay.RED_FLAG_SCALAR_OUT)
+            and _is_plain_f64_sum(ops[i + 1])
             and ops[i + 1]["in_bufs"][0] == op["out"]
             and op["out"] not in output_buf_ids
             and not bufs[op["out"]].mutated
@@ -1844,116 +2290,65 @@ def _optimize_tape(
     # Pass 2c: Lower eligible boolean intermediates to 1-bit BUF_BITMASK and fuse mask ops.
     ops = _lower_bitmasks(ops, bufs, output_buf_ids, side_effect_roots, view_parents)
 
-    def _expand_reads(ids: list[int]) -> list[int]:
-        """Expand buffer ids through BUF_VIEW parents for liveness and reuse."""
-        out: list[int] = []
-        seen: set[int] = set()
-        stack = list(ids)
-        while stack:
-            bid = stack.pop()
-            if bid in seen:
-                continue
-            seen.add(bid)
-            out.append(bid)
-            parent = bufs[bid].parent
-            if parent >= 0:
-                stack.append(parent)
-        return out
-
-    # Pass 3: Dead buffer-op elimination (e.g., dead gather+sub replaced by OP_SCATTER).
+    # Pass 3: Dead buffer-op elimination (e.g., dead gather+sub replaced by OP_SCATTER). An op whose result is
+    # not read stays when it can raise a floating-point flag or fail, see `_is_silent`.
+    repeated = _repeated_by_scatter(ops, bufs)
     changed = True
     while changed:
         changed = False
-        live_bufs: set[int] = set(_expand_reads(list(output_buf_ids)))
+        live_bufs: set[int] = set(_with_ancestors(bufs, list(output_buf_ids)))
         for op in ops:
             reads, written = _op_reads_writes(op)
-            for b in _expand_reads(reads):
-                if b != written:
+            # An op that updates its own output needs what the output held, if the op itself has to stay.
+            stays = written is not None and not (_is_silent(op, bufs) or written in repeated)
+            for b in _with_ancestors(bufs, reads):
+                if b != written or stays:
                     live_bufs.add(b)
+        read_slots = _read_dyn_slots(ops, bufs, live_bufs) | live_dyn_slots
         kept: list[dict[str, Any]] = []
         for op in ops:
             _, written = _op_reads_writes(op)
             if written is not None:
                 written_root = _root_of(bufs, written)
                 if (written not in live_bufs and written_root not in live_bufs
-                        and written_root not in side_effect_roots):
+                        and written_root not in side_effect_roots
+                        and (_is_silent(op, bufs) or written in repeated or (
+                            op["opcode"] in _COUNTING_OPCODES and op.get("dyn_idx") not in read_slots))):
                     changed = True
                     continue
             kept.append(op)
         ops = kept
 
     # Pass 4: Loop-aware linear-scan scratch buffer reuse (keeps working set hot in L1 cache).
-    first_use: dict[int, int] = {}
-    last_use: dict[int, int] = {}
-    first_access_is_full_write: dict[int, bool] = {}
-    has_partial_or_view_write: set[int] = set()
-    for idx, op in enumerate(ops):
-        reads, written = _op_reads_writes(op)
-        writes = _op_writes(op)
-        for b in _expand_reads(reads):
-            if b not in first_use:
-                first_use[b] = idx
-                first_access_is_full_write[b] = False
-            last_use[b] = idx
-        for w in writes:
-            is_full = (
-                written == w
-                and w not in reads
-                and op["opcode"] not in PARTIAL_WRITE_OPCODES
-                and bufs[w].kind == _replay.BUF_SCRATCH
-            )
-            if not is_full:
-                has_partial_or_view_write.update(_expand_reads([w]))
-            for anc in _expand_reads([w]):
-                if anc not in first_use:
-                    first_use[anc] = idx
-                    first_access_is_full_write[anc] = (anc == w and is_full)
-                last_use[anc] = idx
+    ranges = _live_ranges(ops, bufs, set())
+    first_use, last_use = ranges.first, ranges.last
 
-    # Extend live ranges across any enclosing loop for buffers that are not strictly loop-local.
-    for loop_begin, loop_end in _loop_spans(ops):
-        for bid, b in enumerate(bufs):
-            if b.kind != _replay.BUF_SCRATCH or bid not in first_use:
-                continue
-            fu = first_use[bid]
-            lu = last_use[bid]
-            if not (fu < loop_end and lu > loop_begin):
-                continue
-            if (
-                fu < loop_begin
-                or lu > loop_end
-                or not first_access_is_full_write.get(bid, False)
-                or bid in has_partial_or_view_write
-            ):
-                first_use[bid] = min(fu, loop_begin)
-                last_use[bid] = max(lu, loop_end)
-
-    # Map each dead scratch buffer to a reusable canonical scratch slot of identical (typenum, shape).
-    rotated_bufs: set[int] = set()
-    for op in ops:
-        if op["opcode"] == _replay.OP_ROTATE:
-            rotated_bufs.update(op.get("from_bufs", ()))
-            rotated_bufs.update(op.get("to_bufs", ()))
-    scratch_pool: dict[tuple[int, tuple[int, ...]], list[tuple[int, int]]] = {}
+    # Map each dead scratch buffer to a reusable canonical scratch slot of the same type, shape and strides.
+    # A view is resolved after its parent, in the order of the IDs, so a parent's memory can only be taken over
+    # by a buffer with an ID below those of all the views of it.
+    first_view: dict[int, int] = {}
+    for bid, b in enumerate(bufs):
+        if b.parent >= 0:
+            first_view.setdefault(b.parent, bid)
+    scratch_pool: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
     buf_remap: dict[int, int] = {}
     scratch_ids = sorted(
         (
             bid for bid, b in enumerate(bufs)
-            if (b.kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK) and bid in first_use
-                and bid not in output_buf_ids and bid not in rotated_bufs)
+            if _is_reusable_kind(b) and bid in first_use and bid not in output_buf_ids and bid not in rotated
         ),
         key=lambda bid: first_use[bid],
     )
     for bid in scratch_ids:
         b = bufs[bid]
-        key = (b.kind, b.typenum, b.shape, b.len_dyn_idx)
+        key = (b.kind, b.typenum, b.shape, b.strides, b.contiguous, b.len_dyn_idx)
         start = first_use[bid]
         end = last_use[bid]
         reused = None
         candidates = scratch_pool.setdefault(key, [])
         for slot_idx, (canon_id, prev_end) in enumerate(candidates):
             # Strict `<` ensures an op reading `canon_id` and writing `bid` won't alias unless safe.
-            if prev_end < start:
+            if prev_end < start and canon_id < first_view.get(bid, len(bufs)):
                 reused = canon_id
                 candidates[slot_idx] = (canon_id, end)
                 break
@@ -1991,86 +2386,24 @@ def _plan_scratch_arena(
         to its byte offset inside the shared arena and `arena_bytes` is the
         aligned total arena size in bytes.
     """
-    def _expand_ancestors(ids: list[int]) -> list[int]:
-        """Return `ids` plus all `BUF_VIEW` ancestor buffer IDs."""
-        out: list[int] = []
-        seen: set[int] = set()
-        stack = list(ids)
-        while stack:
-            bid = stack.pop()
-            if bid in seen:
-                continue
-            seen.add(bid)
-            out.append(bid)
-            parent = bufs[bid].parent
-            if parent >= 0:
-                stack.append(parent)
-        return out
-
-    first_use: dict[int, int] = {}
-    last_use: dict[int, int] = {}
-    first_full_write: dict[int, bool] = {}
-    has_partial_write: set[int] = set()
-
-    for idx, op in enumerate(ops):
-        reads, written = _op_reads_writes(op)
-        writes = _op_writes(op)
-        for b in _expand_ancestors(reads):
-            if b not in first_use:
-                first_use[b] = idx
-                first_full_write[b] = False
-            last_use[b] = idx
-        for w in writes:
-            is_full = (
-                written == w
-                and w not in reads
-                and op["opcode"] not in PARTIAL_WRITE_OPCODES
-                and bufs[w].kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK)
-            )
-            if not is_full:
-                has_partial_write.update(_expand_ancestors([w]))
-            for anc in _expand_ancestors([w]):
-                if anc not in first_use:
-                    first_use[anc] = idx
-                    first_full_write[anc] = (anc == w and is_full)
-                last_use[anc] = idx
-
     # Returned view bases must remain intact until return materialisation.
-    for bid in used_bufs:
-        if bid not in first_use and bufs[bid].kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK):
+    ranges = _live_ranges(ops, bufs, used_bufs)
+    first_use, last_use = ranges.first, ranges.last
+
+    # A partly written buffer keeps what it held before, so its memory is never shared. A selection whose length
+    # is known only at run time stays in the arena when it is returned, and is copied after the last op.
+    for bid in list(first_use):
+        if not _is_reusable_kind(bufs[bid]):
+            continue
+        if bid not in ranges.starts_full or bid in ranges.partly_written:
             first_use[bid] = 0
             last_use[bid] = len(ops)
-            first_full_write[bid] = False
-
-    # Extend live ranges across enclosing loops and conservatively pin partially
-    # initialised buffers so dirty bytes are never overwritten by another slot.
-    for loop_begin, loop_end in _loop_spans(ops):
-        for bid, b in enumerate(bufs):
-            if b.kind not in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK) or bid not in first_use:
-                continue
-            fu = first_use[bid]
-            lu = last_use[bid]
-            if not (fu < loop_end and lu > loop_begin):
-                continue
-            if (
-                fu < loop_begin
-                or lu > loop_end
-                or not first_full_write.get(bid, False)
-                or bid in has_partial_write
-            ):
-                first_use[bid] = min(fu, loop_begin)
-                last_use[bid] = max(lu, loop_end)
-
-    for bid in list(first_use):
-        if bufs[bid].kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK) and (
-            not first_full_write.get(bid, False) or bid in has_partial_write
-        ):
-            first_use[bid] = 0
-            last_use[bid] = max(last_use[bid], len(ops))
+        elif bufs[bid].len_dyn_idx >= 0 and bufs[bid].kind == _replay.BUF_SCRATCH:
+            last_use[bid] = len(ops)
 
     scratch_ids = [
         bid for bid, b in enumerate(bufs)
-        if bid in used_bufs and b.kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK) and bid not in output_buf_ids
+        if bid in used_bufs and _is_reusable_kind(b) and bid not in output_buf_ids
     ]
     scratch_ids.sort(key=lambda bid: (first_use.get(bid, 0), bid))
 
