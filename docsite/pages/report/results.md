@@ -18,7 +18,7 @@ These are the figures that matter to someone running NumPy code: one Python stat
 | `np.clip(x, -0.5, 0.5)` | float64 | 9.27x | 3.93x |
 | `x[mask]`, half selected | float32 | 2.33x | 38.2x |
 | `x[mask]`, half selected | float64 | 2.38x | 21.6x |
-| `x[mask] = 0.0`, half selected | float64 | 6.75x | 22.1x |
+| `x[mask] = 0.0`, half selected | float64 | 6.39x | 17.4x |
 | `np.nonzero(mask)`, few selected | bool | 1.25x | 16.2x |
 | `np.nonzero(m)`, rows of 22, few True | bool | 1.34x | 29.6x |
 | `np.cumsum(x)` | int64 | 2.09x | 12.2x |
@@ -41,7 +41,7 @@ These are the figures that matter to someone running NumPy code: one Python stat
 | `np.bincount(x)`, codes 0 to 63 | int64 | 2.35x | 4.19x |
 | `np.where(c, a, b)`, half true | float64 | 4.40x | 1.53x |
 
-The search and `np.interp` rows are timed with as many needles as elements, and `np.digitize` with 1,000 bin edges. The run started at a load average of 2.7, on a machine that also runs other work.
+The search and `np.interp` rows are timed with as many needles as elements, and `np.digitize` with 1,000 bin edges. The run started at a load average of 2.7, on a machine that also runs other work. The `x[mask] = 0.0` row is from a later run, at a load average of about 5, after its kernel was changed ([issue 674](https://github.com/sofeikov/hotkernels/issues/674)); the figure above still shows the recorded 22.1x of the kernel before.
 
 Read the two columns as two different stories. At a million elements the number is the kernel. At 16 elements it is mostly NumPy's own call path being skipped: `np.sum` on 16 bytes is 42x faster because a 1.25 µs wrapper was replaced by a 30 ns call, not because of how the bytes are added, and `np.clip` is 11x faster because the kernel is called before NumPy's wrapper and ufunc machinery run.
 
@@ -53,7 +53,7 @@ Read the two columns as two different stories. At a million elements the number 
 
 ## What the kernels do: timings as native functions
 
-These are the judge's figures: each kernel called from C, against the naive C reference compiled with `clang -O3`, and against the NumPy statement called from Python. "All sizes" is the geometric mean over eleven sizes from 16 to 16,777,216 elements with its 95% interval; the four columns after it are single sizes. A row whose input is marked † is the mean of ten runs, and its brackets hold the lowest and highest of the ten instead.
+These are the judge's figures: each kernel called from C, against the naive C reference compiled with `clang -O3`, and against the NumPy statement called from Python. "All sizes" is the geometric mean over eleven sizes from 16 to 16,777,216 elements with its 95% interval; the four columns after it are single sizes. A row whose input is marked † is the mean of ten runs, and its brackets hold the lowest and highest of the ten instead. A row marked ‖ is from a later run than the others, at a load average of 4 to 6.
 
 | Kernel | Input | vs naive C, all sizes | at 16 | at 4,096 | at 1M | at 16M | vs NumPy at 1M |
 |---|---|---|---|---|---|---|---|
@@ -99,10 +99,6 @@ Not bit-identical, by necessity ([chapter 6]([[ root ]]report/arithmetic/#floats
 
 Timed at 5% and 50% selected. Near 10% the switch between the sparse and dense plans mispredicts, and `nonzero_bool` measured about 2.8 times its 5% cost per element there. From Python, `x[mask]` on float64 keeps the kernel's speed, and on float32 nine tenths of it with half the elements selected and about five sixths with few, the rest being the scan that checks and counts the mask; `np.nonzero` keeps about nine tenths with half selected and three quarters with few, since on ARM64 a kernel that is told where its piece of the mask starts spared it a second pass over its indices ([chapter 7]([[ root ]]report/delivery/#scratch-output-and-the-cost-of-allocation)).
 
-### `x[mask] = v`: writes elements it does not change
-
-Identical results, but on ARM64 unselected elements in dense regions are stored back with their own bits. The array must be writable throughout. The binding holds the interpreter lock during the kernel so that no other Python thread can write in between. The x86-64 kernel writes only the selected elements, with masked stores, and runs without the lock above 8,192 elements.
-
 ### Scalar arguments: verified for the values listed, and no others
 
 `clip` is checked with twelve pairs of bounds; `histogram` with sixteen bin counts and ranges; masked assignment with six values. Beside them every run draws four more combinations at random, from the ordinary to the extremes of each scalar's type. The judge has value classes for arrays and none for scalars, so a combination nobody listed is tried only when a run draws it, or one near enough.
@@ -143,7 +139,7 @@ Three choices were made provisionally, each with a recommendation the implementa
 
 | Question | Why it is a question | Current answer |
 |---|---|---|
-| May masked assignment rewrite unselected elements? | It is the whole of the gain on dense masks, and it is observable by a concurrent writer | Yes on ARM64, with the interpreter lock held. On x86-64 it no longer arises: the kernel never writes them |
+| May masked assignment rewrite unselected elements? | On ARM64, with half the elements selected, it is 1.3x to 2.1x faster than storing only those, and another process that shares the array can observe it | No, on either architecture. The ARM64 kernels did until [issue 674](https://github.com/sofeikov/hotkernels/issues/674) |
 | May `clip` read and write the floating-point status register? | Without it the kernel is the compare-and-select loop, which ties the compiler in cache. It is more than "a pure function over its buffers" suggests | Yes, as a stated exception; flags are only ever added |
 | Should float `cumsum` test for overflow once per block instead of four times? | About 12% faster from 256 to 16,384 elements. The proof that infinities land where NumPy has them would no longer hold near the largest finite value | No |
 

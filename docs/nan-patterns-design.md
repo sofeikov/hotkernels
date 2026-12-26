@@ -66,7 +66,7 @@ The kernels whose own specs or design documents claim NumPy's bits on one of the
 | `clip_f32`, `clip_f64` | all three | NumPy's clip passes a NaN through as it is, signalling or not; the ARM64 kernels detect a signalling NaN and redo the array ([clip-in-place-design.md](clip-in-place-design.md)) |
 | `where_f32`, `where_f64` (`a`, `b`) | all three | The elements are moved and never computed with |
 | `compress_f32`, `compress_f64` | all three | As `where` |
-| `maskfill_f32`, `maskfill_f64` | all three | The elements the mask leaves are written back with their own bits on ARM64 |
+| `maskfill_f32`, `maskfill_f64` | all three | The elements the mask leaves keep their bits (on ARM64 they were written back when this was designed; since [issue 674](https://github.com/sofeikov/hotkernels/issues/674) they are not written) |
 | `cummax_f64`, `cumfmax_f64` | `payload`, `negative` | The spec claims NumPy's NaN, sign and payload, on its domain of one NaN pattern; a signalling NaN is outside the domain |
 | `maximum_reduce_f64`, `minimum_reduce_f64` | `payload`, `negative` | As `cummax_f64`. On x86-64 their domain since holds NumPy's default NaN only, which their `prepare` makes of every NaN ([Results on x86-64](#results-on-x86-64)) |
 | `fmax_reduce_f32`, `fmax_reduce_f64`, `fmin_reduce_f32`, `fmin_reduce_f64` | `payload`, `negative` | The result of an all-NaN run is that NaN; the domain has one pattern when all are NaN and no signalling NaN |
