@@ -148,9 +148,9 @@
 <path d="M353.1,601.0 H484.0 Q488.0,601.0 488.0,605.0 V605.0 Q488.0,609.0 484.0,609.0 H353.1 Z" fill="#7a4a12"/>
 <text x="754" y="609" font-size="10" fill="#c3c2b7">0.65x – 6.39x</text>
 <text x="290" y="631" font-size="12" text-anchor="end"><tspan fill="#f0efec">x[mask] = value</tspan><tspan fill="#9a9890" dx="6">float64</tspan></text>
-<rect x="351.1" y="618.0" width="148.4" height="8" fill="#3987e5"/>
-<path d="M501.6,618.0 H573.1 Q577.1,618.0 577.1,622.0 V622.0 Q577.1,626.0 573.1,626.0 H501.6 Z" fill="#184f95"/>
-<text x="754" y="626" font-size="10" fill="#c3c2b7">7.48x – 21.4x</text>
+<rect x="351.1" y="618.0" width="165.3" height="8" fill="#3987e5"/>
+<path d="M518.4,618.0 H557.8 Q561.8,618.0 561.8,622.0 V622.0 Q561.8,626.0 557.8,626.0 H518.4 Z" fill="#184f95"/>
+<text x="754" y="626" font-size="10" fill="#c3c2b7">9.40x – 17.4x</text>
 <rect x="351.1" y="627.0" width="146.6" height="8" fill="#e08a2c"/>
 <path d="M499.8,627.0 H562.0 Q566.0,627.0 566.0,631.0 V631.0 Q566.0,635.0 562.0,635.0 H499.8 Z" fill="#7a4a12"/>
 <text x="754" y="635" font-size="10" fill="#c3c2b7">7.30x – 18.4x</text>
@@ -267,7 +267,9 @@
 <path d="M568.0,1147.0 H648.2 Q652.2,1147.0 652.2,1151.0 V1151.0 Q652.2,1155.0 648.2,1155.0 H568.0 Z" fill="#7a4a12"/>
 <text x="754" y="1155" font-size="10" fill="#c3c2b7">18.4x – 59.2x</text>
 <text x="290" y="1177" font-size="12" text-anchor="end"><tspan fill="#f0efec">x[mask] = value</tspan><tspan fill="#9a9890" dx="6">float32, int32</tspan></text>
-<text x="357.1" y="1172" font-size="10" fill="#9a9890">not timed</text>
+<rect x="351.1" y="1164.0" width="186.3" height="8" fill="#3987e5"/>
+<path d="M539.4,1164.0 H576.4 Q580.4,1164.0 580.4,1168.0 V1168.0 Q580.4,1172.0 576.4,1172.0 H539.4 Z" fill="#184f95"/>
+<text x="754" y="1172" font-size="10" fill="#c3c2b7">12.5x – 22.4x</text>
 <rect x="351.1" y="1173.0" width="176.2" height="8" fill="#e08a2c"/>
 <path d="M529.4,1173.0 H611.1 Q615.1,1173.0 615.1,1177.0 V1177.0 Q615.1,1181.0 611.1,1181.0 H529.4 Z" fill="#7a4a12"/>
 <text x="754" y="1181" font-size="10" fill="#c3c2b7">10.9x – 35.8x</text>

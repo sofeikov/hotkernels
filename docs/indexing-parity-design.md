@@ -112,7 +112,7 @@ Add a zero-block fast path (`test eax, eax; jz .Lnext_block`) immediately after 
 |---|---:|---:|---:|---|
 | `compress_u8` | PASS (22,379 cases) | 4.02x [4.02 – 4.03] | 35.0x [34.63 – 35.45] | `half_selected` 3.22x / 54.1x; `few_selected` 5.03x / 22.7x |
 | `compress_i16` | PASS (22,379 cases) | 3.73x [3.69 – 3.77] | 33.4x [32.93 – 33.80] | `half_selected` 2.93x / 51.5x; `few_selected` 4.76x / 21.6x |
-| `maskfill_f32` | PASS (103,706 cases) | 6.38x [6.30 – 6.47] | 31.7x [31.53 – 31.79] | `half_selected` 13.0x (37.6x at 1M) / 61.0x; `few_selected` 3.13x / 16.4x |
+| `maskfill_f32`, before [issue 674](https://github.com/sofeikov/hotkernels/issues/674) | PASS (103,706 cases) | 6.38x [6.30 – 6.47] | 31.7x [31.53 – 31.79] | `half_selected` 13.0x (37.6x at 1M) / 61.0x; `few_selected` 3.13x / 16.4x. The kernel that replaced it is in [kernel-findings.md](kernel-findings.md) |
 | `isin_i32` | PASS (22,125 cases) | 1.85x [1.84 – 1.87] | 53.3x [51.32 – 55.28] | `mostly_misses` 3.50x / 188x; `wide_values` 0.98x / 15.1x |
 
 ### `np.take_along_axis` and `x[mask] = array_v` (Apple M1 Pro, NumPy 2.5.5)

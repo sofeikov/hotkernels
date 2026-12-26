@@ -115,10 +115,10 @@ The ARM64 kernels did this at first, with the interpreter lock held so that no o
 
 **What that costs.** The blend put two float64 or four float32 elements in one store. Against it, the new kernel runs at about 0.76x (float64) and 0.48x (float32) with half selected, and at 1.04x and 1.12x with one in twenty.
 
-**What it achieves.** 7.19x over naive C overall with half selected, and 19.0x at a million elements, where it is 21.4x faster than NumPy.
+**What it achieves,** on float64 with half selected: 5.32x over naive C overall, and 15.5x at a million elements, where it is 17.4x faster than NumPy. These were taken on a busy machine and are rough.
 
 ::: note Reading the jump at 65,536 elements
-The speedup over naive C leaps from about 3.5x to 19x between 16,384 and 65,536 elements. The kernel did not get faster there. Naive C got slower. From 4,096 elements up the judge repeats one input per size, and below about 16,384 elements the branch predictor *memorises* that input, so the branchy reference looks far better than it would on fresh data. The large-size figure is the honest one, and the small-size figures understate the kernel.
+The speedup over naive C leaps from about 2.5x to 13x between 4,096 and 65,536 elements. The kernel did not get faster there. Naive C got slower. From 4,096 elements up the judge repeats one input per size, and below about 16,384 elements the branch predictor *memorises* that input, so the branchy reference looks far better than it would on fresh data. The large-size figure is the honest one, and the small-size figures understate the kernel.
 :::
 
 ## `isin`: membership as a table lookup

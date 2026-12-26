@@ -18,7 +18,7 @@ These are the figures that matter to someone running NumPy code: one Python stat
 | `np.clip(x, -0.5, 0.5)` | float64 | 9.27x | 3.93x |
 | `x[mask]`, half selected | float32 | 2.33x | 38.2x |
 | `x[mask]`, half selected | float64 | 2.38x | 21.6x |
-| `x[mask] = 0.0`, half selected | float64 | 6.75x | 22.1x |
+| `x[mask] = 0.0`, half selected | float64 | 6.37x | 17.2x |
 | `np.nonzero(mask)`, few selected | bool | 1.25x | 16.2x |
 | `np.nonzero(m)`, rows of 22, few True | bool | 1.34x | 29.6x |
 | `np.cumsum(x)` | int64 | 2.09x | 12.2x |
@@ -41,7 +41,7 @@ These are the figures that matter to someone running NumPy code: one Python stat
 | `np.bincount(x)`, codes 0 to 63 | int64 | 2.35x | 4.19x |
 | `np.where(c, a, b)`, half true | float64 | 4.40x | 1.53x |
 
-The search and `np.interp` rows are timed with as many needles as elements, and `np.digitize` with 1,000 bin edges. The run started at a load average of 2.7, on a machine that also runs other work.
+The search and `np.interp` rows are timed with as many needles as elements, and `np.digitize` with 1,000 bin edges. The run started at a load average of 2.7, on a machine that also runs other work. The `x[mask] = 0.0` row is from a later run on a busy machine, after its kernel was changed ([issue 674](https://github.com/sofeikov/hotkernels/issues/674)); the figure above still shows the recorded 22.1x of the kernel before.
 
 Read the two columns as two different stories. At a million elements the number is the kernel. At 16 elements it is mostly NumPy's own call path being skipped: `np.sum` on 16 bytes is 42x faster because a 1.25 µs wrapper was replaced by a 30 ns call, not because of how the bytes are added, and `np.clip` is 11x faster because the kernel is called before NumPy's wrapper and ufunc machinery run.
 
@@ -53,7 +53,7 @@ Read the two columns as two different stories. At a million elements the number 
 
 ## What the kernels do: timings as native functions
 
-These are the judge's figures: each kernel called from C, against the naive C reference compiled with `clang -O3`, and against the NumPy statement called from Python. "All sizes" is the geometric mean over eleven sizes from 16 to 16,777,216 elements with its 95% interval; the four columns after it are single sizes. A row whose input is marked † is the mean of ten runs, and its brackets hold the lowest and highest of the ten instead.
+These are the judge's figures: each kernel called from C, against the naive C reference compiled with `clang -O3`, and against the NumPy statement called from Python. "All sizes" is the geometric mean over eleven sizes from 16 to 16,777,216 elements with its 95% interval; the four columns after it are single sizes. A row whose input is marked † is the mean of ten runs, and its brackets hold the lowest and highest of the ten instead. A row marked ‖ was taken on a busy machine and is rough.
 
 | Kernel | Input | vs naive C, all sizes | at 16 | at 4,096 | at 1M | at 16M | vs NumPy at 1M |
 |---|---|---|---|---|---|---|---|

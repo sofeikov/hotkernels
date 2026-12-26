@@ -674,10 +674,12 @@ static HK_NOINLINE PyObject *try_histogram(PyObject *const *args, Py_ssize_t nar
 
     PyObject *first, *last;
     double lo, hi;
-    const bool plain = histogram_range((PyObject *)view, bound[RANGE], &first, &last, &lo, &hi);
-    Py_DECREF(view);
-    if (!plain) HK_DECLINE(NULL);
+    if (!histogram_range((PyObject *)view, bound[RANGE], &first, &last, &lo, &hi)) {
+        Py_DECREF(view);
+        HK_DECLINE(NULL);
+    }
     PyObject *edges = histogram_edges(first, last, bins);
+    Py_DECREF(view);    // kept until here, as NumPy keeps its own
     Py_DECREF(first);
     Py_DECREF(last);
     if (edges == NULL) HK_DECLINE(NULL);

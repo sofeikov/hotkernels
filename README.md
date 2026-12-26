@@ -112,7 +112,7 @@ End-to-end Python speedup at **1,048,576 elements** (Apple M1 Pro and Intel Core
 | `np.nonzero(m)`, rows of 22, few True | bool | 29.6x | 29.2x |
 | `np.interp(x, xp, fp)` | float64 | 29.4x | 6.94x |
 | `np.digitize(x, bins)`, 1,000 bin edges | float64 | 26.5x | 25.0x |
-| `x[mask] = 0.0`, half selected | float64 | 22.1x | 18.2x |
+| `x[mask] = 0.0`, half selected | float64 | 17.2x | 18.2x |
 | `np.isin(x, eight_values)` | int64 | 19.0x | 20.7x |
 | `np.sum(x)` | uint8 | 13.2x | 52.0x |
 | `np.cumsum(x)` | int64 | 12.2x | 4.87x |
