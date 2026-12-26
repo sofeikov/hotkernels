@@ -11,7 +11,7 @@
 /* ------------------------------------------------------------------------- */
 
 int replay_replay_enabled = 0;
-int replay_in_trace = 0;
+PyThreadState *replay_tracing_tstate = NULL;
 uint64_t replay_generation = 1;
 Py_ssize_t replay_code_extra_index = -1;
 PyObject *replay_trace_callback = NULL;
@@ -183,9 +183,19 @@ args_or_globals_suggest_numpy(PyCodeObject *code, struct _PyInterpreterFrame *fr
     return 0;
 }
 
+/* Trace the call that `frame` starts, and return its result. The caller has counted the call in
+ * `entry->calls`. The tracer works on state of the whole process (it patches the globals of the
+ * traced function, for instance), so only one thread traces at a time: while another one does, the
+ * call runs in plain Python and is taken out of the count, so that a later call traces instead. */
 static PyObject *
 invoke_trace_callback(PyThreadState *tstate, struct _PyInterpreterFrame *frame, CodeEntry *entry)
 {
+    if (replay_tracing_tstate != NULL) {
+        if (entry->calls > 0) {
+            entry->calls--;
+        }
+        return _PyEval_EvalFrameDefault(tstate, frame, 0);
+    }
     PyCodeObject *code = frame_get_code(frame);
     int nargs = code->co_argcount;
     PyObject *func = frame_get_func_new_ref(frame);
@@ -222,15 +232,24 @@ invoke_trace_callback(PyThreadState *tstate, struct _PyInterpreterFrame *frame, 
     /* Clear & pop the frame BEFORE calling replay_trace_callback so Python's stack is clean. */
     frame_clear_and_pop_fast(tstate, frame);
 
-    replay_g_stats.traces++;
-    replay_in_trace = 1;
-    PyObject *cb_args[4] = {func, args_tup, f_globals ? f_globals : Py_None, f_builtins ? f_builtins : Py_None};
-    PyObject *res = PyObject_Vectorcall(replay_trace_callback, cb_args, 4, NULL);
-    replay_in_trace = 0;
+    /* Clearing the frame can run destructors, and those can disable replay or let another thread
+     * start a trace. The frame is gone by now, so call the function itself then. */
+    PyObject *callback = Py_XNewRef(replay_trace_callback);
+    PyObject *res;
+    if (callback == NULL || replay_tracing_tstate != NULL) {
+        res = Py_NewRef(replay_trace_aborted_sentinel);
+    } else {
+        replay_g_stats.traces++;
+        replay_tracing_tstate = tstate;
+        PyObject *cb_args[4] = {func, args_tup, f_globals ? f_globals : Py_None, f_builtins ? f_builtins : Py_None};
+        res = PyObject_Vectorcall(callback, cb_args, 4, NULL);
+        replay_tracing_tstate = NULL;
+    }
+    Py_XDECREF(callback);
 
     if (res == replay_trace_aborted_sentinel) {
         Py_DECREF(res);
-        /* Run the original call AFTER resetting replay_in_trace so nested hot functions still replay! */
+        /* The trace is over, so hot functions that this call reaches can replay. */
         res = PyObject_CallObject(func, args_tup);
     }
 
@@ -244,7 +263,7 @@ invoke_trace_callback(PyThreadState *tstate, struct _PyInterpreterFrame *frame, 
 static PyObject *
 replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int throwflag)
 {
-    if (throwflag || replay_in_trace || !replay_replay_enabled) {
+    if (throwflag || replay_tracing_tstate == tstate || !replay_replay_enabled) {
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }
 
@@ -352,11 +371,18 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
 try_tapes:
     /* Fast path: try compiled tapes first. */
     if (entry->n_tapes > 0) {
+        int busy = 0;
         for (int i = 0; i < entry->n_tapes; i++) {
             Tape *tape = entry->tapes[i];
-            if (replay_tape_check_guards(tape, frame, frame->f_globals, frame->f_builtins)) {
+            /* Hold the tape for the whole call. A guard can run Python code and a kernel can run
+             * without the interpreter lock, and meanwhile clear() or an eviction can drop the
+             * tape from this entry. The frame holds the code object, and so the entry itself. */
+            replay_tape_incref(tape);
+            int guards = replay_tape_check_guards(tape, frame, frame->f_globals, frame->f_builtins);
+            if (guards == GUARDS_PASSED) {
                 PyObject *res = NULL;
                 int rc = replay_tape_execute(tape, &res);
+                replay_tape_decref(tape);
                 if (rc == 1) {
                     replay_g_stats.hits++;
                     frame_clear_and_pop_fast(tstate, frame);
@@ -369,8 +395,14 @@ try_tapes:
                 /* Transactional FP/bounds fallback -> run normal Python frame! */
                 return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
             }
+            replay_tape_decref(tape);
+            busy |= (guards == GUARDS_BUSY);
         }
         replay_g_stats.misses++;
+        if (busy) {
+            /* The tape that fits may be the one another thread runs: a new trace would copy it. */
+            return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+        }
         int has_dead = 0;
         for (int i = 0; i < entry->n_tapes; i++) {
             if (replay_tape_is_dead(entry->tapes[i])) {
@@ -454,6 +486,8 @@ py_clear(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
     (void)self;
     replay_generation++;
+    /* Freeing a tape can run destructors, which can change the list walked here. */
+    replay_tape_frees_hold();
     for (CodeEntry *e = replay_live_entries; e != NULL; e = e->next) {
         replay_code_entry_clear_tapes(e);
         /* Leave `e->gen` stale so the next call re-runs eligibility checks. */
@@ -465,6 +499,7 @@ py_clear(PyObject *self, PyObject *Py_UNUSED(ignored))
     memset(&replay_g_stats, 0, sizeof(replay_g_stats));
     replay_clear_err_cache();
     replay_cache_clear();
+    replay_tape_frees_release();
     Py_RETURN_NONE;
 }
 

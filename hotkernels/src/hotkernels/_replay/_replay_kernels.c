@@ -402,6 +402,41 @@ cast_row_fast(const char *sp, int src_type, char *dp, int dst_type, npy_intp n)
     return 0;
 }
 
+/* Cast into a destination that is not C-contiguous. Both buffers have the same shape. */
+static int
+cast_same_shape(const BufSpec *src, BufSpec *dst, int src_type, int dst_type)
+{
+    npy_intp se = (npy_intp)dtype_itemsize(src_type);
+    npy_intp de = (npy_intp)dtype_itemsize(dst_type);
+    const char *sp = (const char *)src->base_ptr;
+    char *dp = (char *)dst->base_ptr;
+    int same_order = buf_is_dense(src) && buf_is_dense(dst);
+    for (int d = 0; same_order && d < src->ndim; d++) {
+        same_order = src->dims[d] == 1 || src->strides[d] / se == dst->strides[d] / de;
+    }
+    if (same_order) {
+        /* The elements lie in the same order in memory, so the two buffers are one long row. */
+        if (cast_row_fast(sp, src_type, dp, dst_type, src->nelems)) {
+            return 1;
+        }
+        for (npy_intp i = 0; i < src->nelems; i++) {
+            if (!replay_cast_bytes(sp + i * se, src_type, dp + i * de, dst_type)) return 0;
+        }
+        return 1;
+    }
+    for (npy_intp i = 0; i < src->nelems; i++) {
+        npy_intp rem = i, soff = 0, doff = 0;
+        for (int d = src->ndim - 1; d >= 0; d--) {
+            npy_intp coord = rem % src->dims[d];
+            rem /= src->dims[d];
+            soff += coord * src->strides[d];
+            doff += coord * dst->strides[d];
+        }
+        if (!replay_cast_bytes(sp + soff, src_type, dp + doff, dst_type)) return 0;
+    }
+    return 1;
+}
+
 int
 replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type)
 {
@@ -413,6 +448,9 @@ replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_typ
     if (src->ndim == 0 || n <= 0) {
         if (n > 0) return replay_cast_bytes(sp, src_type, dp, dst_type);
         return 1;
+    }
+    if (!buf_is_c_contiguous(dst)) {
+        return cast_same_shape(src, dst, src_type, dst_type);
     }
     if (buf_is_c_contiguous(src)) {
         if (cast_row_fast(sp, src_type, dp, dst_type, n)) {
@@ -1643,15 +1681,6 @@ replay_argmin_all_c_order(const BufSpec *in, int subop, int typenum, npy_intp *o
 }
 
 int
-replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum)
-{
-    npy_intp best = 0;
-    if (!replay_argmin_all_c_order(in, subop, typenum, &best)) return 0;
-    dyn_ints[dyn_idx] = best;
-    return 1;
-}
-
-int
 replay_exec_argmin_gen(const BufSpec *in, BufSpec *out, int subop, int typenum, int axis, int keepdims)
 {
     (void)keepdims;
@@ -1909,13 +1938,31 @@ replay_dispatch_fused_reduce(void *fn, int n_vecs, int n_scalars,
     }
     return 0.0;
 }
-int
-replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
+
+/* 1 if `count` float64 elements at `off`, `off + step`, ... from the data pointer of buffer
+ * `buf_id` all lie inside the root buffer that it is part of. */
+static int
+flap_range_inside(const Tape *t, int buf_id, npy_intp off, npy_intp step, npy_intp count)
 {
-    if (op->flap_index < 0 || op->flap_index >= t->n_flaps) {
+    int root = t->bufs[buf_id].root;
+    npy_intp lo, hi, travel, last;
+    if (count <= 0) {
+        return 1;
+    }
+    buf_byte_extent(&t->bufs[root], &lo, &hi);
+    npy_intp in_root = (npy_intp)((intptr_t)t->live_ptrs[buf_id] - (intptr_t)t->live_ptrs[root]);
+    if (__builtin_add_overflow(off, in_root, &off) ||
+        __builtin_mul_overflow(count - 1, step, &travel) || __builtin_add_overflow(off, travel, &last)) {
         return 0;
     }
-    const FlapProgram *p = &t->flaps[op->flap_index];
+    npy_intp first_byte = off < last ? off : last;
+    npy_intp last_elem = off < last ? last : off;
+    return first_byte >= lo && last_elem <= hi - (npy_intp)sizeof(double);
+}
+
+int
+replay_exec_fused_scalar_loop(Tape *t, const FlapProgram *p, void **ptrs)
+{
     char *base_ptr[MAX_FLAP_STEPS];
     npy_intp base_off[MAX_FLAP_STEPS];
     npy_intp cur_off[MAX_FLAP_STEPS];
@@ -1935,10 +1982,13 @@ replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
         if (st->kind != FLAP_LOAD && st->kind != FLAP_STORE) continue;
         npy_intp off = st->base_offset;
         for (int ti = 0; ti < st->nterms; ti++) {
-            int slot = st->term_slots[ti];
-            if (slot < 0 || slot >= t->n_dyn_ints) return 0;
-            off += st->term_coeffs[ti] * t->dyn_ints[slot];
+            npy_intp term;
+            if (__builtin_mul_overflow(st->term_coeffs[ti], t->dyn_ints[st->term_slots[ti]], &term) ||
+                __builtin_add_overflow(off, term, &off)) {
+                return 0;
+            }
         }
+        if (!flap_range_inside(t, st->buf_id, off, st->step_bytes, p->count)) return 0;
         base_ptr[s] = (char *)ptrs[st->buf_id];
         base_off[s] = off;
         cur_off[s] = 0;
@@ -1991,11 +2041,9 @@ replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
             scalar_set_double(&t->scalars[sid], regs[r]);
         }
     }
-    if (p->target_dyn >= 0 && p->target_dyn < t->n_dyn_ints) {
-        t->dyn_ints[p->target_dyn] = (count > 0) ? (p->start + p->count - 1) : p->start;
-    }
     return 1;
 }
+
 int
 replay_find_ufunc_dd_loop(PyUFuncObject *u, int nin)
 {
@@ -2027,6 +2075,7 @@ replay_find_ufunc_typed_loop(PyUFuncObject *u, const int *in_types, int out_type
     return -1;
 }
 
+/* Read one element of an index buffer. The type is INT32 or INT64: registration refuses others. */
 static inline int64_t
 read_index_elem(const char *p, int typenum)
 {

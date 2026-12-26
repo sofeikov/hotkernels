@@ -636,25 +636,10 @@ cache_entry_all_dead(const CodeCacheEntry *ce)
     return 1;
 }
 
-void
-replay_cache_insert(PyCodeObject *code, Tape *t)
+/* Store `t` under the code key `ck`, which this function takes over. The caller holds tape frees. */
+static void
+cache_insert_key(CodeKey *ck, Tape *t)
 {
-    if (t == NULL || !t->cacheable || code == NULL) {
-        return;
-    }
-    PyObject *fv = PyCode_GetFreevars(code);
-    if (fv == NULL || !PyTuple_Check(fv) || PyTuple_GET_SIZE(fv) > 0) {
-        Py_XDECREF(fv);
-        if (PyErr_Occurred()) PyErr_Clear();
-        return;
-    }
-    Py_DECREF(fv);
-
-    CodeKey *ck = replay_code_key_build(code);
-    if (ck == NULL) {
-        return;
-    }
-
     for (size_t i = 0; i < code_cache_count; i++) {
         CodeCacheEntry *ce = &code_cache[i];
         if (replay_code_key_equal(ce->key, ck)) {
@@ -709,6 +694,30 @@ replay_cache_insert(PyCodeObject *code, Tape *t)
     slot->last_used = ++code_cache_clock;
 }
 
+void
+replay_cache_insert(PyCodeObject *code, Tape *t)
+{
+    if (t == NULL || !t->cacheable || code == NULL) {
+        return;
+    }
+    PyObject *fv = PyCode_GetFreevars(code);
+    if (fv == NULL || !PyTuple_Check(fv) || PyTuple_GET_SIZE(fv) > 0) {
+        Py_XDECREF(fv);
+        if (PyErr_Occurred()) PyErr_Clear();
+        return;
+    }
+    Py_DECREF(fv);
+
+    CodeKey *ck = replay_code_key_build(code);
+    if (ck == NULL) {
+        return;
+    }
+    /* Freeing an evicted tape can run destructors that use this cache. */
+    replay_tape_frees_hold();
+    cache_insert_key(ck, t);
+    replay_tape_frees_release();
+}
+
 int
 replay_cache_attach(PyCodeObject *code, CodeEntry *entry)
 {
@@ -740,6 +749,8 @@ replay_cache_attach(PyCodeObject *code, CodeEntry *entry)
         return 0;
     }
 
+    /* Freeing a dead tape can run destructors that use this cache, or that free `entry`'s tapes. */
+    replay_tape_frees_hold();
     CodeCacheEntry *ce = &code_cache[found];
     int live = 0;
     for (int i = 0; i < ce->n_tapes; i++) {
@@ -753,6 +764,7 @@ replay_cache_attach(PyCodeObject *code, CodeEntry *entry)
     ce->n_tapes = live;
     if (live == 0) {
         cache_entry_drop_at(found);
+        replay_tape_frees_release();
         return 0;
     }
 
@@ -775,14 +787,17 @@ replay_cache_attach(PyCodeObject *code, CodeEntry *entry)
     if (attached > 0) {
         ce->last_used = ++code_cache_clock;
     }
+    replay_tape_frees_release();
     return attached;
 }
 
 void
 replay_cache_clear(void)
 {
+    replay_tape_frees_hold();
     while (code_cache_count > 0) {
         cache_entry_drop_at(code_cache_count - 1);
     }
     code_cache_clock = 0;
+    replay_tape_frees_release();
 }

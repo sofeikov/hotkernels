@@ -225,6 +225,11 @@ replay_tape_free(Tape *t)
         }
         free(t->global_guards);
     }
+    for (int i = 0; i < t->n_builtin_guards; i++) {
+        Py_XDECREF(t->builtin_guards[i].key);
+        Py_XDECREF(t->builtin_guards[i].obj);
+    }
+    free(t->builtin_guards);
     for (int i = 0; i < t->n_inputs; i++) {
         Py_XDECREF(t->inputs[i].key);
         Py_XDECREF(t->inputs[i].expected_module);
@@ -233,6 +238,7 @@ replay_tape_free(Tape *t)
         Py_XDECREF(t->inputs[i].lazy_cell_type);
         Py_XDECREF(t->inputs[i].lazy_graph_mod);
         Py_XDECREF(t->inputs[i].cached_owned);
+        Py_XDECREF(t->inputs[i].cur_obj);
         replay_watched_dict_decref(t->inputs[i].dict_wd);
         free(t->inputs[i].dyn_bounds);
     }
@@ -259,6 +265,8 @@ replay_tape_free(Tape *t)
     free(t->out_arrs);
     free(t->scalars);
     free(t->dyn_ints);
+    free(t->dyn_moves_views);
+    free(t->dyn_views);
     free(t->flaps);
     for (int i = 0; i < t->n_fused_progs; i++) {
         FusedProgSpec *fp = &t->fused_progs[i];
@@ -314,12 +322,64 @@ replay_tape_incref(Tape *t)
     }
 }
 
+/* Freeing a tape drops references to user objects, whose destructors can run any Python code: it can
+ * clear the tapes, register new ones, or let another thread in. Code that walks or changes a list of
+ * tapes therefore holds the frees until the list is consistent again. */
+static int held_frees = 0;           /* number of replay_tape_frees_hold calls not yet released */
+static Tape *unfreed_tapes = NULL;   /* tapes without references, linked by next_unfreed */
+
+void
+replay_tape_frees_hold(void)
+{
+    held_frees++;
+}
+
+void
+replay_tape_frees_release(void)
+{
+    if (--held_frees > 0) {
+        return;
+    }
+    while (unfreed_tapes != NULL) {
+        Tape *t = unfreed_tapes;
+        unfreed_tapes = t->next_unfreed;
+        replay_tape_free(t);
+    }
+}
+
 void
 replay_tape_decref(Tape *t)
 {
-    if (t != NULL && --t->refs == 0) {
+    if (t == NULL || --t->refs > 0) {
+        return;
+    }
+    if (held_frees > 0) {
+        t->next_unfreed = unfreed_tapes;
+        unfreed_tapes = t;
+    } else {
         replay_tape_free(t);
     }
+}
+
+/* 1 if every builtin that the function uses is the object it was at the trace. A tape without the
+ * list of its builtins matches nothing: it does not know which of the changes matters. */
+int
+replay_builtin_guards_match(const Tape *t, PyObject *builtins)
+{
+    if (!t->has_builtin_guards || builtins == NULL || !PyDict_Check(builtins)) {
+        return 0;
+    }
+    for (int i = 0; i < t->n_builtin_guards; i++) {
+        PyObject *cur = PyDict_GetItemWithError(builtins, t->builtin_guards[i].key);
+        if (cur == NULL && PyErr_Occurred()) {
+            PyErr_Clear();
+            return 0;
+        }
+        if (cur != t->builtin_guards[i].obj) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int
@@ -328,8 +388,10 @@ replay_tape_is_dead(const Tape *t)
     if (t == NULL) {
         return 1;
     }
-    if (t->builtins_wd == NULL || !t->builtins_wd->alive ||
-        t->builtins_wd->ver != t->builtins_ver) {
+    if (t->builtins_wd == NULL || !t->builtins_wd->alive) {
+        return 1;
+    }
+    if (t->builtins_wd->ver != t->builtins_ver && !replay_builtin_guards_match(t, t->builtins_wd->dict)) {
         return 1;
     }
     for (int i = 0; i < t->n_global_guards; i++) {
@@ -351,11 +413,13 @@ replay_tape_is_dead(const Tape *t)
 void
 replay_code_entry_clear_tapes(CodeEntry *e)
 {
+    replay_tape_frees_hold();
     for (int i = 0; i < e->n_tapes; i++) {
         replay_tape_decref(e->tapes[i]);
         e->tapes[i] = NULL;
     }
     e->n_tapes = 0;
+    replay_tape_frees_release();
 }
 
 void
@@ -493,6 +557,20 @@ parse_scalar_value(PyObject *obj, int typenum, ScalarVal *out)
     }
 }
 
+/* 1 for the element types that dtype_itemsize and the kernels know. */
+static int
+typenum_is_supported(int typenum)
+{
+    switch (typenum) {
+    case NPY_BOOL: case NPY_BYTE: case NPY_UBYTE: case NPY_SHORT: case NPY_USHORT:
+    case NPY_INT: case NPY_UINT: case NPY_LONG: case NPY_ULONG: case NPY_LONGLONG: case NPY_ULONGLONG:
+    case NPY_HALF: case NPY_FLOAT: case NPY_DOUBLE: case NPY_CFLOAT: case NPY_CDOUBLE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int
 parse_int_tuple(PyObject *seq, npy_intp *out, int max_n)
 {
@@ -503,6 +581,299 @@ parse_int_tuple(PyObject *seq, npy_intp *out, int max_n)
         if (out[i] == -1 && PyErr_Occurred()) return -1;
     }
     return (int)n;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Registration checks                                                       */
+/*                                                                           */
+/* The kernels trust the tape: they take shapes, types and slot numbers from */
+/* it without looking again. These checks run once, when the tape is         */
+/* registered, and refuse a tape that could read or write outside its        */
+/* buffers or in the wrong type. The function then stays with plain NumPy.   */
+/* ------------------------------------------------------------------------- */
+
+/* Which operands of a bit mask operation are bit masks: bit j for in_bufs[j], and OUT_IS_BITMASK
+ * for the output. All other operands hold whole elements. */
+#define OUT_IS_BITMASK (1U << MAX_FUSED_VECS)
+
+static unsigned int
+bitmask_operands(int opcode)
+{
+    switch (opcode) {
+    case OP_BM_PACK:
+    case OP_BM_CMP_SCALAR:
+    case OP_BM_CMP_ARRAY:
+    case OP_BM_CMP_RANGE:
+    case OP_BM_UNARY_PRED:
+        return OUT_IS_BITMASK;
+    case OP_BM_BINOP:
+        return OUT_IS_BITMASK | 1U | 2U;
+    case OP_BM_NOT:
+        return OUT_IS_BITMASK | 1U;
+    case OP_BM_COMPRESS:
+        return 2U;
+    case OP_BM_UNPACK:
+    case OP_BM_REDUCE:
+    case OP_BM_NONZERO:
+    case OP_BM_WHERE:
+    case OP_BM_MASKFILL:
+    case OP_BM_SCATTER_2D:
+        return 1U;
+    default:
+        return 0U;
+    }
+}
+
+enum {
+    OUT_NONE = 0,              /* `out` is unused */
+    OUT_BUFFER = 1,
+    OUT_SCALAR = 2,
+    OUT_DYN = 3,               /* `out` or `dyn_idx` names a dyn_ints slot */
+};
+
+static int
+op_output_kind(const TapeOp *op)
+{
+    switch (op->opcode) {
+    case OP_UFUNC_SCALAR:
+    case OP_BUF_TO_SCALAR:
+    case OP_GET_ELEM:
+    case OP_FUSED_REDUCE:
+    case OP_DYN_TO_SCALAR:
+    case OP_BM_REDUCE:
+        return OUT_SCALAR;
+    case OP_CHECK_COUNT:
+    case OP_SET_DYN_CONST:
+    case OP_LOOP_BEGIN:
+    case OP_LOOP_END:
+    case OP_LOOP_BREAK_IF_ZERO:
+    case OP_ROTATE:
+    case OP_FUSED_SCALAR_LOOP:
+        return OUT_NONE;
+    case OP_COPY_DYN:
+        return OUT_DYN;
+    case OP_REDUCE:
+        /* The flags in `k` make way for a dimension in some fast paths, so go by the path. */
+        return (op->fast_kind == FAST_RED_SUM_ALL_F64 || op->fast_kind == FAST_RED_MEAN_ALL_F64 ||
+                op->fast_kind == FAST_RED_DYN_ALL) ? OUT_SCALAR : OUT_BUFFER;
+    case OP_ARGMIN:
+        return ((int)op->k & ARGMIN_FLAG_DYN_OUT) ? OUT_DYN : OUT_BUFFER;
+    default:
+        return OUT_BUFFER;
+    }
+}
+
+/* 1 if the tape may write to `b`: an input array is written through the copy that makes a call
+ * transactional, and only an input marked as mutated has one. */
+static int
+buf_is_writable(const Tape *t, const BufSpec *b)
+{
+    const BufSpec *root = &t->bufs[b->root];
+    return root->kind != BUF_INPUT || root->mutated;
+}
+
+/* Check the parts of `op` that its opcode does not decide, and note what kind of slot it writes. */
+static int
+op_slots_are_sound(const Tape *t, TapeOp *op)
+{
+    unsigned int bitmasks = bitmask_operands(op->opcode);
+    for (int j = 0; j < MAX_FUSED_VECS; j++) {
+        int id = op->in_bufs[j];
+        if (id < -1 || id >= t->n_bufs) {
+            return 0;
+        }
+        if (id >= 0 && (t->bufs[id].kind == BUF_UNUSED ||
+                        (t->bufs[id].kind == BUF_BITMASK) != ((bitmasks >> j) & 1U))) {
+            return 0;
+        }
+    }
+    if (op->in_scalar0 >= t->n_scalars || op->in_scalar1 >= t->n_scalars || op->in_scalar2 >= t->n_scalars) {
+        return 0;
+    }
+    int out = op_output_kind(op);
+    op->writes_buf = (out == OUT_BUFFER);
+    if (out == OUT_SCALAR) {
+        return op->out_buf >= 0 && op->out_buf < t->n_scalars;
+    }
+    if (out != OUT_BUFFER) {
+        return 1;
+    }
+    if (op->out_buf < 0 || op->out_buf >= t->n_bufs) {
+        return 0;
+    }
+    const BufSpec *b = &t->bufs[op->out_buf];
+    return b->kind != BUF_UNUSED && (b->kind == BUF_BITMASK) == ((bitmasks & OUT_IS_BITMASK) != 0) &&
+           buf_is_writable(t, b);
+}
+
+/* Find the root of view `i`, decide whether it moves, and check that a view that does not move
+ * lies inside its root. A view that moves is checked against the same limits on every move. */
+static int
+view_is_sound(Tape *t, int i)
+{
+    BufSpec *b = &t->bufs[i];
+    if (b->parent < 0 || b->parent >= i) {
+        return 0;
+    }
+    const BufSpec *parent = &t->bufs[b->parent];
+    /* The active length of a dynamic buffer can be less than what a view of it covers. */
+    if (parent->kind == BUF_UNUSED || parent->kind == BUF_BITMASK || parent->len_dyn_idx >= 0) {
+        return 0;
+    }
+    b->root = parent->root;
+    b->is_dynamic = parent->is_dynamic || b->dyn_nterms > 0;
+    npy_intp lo, hi, root_lo, root_hi;
+    buf_byte_extent(b, &lo, &hi);
+    buf_byte_extent(&t->bufs[b->root], &root_lo, &root_hi);
+    b->root_offset_lo = root_lo - lo;
+    b->root_offset_hi = root_hi - hi;
+    for (int k = 0; k < b->dyn_nterms; k++) {
+        if (b->dyn_slots[k] < 0 || b->dyn_slots[k] >= t->n_dyn_ints) {
+            return 0;
+        }
+    }
+    if (b->is_dynamic || b->nelems <= 0) {
+        return 1;
+    }
+    npy_intp off = 0;
+    for (int cur = i; t->bufs[cur].kind == BUF_VIEW; cur = t->bufs[cur].parent) {
+        off += t->bufs[cur].offset;
+    }
+    return off >= b->root_offset_lo && off <= b->root_offset_hi;
+}
+
+static int
+bufs_are_sound(Tape *t)
+{
+    t->dyn_views = (int *)calloc((size_t)(t->n_bufs ? t->n_bufs : 1), sizeof(int));
+    if (t->dyn_views == NULL) {
+        return 0;
+    }
+    for (int i = 0; i < t->n_bufs; i++) {
+        BufSpec *b = &t->bufs[i];
+        b->root = i;
+        if (b->kind == BUF_VIEW) {
+            if (!view_is_sound(t, i)) {
+                return 0;
+            }
+            if (b->is_dynamic) {
+                t->dyn_views[t->n_dyn_views++] = i;
+                for (int cur = i; t->bufs[cur].kind == BUF_VIEW; cur = t->bufs[cur].parent) {
+                    for (int k = 0; k < t->bufs[cur].dyn_nterms; k++) {
+                        t->dyn_moves_views[t->bufs[cur].dyn_slots[k]] = 1;
+                    }
+                }
+            }
+        } else if (b->kind == BUF_SCRATCH) {
+            npy_intp lo, hi;
+            buf_byte_extent(b, &lo, &hi);
+            if (lo < 0 || (size_t)hi > b->nbytes) {
+                return 0;
+            }
+        } else if (b->kind == BUF_OUTPUT || b->kind == BUF_LARGE_SCRATCH) {
+            /* These are NumPy arrays of nelems elements: any axis order fits, a gap does not. */
+            if (!buf_is_dense(b)) {
+                return 0;
+            }
+            b->custom_strides = !buf_is_c_contiguous(b);
+        } else if (b->kind != BUF_INPUT && b->kind != BUF_BITMASK && b->kind != BUF_UNUSED) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The fast path of a dictionary input reads a borrowed pointer while the dictionary has the version
+ * seen at registration. The pointer comes from the trace, and the dictionary can have changed
+ * between the two: give up the fast path then. */
+static int
+drop_stale_dict_cache(Tape *t, InputSpec *in)
+{
+    if (in->dict_fast_idx >= t->n_inputs) {
+        return 0;
+    }
+    const InputSpec *head = &t->inputs[in->dict_fast_idx];
+    if (head->kind != IN_DICT_FAST || head->arg_idx != in->arg_idx) {
+        return 0;
+    }
+    if (head->cached_dict == NULL || !PyDict_Check(head->cached_dict)) {
+        in->dict_fast_idx = -1;
+        return 1;
+    }
+    PyObject *cached = in->kind == IN_DICT_ARRAY ? (PyObject *)in->cached_arr : in->cached_lazy_obj;
+    PyObject *cur = PyDict_GetItemWithError(head->cached_dict, in->key);
+    if (cur == NULL && PyErr_Occurred()) {
+        PyErr_Clear();
+    }
+    if (cur == NULL || cur != cached) {
+        in->dict_fast_idx = -1;
+    }
+    return 1;
+}
+
+/* Check the inputs against the buffers they fill, and derive the flags that each array must have. */
+static int
+inputs_are_sound(Tape *t, const PyCodeObject *code)
+{
+    for (int i = 0; i < t->n_inputs; i++) {
+        InputSpec *in = &t->inputs[i];
+        int from_globals = in->kind == IN_GLOBAL_ARRAY || in->kind == IN_GLOBAL_LAZY_ARRAY;
+        if (!from_globals && (in->arg_idx < 0 || in->arg_idx >= code->co_argcount)) {
+            return 0;
+        }
+        if (in->kind == IN_INT_LIST) {
+            if (in->list_len < 0 || in->dyn_offset < 0 || in->list_len > t->n_dyn_ints - in->dyn_offset) {
+                return 0;
+            }
+            continue;
+        }
+        int in_dict = in->kind == IN_DICT_ARRAY || in->kind == IN_DICT_LAZY_ARRAY;
+        if (in->kind != IN_ARG_ARRAY && in->kind != IN_LAZY_ARRAY && !in_dict && !from_globals) {
+            continue;
+        }
+        if ((in_dict || from_globals) && in->key == NULL) {
+            return 0;
+        }
+        if (in->buf_id < 0 || in->buf_id >= t->n_bufs) {
+            return 0;
+        }
+        BufSpec *b = &t->bufs[in->buf_id];
+        if (b->kind != BUF_INPUT || b->typenum != in->typenum || b->ndim != in->ndim ||
+            memcmp(b->dims, in->dims, (size_t)in->ndim * sizeof(npy_intp)) != 0 ||
+            memcmp(b->strides, in->strides, (size_t)in->ndim * sizeof(npy_intp)) != 0) {
+            return 0;
+        }
+        b->is_bound = 1;
+        if (in_dict && in->dict_fast_idx >= 0 && !drop_stale_dict_cache(t, in)) {
+            return 0;
+        }
+        in->required_flags = NPY_ARRAY_ALIGNED | (b->mutated ? NPY_ARRAY_WRITEABLE : 0);
+        /* NumPy warns when such an array is written, so leave the write to NumPy. */
+        in->forbidden_flags = b->mutated ? REPLAY_ARRAY_WARN_ON_WRITE : 0;
+    }
+    for (int i = 0; i < t->n_bufs; i++) {
+        /* Without an input the engine would use a null pointer. */
+        if (t->bufs[i].kind == BUF_INPUT && !t->bufs[i].is_bound) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 1 if the buffers, inputs and slot numbers of the tape fit together. Also
+ * fills the fields that the engine derives from the specification. */
+static int
+tape_is_sound(Tape *t, const PyCodeObject *code)
+{
+    if (!bufs_are_sound(t) || !inputs_are_sound(t, code)) {
+        return 0;
+    }
+    for (int i = 0; i < t->n_ops; i++) {
+        if (!op_slots_are_sound(t, &t->ops[i])) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 PyObject *
@@ -529,22 +900,6 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             return NULL;
         }
     }
-    if (entry->n_tapes >= MAX_TAPES) {
-        /* Evict any dead tape first, or oldest tape (FIFO). */
-        int evict = 0;
-        for (int i = 0; i < entry->n_tapes; i++) {
-            if (replay_tape_is_dead(entry->tapes[i])) {
-                evict = i;
-                break;
-            }
-        }
-        replay_tape_decref(entry->tapes[evict]);
-        for (int i = evict; i < entry->n_tapes - 1; i++) {
-            entry->tapes[i] = entry->tapes[i + 1];
-        }
-        entry->n_tapes--;
-    }
-
     Tape *t = (Tape *)calloc(1, sizeof(Tape));
     if (t == NULL) return PyErr_NoMemory();
     t->refs = 1;
@@ -559,7 +914,9 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         replay_tape_decref(t);
         Py_RETURN_FALSE;
     }
-    t->globals_ver = t->globals_wd->ver;
+    /* The guards come from the time of the trace and the dictionaries can have changed since, so
+     * store versions that do not match: the first call then compares every guard. */
+    t->globals_ver = t->globals_wd->ver - 1;
     t->expected_globals = f_globals;
     PyObject *gg = PyDict_GetItemString(spec, "global_guards");
     if (gg != NULL && PyList_Check(gg)) {
@@ -635,6 +992,27 @@ replay_py_register_tape(PyObject *self, PyObject *args)
     }
     t->builtins_ver = t->builtins_wd->ver;
     t->expected_builtins = f_builtins;
+    PyObject *bg = PyDict_GetItemString(spec, "builtin_guards");
+    if (bg != NULL && bg != Py_None) {
+        if (!PyList_Check(bg)) goto fail;
+        t->has_builtin_guards = 1;
+        t->builtins_ver = t->builtins_wd->ver - 1;
+        Py_ssize_t n_bg = PyList_GET_SIZE(bg);
+        t->builtin_guards = (BuiltinGuard *)calloc((size_t)(n_bg ? n_bg : 1), sizeof(BuiltinGuard));
+        if (t->builtin_guards == NULL) goto oom;
+        for (Py_ssize_t i = 0; i < n_bg; i++) {
+            PyObject *pair = PyList_GET_ITEM(bg, i);
+            if (!PyTuple_Check(pair) || PyTuple_GET_SIZE(pair) != 2 ||
+                !PyUnicode_CheckExact(PyTuple_GET_ITEM(pair, 0))) {
+                goto fail;
+            }
+            /* Py_NotImplemented means that the name must be absent, as in global_guards. */
+            PyObject *obj = PyTuple_GET_ITEM(pair, 1);
+            t->builtin_guards[i].key = Py_NewRef(PyTuple_GET_ITEM(pair, 0));
+            t->builtin_guards[i].obj = (obj == Py_NotImplemented) ? NULL : Py_NewRef(obj);
+            t->n_builtin_guards = (int)i + 1;
+        }
+    }
     t->n_args = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_args"));
     t->n_scalars = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_scalars"));
     t->n_dyn_ints = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_dyn_ints"));
@@ -645,7 +1023,8 @@ replay_py_register_tape(PyObject *self, PyObject *args)
     }
     if (t->n_dyn_ints > 0) {
         t->dyn_ints = (npy_intp *)calloc((size_t)t->n_dyn_ints, sizeof(npy_intp));
-        if (t->dyn_ints == NULL) goto oom;
+        t->dyn_moves_views = (unsigned char *)calloc((size_t)t->n_dyn_ints, 1);
+        if (t->dyn_ints == NULL || t->dyn_moves_views == NULL) goto oom;
     }
 
     /* Buffers */
@@ -667,10 +1046,14 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         PyObject *shape = PyDict_GetItemString(b, "shape");
         bs->ndim = parse_int_tuple(shape, bs->dims, MAX_DIMS);
         if (bs->ndim < 0) goto fail;
+        if (!typenum_is_supported(bs->typenum)) goto fail;
         npy_intp ne = 1;
-        for (int d = 0; d < bs->ndim; d++) ne *= bs->dims[d];
+        for (int d = 0; d < bs->ndim; d++) {
+            if (bs->dims[d] < 0 || __builtin_mul_overflow(ne, bs->dims[d], &ne)) goto fail;
+        }
         bs->nelems = ne;
         size_t esz = (size_t)dtype_itemsize(bs->typenum);
+        if ((size_t)ne > (size_t)NPY_MAX_INTP / esz) goto fail;
         if (bs->kind == BUF_BITMASK) {
             size_t nwords = bm_word_count((size_t)(ne > 0 ? ne : 0));
             bs->nbytes = (nwords > 0 ? nwords : 1) * sizeof(uint64_t);
@@ -698,13 +1081,8 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         }
         if (bs->kind == BUF_INPUT && bs->mutated && bs->nelems > 0 && !buf_is_c_contiguous(bs)) {
             npy_intp min_off = 0, max_off = 0;
-            for (int d = 0; d < bs->ndim; d++) {
-                if (bs->dims[d] <= 1) continue;
-                npy_intp ext = (bs->dims[d] - 1) * bs->strides[d];
-                if (ext < 0) min_off += ext;
-                else max_off += ext;
-            }
-            size_t span = (size_t)(max_off - min_off) + esz;
+            buf_byte_extent(bs, &min_off, &max_off);
+            size_t span = (size_t)(max_off - min_off);
             if (span > (64ULL * 1024ULL * 1024ULL)) goto fail;
             bs->shadow_strided = 1;
             bs->shadow_min_off = min_off;
@@ -885,6 +1263,9 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             PyObject *min_obj = PyDict_GetItemString(d, "min_val");
             in->expected_int = (min_obj != NULL && min_obj != Py_None)
                 ? (int64_t)PyLong_AsLongLong(min_obj) : 0;
+            PyObject *max_obj = PyDict_GetItemString(d, "max_val");
+            in->max_int = (max_obj != NULL && max_obj != Py_None)
+                ? (int64_t)PyLong_AsLongLong(max_obj) : INT64_MAX;
             if (PyErr_Occurred()) goto fail;
         } else if (in->kind == IN_SCALAR_FLOAT || in->kind == IN_NP_FLOAT64) {
             double dv = PyFloat_AsDouble(PyDict_GetItemString(d, "value"));
@@ -1706,6 +2087,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             PyObject *fv = PyDict_GetItemString(fd, "target_dyn");
             if (fv == NULL) goto fail;
             fp->target_dyn = (int)PyLong_AsLong(fv);
+            if (fp->target_dyn < 0 || fp->target_dyn >= t->n_dyn_ints) goto fail;
             fv = PyDict_GetItemString(fd, "start");
             if (fv == NULL) goto fail;
             fp->start = (int)PyLong_AsLong(fv);
@@ -1836,12 +2218,31 @@ replay_py_register_tape(PyObject *self, PyObject *args)
     }
 
     if (PyErr_Occurred()) goto fail;
+    if (!tape_is_sound(t, (PyCodeObject *)code_obj)) goto fail;
+    replay_g_stats.tapes_compiled++;
+    replay_g_stats.tape_ops += (uint64_t)t->n_ops;
+    /* Freeing an evicted tape can run destructors, so the lists come first. */
+    replay_tape_frees_hold();
+    if (entry->n_tapes >= MAX_TAPES) {
+        /* Evict any dead tape first, or oldest tape (FIFO). */
+        int evict = 0;
+        for (int i = 0; i < entry->n_tapes; i++) {
+            if (replay_tape_is_dead(entry->tapes[i])) {
+                evict = i;
+                break;
+            }
+        }
+        replay_tape_decref(entry->tapes[evict]);
+        for (int i = evict; i < entry->n_tapes - 1; i++) {
+            entry->tapes[i] = entry->tapes[i + 1];
+        }
+        entry->n_tapes--;
+    }
     entry->tapes[entry->n_tapes++] = t;
     if (t->cacheable) {
         replay_cache_insert((PyCodeObject *)code_obj, t);
     }
-    replay_g_stats.tapes_compiled++;
-    replay_g_stats.tape_ops += (uint64_t)t->n_ops;
+    replay_tape_frees_release();
     Py_RETURN_TRUE;
 
 oom:

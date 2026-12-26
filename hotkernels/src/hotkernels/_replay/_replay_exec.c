@@ -5,6 +5,9 @@
 /* Guard checking                                                            */
 /* ------------------------------------------------------------------------- */
 
+/* Accept `obj` only if the engine can read (and, where the tape writes it, write) its elements
+ * exactly as recorded: type, shape, strides, native byte order, alignment, writeable flag.
+ * A refused array makes the call run in plain NumPy, which raises NumPy's own error if there is one. */
 static inline int
 check_ndarray(PyObject *obj, const InputSpec *in, void **out_data)
 {
@@ -13,6 +16,11 @@ check_ndarray(PyObject *obj, const InputSpec *in, void **out_data)
     }
     PyArrayObject *arr = (PyArrayObject *)obj;
     if (PyArray_TYPE(arr) != in->typenum || PyArray_NDIM(arr) != in->ndim) {
+        return 0;
+    }
+    int flags = PyArray_FLAGS(arr);
+    if ((flags & in->required_flags) != in->required_flags || (flags & in->forbidden_flags) != 0 ||
+        !PyArray_ISNOTSWAPPED(arr)) {
         return 0;
     }
     npy_intp *dims = PyArray_DIMS(arr);
@@ -36,20 +44,9 @@ buf_byte_span(const BufSpec *b, const void *data, uintptr_t *lo, uintptr_t *hi)
     }
     npy_intp min_off = 0;
     npy_intp max_off = 0;
-    for (int d = 0; d < b->ndim; d++) {
-        if (b->dims[d] <= 1) {
-            continue;
-        }
-        npy_intp extent = (b->dims[d] - 1) * b->strides[d];
-        if (extent < 0) {
-            min_off += extent;
-        } else {
-            max_off += extent;
-        }
-    }
-    uintptr_t base = (uintptr_t)data;
-    *lo = (uintptr_t)((intptr_t)base + min_off);
-    *hi = (uintptr_t)((intptr_t)base + max_off + (npy_intp)dtype_itemsize(b->typenum));
+    buf_byte_extent(b, &min_off, &max_off);
+    *lo = (uintptr_t)((intptr_t)data + min_off);
+    *hi = (uintptr_t)((intptr_t)data + max_off);
 }
 
 static int
@@ -253,33 +250,67 @@ extract_lazy_array_c(PyObject *arg, const InputSpec *in, int require_mutable)
     return NULL;
 }
 
+/* Bind an array input to this call. The strong reference to `obj` (and `cached_owned` for the
+ * array inside a lazy input) keeps the data pointer valid while a kernel runs without the
+ * interpreter lock: another thread can rebind a dictionary entry or resize the array then. */
+static inline void
+bind_input_array(Tape *t, InputSpec *in, PyObject *obj, PyArrayObject *arr, void *data)
+{
+    Py_XSETREF(in->cur_obj, Py_NewRef(obj));
+    in->cur_arr = arr;
+    t->live_ptrs[in->buf_id] = data;
+}
+
 static void
-tape_release_lazy_refs(Tape *t)
+tape_release_inputs(Tape *t)
 {
     for (int i = 0; i < t->n_inputs; i++) {
+        t->inputs[i].cur_arr = NULL;
         Py_CLEAR(t->inputs[i].cached_owned);
-        t->inputs[i].cur_obj = NULL;
-        if (t->inputs[i].kind == IN_LAZY_ARRAY || t->inputs[i].kind == IN_DICT_LAZY_ARRAY ||
-            t->inputs[i].kind == IN_GLOBAL_LAZY_ARRAY) {
-            t->inputs[i].cur_arr = NULL;
-        }
+        Py_CLEAR(t->inputs[i].cur_obj);
     }
+}
+
+/* Extract the array of a lazy input, check it, and bind it to this call. */
+static int
+bind_lazy_input(Tape *t, InputSpec *in, PyObject *obj)
+{
+    if (obj == NULL) {
+        return 0;
+    }
+    /* Reading the attributes of a lazy array can run Python code, so hold `obj` first. */
+    Py_XSETREF(in->cur_obj, Py_NewRef(obj));
+    PyObject *arr = extract_lazy_array_c(obj, in, t->bufs[in->buf_id].mutated);
+    if (arr == NULL) {
+        return 0;
+    }
+    void *ptr = NULL;
+    if (!check_ndarray(arr, in, &ptr)) {
+        Py_DECREF(arr);
+        return 0;
+    }
+    Py_XSETREF(in->cached_owned, arr);
+    bind_input_array(t, in, obj, (PyArrayObject *)arr, ptr);
+    return 1;
 }
 
 static int
 tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
 {
-    if (t->in_use) {
-        return 0;
-    }
-
     /* 1. Builtins & globals dict watches.
      * Fast path: 1 integer compare when dict was untouched.
      * Slow path (fresh exec scope or mutated globals): two-pass validation and
      * atomic rebind so a failed guard check never mutates t. */
     if (t->builtins_wd == NULL || !t->builtins_wd->alive ||
-        f_builtins != t->expected_builtins || t->builtins_wd->ver != t->builtins_ver) {
+        f_builtins != t->expected_builtins) {
         return 0;
+    }
+    if (t->builtins_wd->ver != t->builtins_ver) {
+        uint64_t ver = t->builtins_wd->ver;
+        if (!replay_builtin_guards_match(t, f_builtins)) {
+            return 0;
+        }
+        t->builtins_ver = ver;
     }
 
     int globals_rebind = (t->globals_wd == NULL || !t->globals_wd->alive || f_globals != t->expected_globals);
@@ -287,7 +318,37 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         if (f_globals == NULL || !PyDict_Check(f_globals)) {
             return 0;
         }
-        /* Pass 1: read-only validation of all global guards and IN_GLOBAL_ARRAY bindings. */
+        /* Pass 1: read-only validation of the array inputs, then of all global guards. Reading a
+         * lazy array can run Python code that changes the globals, so nothing that can do so may
+         * come between the guards and the version stored in pass 2. */
+        for (int i = 0; i < t->n_inputs; i++) {
+            const InputSpec *in = &t->inputs[i];
+            if (in->kind != IN_GLOBAL_ARRAY && in->kind != IN_GLOBAL_LAZY_ARRAY) {
+                continue;
+            }
+            PyObject *cur = PyDict_GetItemWithError(f_globals, in->key);
+            if (cur == NULL) {
+                if (PyErr_Occurred()) PyErr_Clear();
+                return 0;
+            }
+            PyObject *arr;
+            if (in->kind == IN_GLOBAL_ARRAY) {
+                arr = Py_NewRef(cur);
+            } else {
+                Py_INCREF(cur);
+                arr = extract_lazy_array_c(cur, in, t->bufs[in->buf_id].mutated);
+                Py_DECREF(cur);
+                if (arr == NULL) {
+                    return 0;
+                }
+            }
+            void *ptr = NULL;
+            int ok = check_ndarray(arr, in, &ptr);
+            Py_DECREF(arr);
+            if (!ok) {
+                return 0;
+            }
+        }
         for (int i = 0; i < t->n_global_guards; i++) {
             const GlobalGuard *g = &t->global_guards[i];
             PyObject *cur = PyDict_GetItemWithError(f_globals, g->key);
@@ -321,42 +382,6 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                 break;
             default:
                 return 0;
-            }
-        }
-        for (int i = 0; i < t->n_inputs; i++) {
-            const InputSpec *in = &t->inputs[i];
-            if (in->kind == IN_GLOBAL_ARRAY) {
-                PyObject *cur = PyDict_GetItemWithError(f_globals, in->key);
-                if (cur == NULL) {
-                    if (PyErr_Occurred()) PyErr_Clear();
-                    return 0;
-                }
-                void *ptr = NULL;
-                if (!check_ndarray(cur, in, &ptr)) {
-                    return 0;
-                }
-                if (in->buf_id >= 0 && in->buf_id < t->n_bufs && t->bufs[in->buf_id].mutated) {
-                    if (!PyArray_ISWRITEABLE((PyArrayObject *)cur)) {
-                        return 0;
-                    }
-                }
-            } else if (in->kind == IN_GLOBAL_LAZY_ARRAY) {
-                PyObject *cur = PyDict_GetItemWithError(f_globals, in->key);
-                if (cur == NULL) {
-                    if (PyErr_Occurred()) PyErr_Clear();
-                    return 0;
-                }
-                int req_mut = (in->buf_id >= 0 && in->buf_id < t->n_bufs) ? t->bufs[in->buf_id].mutated : 0;
-                PyObject *arr = extract_lazy_array_c(cur, in, req_mut);
-                if (arr == NULL) {
-                    return 0;
-                }
-                void *ptr = NULL;
-                int ok = check_ndarray(arr, in, &ptr);
-                Py_DECREF(arr);
-                if (!ok) {
-                    return 0;
-                }
             }
         }
         /* Pass 2: atomic rebind once all checks passed. */
@@ -403,31 +428,13 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             if (!check_ndarray(arg, in, &ptr)) {
                 return 0;
             }
-            t->live_ptrs[in->buf_id] = ptr;
-            in->cur_arr = (PyArrayObject *)arg;
-            in->cur_obj = arg;
+            bind_input_array(t, in, arg, (PyArrayObject *)arg, ptr);
             break;
         }
         case IN_LAZY_ARRAY: {
-            PyObject *arg = frame_local_get(frame, in->arg_idx);
-            if (arg == NULL) {
+            if (!bind_lazy_input(t, in, frame_local_get(frame, in->arg_idx))) {
                 return 0;
             }
-            int req_mut = t->bufs[in->buf_id].mutated;
-            PyObject *arr = extract_lazy_array_c(arg, in, req_mut);
-            if (arr == NULL) {
-                return 0;
-            }
-            void *ptr = NULL;
-            if (!check_ndarray(arr, in, &ptr)) {
-                Py_DECREF(arr);
-                return 0;
-            }
-            Py_XSETREF(in->cached_owned, arr);
-            in->cached_arr = (PyArrayObject *)arr;
-            in->cur_arr = (PyArrayObject *)arr;
-            in->cur_obj = arg;
-            t->live_ptrs[in->buf_id] = ptr;
             break;
         }
         case IN_DICT_FAST: {
@@ -461,9 +468,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             if (!check_ndarray(obj, in, &ptr)) {
                 return 0;
             }
-            t->live_ptrs[in->buf_id] = ptr;
-            in->cur_arr = (PyArrayObject *)obj;
-            in->cur_obj = obj;
+            bind_input_array(t, in, obj, (PyArrayObject *)obj, ptr);
             break;
         }
         case IN_DICT_LAZY_ARRAY: {
@@ -481,57 +486,25 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                     return 0;
                 }
             }
-            if (obj == NULL) {
+            if (!bind_lazy_input(t, in, obj)) {
                 return 0;
             }
-            int req_mut = t->bufs[in->buf_id].mutated;
-            PyObject *arr = extract_lazy_array_c(obj, in, req_mut);
-            if (arr == NULL) {
-                return 0;
-            }
-            void *ptr = NULL;
-            if (!check_ndarray(arr, in, &ptr)) {
-                Py_DECREF(arr);
-                return 0;
-            }
-            Py_XSETREF(in->cached_owned, arr);
-            in->cached_arr = (PyArrayObject *)arr;
-            in->cur_arr = (PyArrayObject *)arr;
-            in->cur_obj = obj;
-            t->live_ptrs[in->buf_id] = ptr;
             break;
         }
         case IN_GLOBAL_ARRAY: {
-            /* Globals dict version matched, so cached_arr is still bound in f_globals. */
+            /* While the version holds, cached_arr is still bound in f_globals. It is compared again
+             * because an earlier lazy input can have run Python code. */
             void *ptr = NULL;
-            if (!check_ndarray((PyObject *)in->cached_arr, in, &ptr)) {
+            if (t->globals_wd->ver != t->globals_ver || !check_ndarray((PyObject *)in->cached_arr, in, &ptr)) {
                 return 0;
             }
-            t->live_ptrs[in->buf_id] = ptr;
-            in->cur_arr = in->cached_arr;
-            in->cur_obj = (PyObject *)in->cached_arr;
+            bind_input_array(t, in, (PyObject *)in->cached_arr, in->cached_arr, ptr);
             break;
         }
         case IN_GLOBAL_LAZY_ARRAY: {
-            PyObject *obj = in->cached_lazy_obj;
-            if (obj == NULL) {
+            if (t->globals_wd->ver != t->globals_ver || !bind_lazy_input(t, in, in->cached_lazy_obj)) {
                 return 0;
             }
-            int req_mut = t->bufs[in->buf_id].mutated;
-            PyObject *arr = extract_lazy_array_c(obj, in, req_mut);
-            if (arr == NULL) {
-                return 0;
-            }
-            void *ptr = NULL;
-            if (!check_ndarray(arr, in, &ptr)) {
-                Py_DECREF(arr);
-                return 0;
-            }
-            Py_XSETREF(in->cached_owned, arr);
-            in->cached_arr = (PyArrayObject *)arr;
-            in->cur_arr = (PyArrayObject *)arr;
-            in->cur_obj = obj;
-            t->live_ptrs[in->buf_id] = ptr;
             break;
         }
         case IN_INT_LIST: {
@@ -574,7 +547,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                 }
                 val = (int64_t)iv;
             }
-            if (val < in->expected_int) {
+            if (val < in->expected_int || val > in->max_int) {
                 return 0;
             }
             t->dyn_ints[in->dyn_offset] = (npy_intp)val;
@@ -628,7 +601,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
         case IN_NP_FLOAT64: {
             PyObject *v = frame_local_get(frame, in->arg_idx);
-            if (v == NULL || !PyArray_IsScalar(v, Double)) {
+            if (v == NULL || Py_TYPE(v) != &PyDoubleArrType_Type) {
                 return 0;
             }
             double dv = PyFloat_AsDouble(v);
@@ -713,20 +686,40 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
     return 1;
 }
 
+/* Check the guards and, when they pass, reserve the tape for the calling thread. A guard can run
+ * Python code and so let another thread in, therefore the tape is reserved before the first one. */
 int
 replay_tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
 {
-    if (tape_check_guards_inner(t, frame, f_globals, f_builtins)) {
-        return 1;
+    if (t->in_use) {
+        return GUARDS_BUSY;
     }
-    tape_release_lazy_refs(t);
-    return 0;
+    t->in_use = 1;
+    if (tape_check_guards_inner(t, frame, f_globals, f_builtins)) {
+        return GUARDS_PASSED;
+    }
+    tape_release_inputs(t);
+    t->in_use = 0;
+    return GUARDS_FAILED;
 }
 
 /* ------------------------------------------------------------------------- */
 /* Return value materialization                                              */
 /* ------------------------------------------------------------------------- */
 
+/* New array for a buffer whose elements the engine writes with the strides recorded in `b`. */
+static PyArrayObject *
+new_output_array(const BufSpec *b)
+{
+    if (!b->custom_strides) {
+        return (PyArrayObject *)PyArray_SimpleNew(b->ndim, b->dims, b->typenum);
+    }
+    return (PyArrayObject *)PyArray_New(&PyArray_Type, b->ndim, (npy_intp *)b->dims, b->typenum,
+                                        (npy_intp *)b->strides, NULL, 0, 0, NULL);
+}
+
+/* Build one node of the return value. NULL without a Python exception means that this call has no
+ * exact result here, and the caller runs the function in plain Python instead. */
 static PyObject *
 build_return_node(Tape *t, int idx)
 {
@@ -734,26 +727,35 @@ build_return_node(Tape *t, int idx)
     switch (r->kind) {
     case RET_ARRAY: {
         const BufSpec *b = &t->bufs[r->slot];
-        if (b->len_dyn_idx >= 0) {
-            if (t->out_arrs[r->slot] != NULL) {
-                return Py_NewRef((PyObject *)t->out_arrs[r->slot]);
-            }
-            npy_intp cur_len = buf_active_nelems(t, b);
-            if (cur_len < 0) {
-                return NULL;
-            }
-            PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(1, &cur_len, b->typenum);
-            if (arr == NULL) {
-                return NULL;
-            }
-            if (cur_len > 0) {
-                memcpy(PyArray_DATA(arr), t->live_ptrs[r->slot],
-                       (size_t)cur_len * (size_t)dtype_itemsize(b->typenum));
-            }
-            t->out_arrs[r->slot] = arr;
-            return Py_NewRef((PyObject *)arr);
+        if (t->out_arrs[r->slot] != NULL) {
+            return Py_NewRef((PyObject *)t->out_arrs[r->slot]);
         }
-        return Py_NewRef((PyObject *)t->out_arrs[r->slot]);
+        if (b->len_dyn_idx < 0) {
+            /* A rotation can leave the memory of a scratch buffer in this slot. */
+            PyArrayObject *copy = new_output_array(b);
+            if (copy == NULL) {
+                return NULL;
+            }
+            if (b->nelems > 0) {
+                replay_copy_strided_same_layout(t->live_ptrs[r->slot], PyArray_DATA(copy), b);
+            }
+            t->out_arrs[r->slot] = copy;
+            return Py_NewRef((PyObject *)copy);
+        }
+        npy_intp cur_len = buf_active_nelems(t, b);
+        if (cur_len < 0) {
+            return NULL;
+        }
+        PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(1, &cur_len, b->typenum);
+        if (arr == NULL) {
+            return NULL;
+        }
+        if (cur_len > 0) {
+            memcpy(PyArray_DATA(arr), t->live_ptrs[r->slot],
+                   (size_t)cur_len * (size_t)dtype_itemsize(b->typenum));
+        }
+        t->out_arrs[r->slot] = arr;
+        return Py_NewRef((PyObject *)arr);
     }
     case RET_INPUT_ARRAY: {
         for (int i = 0; i < t->n_inputs; i++) {
@@ -775,7 +777,7 @@ build_return_node(Tape *t, int idx)
     case RET_NP_FLOAT64: {
         PyObject *s = PyArrayScalar_New(Double);
         if (s != NULL) {
-            PyArrayScalar_ASSIGN(s, Double, t->scalars[r->slot].u.d);
+            PyArrayScalar_ASSIGN(s, Double, scalar_as_double(&t->scalars[r->slot]));
         }
         return s;
     }
@@ -796,6 +798,9 @@ build_return_node(Tape *t, int idx)
     }
     case RET_VIEW: {
         if (r->slot < 0 || r->slot >= t->n_bufs || r->base_slot < 0 || r->base_slot >= t->n_bufs) {
+            return NULL;
+        }
+        if (t->bufs[r->slot].out_of_bounds) {
             return NULL;
         }
         PyObject *base_obj = NULL;
@@ -934,27 +939,122 @@ tape_discard_outputs(Tape *t)
         Py_CLEAR(t->out_arrs[i]);
     }
     tape_free_shadows(t);
-    tape_release_lazy_refs(t);
+    tape_release_inputs(t);
+}
+
+/* Recompute the address of one view from its parent. A dynamic view that leaves its root buffer
+ * is marked instead of refused: a view can be stale before the loop that moves it has started, and
+ * only an operation that uses it then has to give up. Returns 1 if the view is inside its root. */
+static int
+refresh_view(Tape *t, int i)
+{
+    BufSpec *b = &t->bufs[i];
+    const BufSpec *parent = &t->bufs[b->parent];
+    void *root_ptr = t->live_ptrs[b->root];
+    int inside = !parent->out_of_bounds;
+    npy_intp off = (npy_intp)((intptr_t)t->live_ptrs[b->parent] - (intptr_t)root_ptr) + b->offset;
+    for (int k = 0; inside && k < b->dyn_nterms; k++) {
+        npy_intp term;
+        if (__builtin_mul_overflow(b->dyn_coeffs[k], t->dyn_ints[b->dyn_slots[k]], &term) ||
+            __builtin_add_overflow(off, term, &off)) {
+            inside = 0;
+        }
+    }
+    if (inside && b->is_dynamic && b->nelems > 0) {
+        inside = off >= b->root_offset_lo && off <= b->root_offset_hi;
+    }
+    b->out_of_bounds = !inside;
+    t->live_ptrs[i] = inside ? (void *)((intptr_t)root_ptr + (intptr_t)off) : root_ptr;
+    b->base_ptr = t->live_ptrs[i];
+    return inside;
+}
+
+/* Recompute every view: at the start of a call and after a rotation moved root buffers. */
+static void
+refresh_views(Tape *t)
+{
+    t->n_out_of_bounds = 0;
+    for (int i = 0; i < t->n_bufs; i++) {
+        if (t->bufs[i].kind == BUF_VIEW) {
+            t->n_out_of_bounds += !refresh_view(t, i);
+        }
+    }
+}
+
+/* Store a dynamic integer and move the views whose address depends on it. Every operation that
+ * writes a `dyn_ints` slot goes through here. */
+static inline void
+set_dyn_int(Tape *t, int slot, npy_intp value)
+{
+    t->dyn_ints[slot] = value;
+    if (!t->dyn_moves_views[slot]) {
+        return;
+    }
+    t->n_out_of_bounds = 0;
+    for (int i = 0; i < t->n_dyn_views; i++) {
+        t->n_out_of_bounds += !refresh_view(t, t->dyn_views[i]);
+    }
+}
+
+/* Value of the affine expression `const + sum(coeff * dyn[slot])` of axis `d`. Returns 0 when it
+ * does not fit: a wrapped value could look like a valid index. */
+static inline int
+affine_index(const TapeOp *op, int d, const npy_intp *dyn, npy_intp *out)
+{
+    npy_intp idx = op->idx_const[d];
+    for (int k = 0; k < op->idx_nterms[d]; k++) {
+        npy_intp term;
+        if (__builtin_mul_overflow(op->idx_coeffs[d][k], dyn[op->idx_slots[d][k]], &term) ||
+            __builtin_add_overflow(idx, term, &idx)) {
+            return 0;
+        }
+    }
+    *out = idx;
+    return 1;
 }
 
 static int
-refresh_views(Tape *t)
+buf_out_of_bounds(const Tape *t, int buf_id)
 {
-    for (int i = 0; i < t->n_bufs; i++) {
-        BufSpec *b = &t->bufs[i];
-        if (b->kind != BUF_VIEW) continue;
-        if (b->parent < 0 || b->parent >= i) return 0;
-        intptr_t p = (intptr_t)t->live_ptrs[b->parent] + (intptr_t)b->offset;
-        for (int k = 0; k < b->dyn_nterms; k++) {
-            int slot = b->dyn_slots[k];
-            if (slot < 0 || slot >= t->n_dyn_ints) return 0;
-            p += (intptr_t)b->dyn_coeffs[k] * (intptr_t)t->dyn_ints[slot];
-        }
-        t->live_ptrs[i] = (void *)p;
-        b->base_ptr = t->live_ptrs[i];
-    }
-    return 1;
+    return buf_id >= 0 && t->bufs[buf_id].out_of_bounds;
 }
+
+/* 1 if `op` reads or writes a view that currently leaves its root buffer. */
+static int
+op_uses_out_of_bounds_view(const Tape *t, const TapeOp *op)
+{
+    if (op->opcode == OP_FUSED_PROGRAM) {
+        const FusedProgSpec *fp = &t->fused_progs[op->fused_prog_idx];
+        for (int j = 0; j < fp->n_arrays; j++) {
+            if (buf_out_of_bounds(t, fp->array_bufs[j])) return 1;
+        }
+        for (int j = 0; j < fp->n_scalars; j++) {
+            if (fp->scalar_kinds[j] == FUSED_SCALAR_ARRAY && buf_out_of_bounds(t, fp->scalar_slots[j])) return 1;
+        }
+    }
+    if (op->opcode == OP_FUSED_SCALAR_LOOP) {
+        const FlapProgram *p = &t->flaps[op->flap_index];
+        for (int j = 0; j < p->n_steps; j++) {
+            if ((p->steps[j].kind == FLAP_LOAD || p->steps[j].kind == FLAP_STORE) &&
+                buf_out_of_bounds(t, p->steps[j].buf_id)) return 1;
+        }
+        return 0;
+    }
+    for (int j = 0; j < MAX_FUSED_VECS; j++) {
+        if (buf_out_of_bounds(t, op->in_bufs[j])) return 1;
+    }
+    return op->writes_buf && buf_out_of_bounds(t, op->out_buf);
+}
+
+/* End a call without a result: drop its outputs, shadows and references, and free the tape for
+ * the next call. */
+static void
+tape_abandon(Tape *t)
+{
+    tape_discard_outputs(t);
+    t->in_use = 0;
+}
+
 /* Return codes for tape_execute:
  *   1 = success (result written to *out_result, shadows committed)
  *   0 = transactional fallback (FP exception or runtime bounds check, shadows discarded)
@@ -964,7 +1064,6 @@ int
 replay_tape_execute(Tape *t, PyObject **out_result)
 {
     unsigned int err_mask = replay_current_err_mask();
-    t->in_use = 1;
 
     /* Prepare buffer pointers: scratch is pre-allocated, outputs get fresh ndarrays,
      * and mutated input roots get private shadow buffers copied from the caller. */
@@ -976,10 +1075,9 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         if (b->kind == BUF_SCRATCH || b->kind == BUF_BITMASK) {
             t->live_ptrs[i] = b->scratch_ptr;
         } else if (b->kind == BUF_OUTPUT || b->kind == BUF_LARGE_SCRATCH) {
-            PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(b->ndim, b->dims, b->typenum);
+            PyArrayObject *arr = new_output_array(b);
             if (arr == NULL) {
-                tape_discard_outputs(t);
-                t->in_use = 0;
+                tape_abandon(t);
                 return -1;
             }
             t->out_arrs[i] = arr;
@@ -990,8 +1088,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (alloc_sz == 0) alloc_sz = SCRATCH_ALIGN;
             void *shadow = NULL;
             if (posix_memalign(&shadow, SCRATCH_ALIGN, alloc_sz) != 0 || shadow == NULL) {
-                tape_discard_outputs(t);
-                t->in_use = 0;
+                tape_abandon(t);
                 PyErr_NoMemory();
                 return -1;
             }
@@ -1012,11 +1109,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             b->base_ptr = t->live_ptrs[i];
         }
     }
-    if (!refresh_views(t)) {
-        tape_discard_outputs(t);
-        t->in_use = 0;
-        return 0;
-    }
+    refresh_views(t);
 
     fp_flags_clear();
     unsigned int acc_fp_flags = 0;
@@ -1028,20 +1121,20 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     int pc = 0;
     while (pc < t->n_ops) {
         const TapeOp *op = &t->ops[pc];
+        if (t->n_out_of_bounds > 0 && op_uses_out_of_bounds_view(t, op)) goto runtime_fallback;
         switch (op->opcode) {
         case OP_SET_DYN_CONST: {
-            dyn[op->dyn_idx] = op->m;
+            set_dyn_int(t, op->dyn_idx, op->m);
             pc += 1;
             continue;
         }
         case OP_LOOP_BEGIN: {
-            dyn[op->dyn_idx] = op->m;
+            set_dyn_int(t, op->dyn_idx, op->m);
             npy_intp trip = (op->count_dyn_idx >= 0) ? dyn[op->count_dyn_idx] : op->n;
             if (trip <= 0) {
                 pc = (int)op->k + 1;
                 continue;
             }
-            if (!refresh_views(t)) goto runtime_fallback;
             pc += 1;
             continue;
         }
@@ -1049,8 +1142,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             npy_intp cur = dyn[op->dyn_idx];
             npy_intp trip = (op->count_dyn_idx >= 0) ? dyn[op->count_dyn_idx] : op->n;
             if (cur - op->m + 1 < trip) {
-                dyn[op->dyn_idx] = cur + 1;
-                if (!refresh_views(t)) goto runtime_fallback;
+                set_dyn_int(t, op->dyn_idx, cur + 1);
                 pc = (int)op->k + 1;
                 continue;
             }
@@ -1072,7 +1164,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 t->out_arrs[tb] = old_arrs[r];
                 t->bufs[tb].base_ptr = old_ptrs[r];
             }
-            if (!refresh_views(t)) goto runtime_fallback;
+            refresh_views(t);
             break;
         }
         case OP_GET_ELEM: {
@@ -1089,10 +1181,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (op->idx_ndim != sb->ndim) goto runtime_fallback;
             intptr_t off = 0;
             for (int d = 0; d < sb->ndim; d++) {
-                npy_intp idx = op->idx_const[d];
-                for (int k = 0; k < op->idx_nterms[d]; k++) {
-                    idx += op->idx_coeffs[d][k] * dyn[op->idx_slots[d][k]];
-                }
+                npy_intp idx;
+                if (!affine_index(op, d, dyn, &idx)) goto runtime_fallback;
                 if (idx < 0) idx += sb->dims[d];
                 if (idx < 0 || idx >= sb->dims[d]) goto runtime_fallback;
                 off += (intptr_t)idx * (intptr_t)sb->strides[d];
@@ -1135,10 +1225,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (op->idx_ndim != db->ndim) goto runtime_fallback;
             intptr_t off = 0;
             for (int d = 0; d < db->ndim; d++) {
-                npy_intp idx = op->idx_const[d];
-                for (int k = 0; k < op->idx_nterms[d]; k++) {
-                    idx += op->idx_coeffs[d][k] * dyn[op->idx_slots[d][k]];
-                }
+                npy_intp idx;
+                if (!affine_index(op, d, dyn, &idx)) goto runtime_fallback;
                 if (idx < 0) idx += db->dims[d];
                 if (idx < 0 || idx >= db->dims[d]) goto runtime_fallback;
                 off += (intptr_t)idx * (intptr_t)db->strides[d];
@@ -1286,7 +1374,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 fn(args, dims, steps, data);
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_SCALAR_R) {
-                sval = op->in_scalar1 >= 0 ? scalars[op->in_scalar1].u.d : op->c1v.u.d;
+                sval = scalar_as_double(op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v);
                 char *args[3] = {
                     (char *)ptrs[op->in_bufs[0]],
                     (char *)&sval,
@@ -1297,7 +1385,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 fn(args, dims, steps, data);
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_SCALAR_L) {
-                sval = op->in_scalar0 >= 0 ? scalars[op->in_scalar0].u.d : op->c0v.u.d;
+                sval = scalar_as_double(op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v);
                 char *args[3] = {
                     (char *)&sval,
                     (char *)ptrs[op->in_bufs[1]],
@@ -1408,7 +1496,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         case OP_FUSED_REDUCE: {
             const double *v0 = (const double *)ptrs[op->in_bufs[0]];
             const double *v1 = op->n_vecs > 1 ? (const double *)ptrs[op->in_bufs[1]] : NULL;
-            double s0 = op->in_scalar0 >= 0 ? scalars[op->in_scalar0].u.d : op->c0;
+            double s0 = op->in_scalar0 >= 0 ? scalar_as_double(&scalars[op->in_scalar0]) : op->c0;
             scalar_set_double(&scalars[op->out_buf],
                               replay_dispatch_fused_reduce(op->fused_fn, op->n_vecs, op->n_scalars,
                                                            v0, v1, (size_t)op->n, s0));
@@ -1496,10 +1584,11 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         }
         case OP_ARGMIN: {
             if ((int)op->k & ARGMIN_FLAG_DYN_OUT) {
-                if (!replay_exec_argmin_last(&t->bufs[op->in_bufs[0]], dyn, op->dyn_idx,
-                                             op->subop, op->in_typenums[0])) {
+                npy_intp best = 0;
+                if (!replay_argmin_all_c_order(&t->bufs[op->in_bufs[0]], op->subop, op->in_typenums[0], &best)) {
                     goto runtime_fallback;
                 }
+                set_dyn_int(t, op->dyn_idx, best);
                 break;
             }
             if (!replay_exec_argmin_gen(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf],
@@ -1626,9 +1715,20 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         case OP_CONST_BYTES: {
-            if (op->const_bytes != NULL) {
-                Py_ssize_t n = PyBytes_GET_SIZE(op->const_bytes);
-                memcpy(ptrs[op->out_buf], PyBytes_AS_STRING(op->const_bytes), (size_t)n);
+            /* The payload holds the elements in C order. */
+            BufSpec *db = &t->bufs[op->out_buf];
+            if (buf_is_c_contiguous(db)) {
+                memcpy(ptrs[op->out_buf], PyBytes_AS_STRING(op->const_bytes),
+                       (size_t)PyBytes_GET_SIZE(op->const_bytes));
+            } else {
+                BufSpec src = *db;
+                src.base_ptr = PyBytes_AS_STRING(op->const_bytes);
+                npy_intp stride = (npy_intp)dtype_itemsize(db->typenum);
+                for (int d = db->ndim - 1; d >= 0; d--) {
+                    src.strides[d] = stride;
+                    stride *= db->dims[d];
+                }
+                replay_exec_copy_view(&src, db);
             }
             break;
         }
@@ -1668,7 +1768,10 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         case OP_FUSED_SCALAR_LOOP: {
-            if (!replay_exec_fused_scalar_loop(t, op, ptrs)) goto runtime_fallback;
+            const FlapProgram *fp = &t->flaps[op->flap_index];
+            if (!replay_exec_fused_scalar_loop(t, fp, ptrs)) goto runtime_fallback;
+            /* Python leaves the induction variable at the last value of the range. */
+            set_dyn_int(t, fp->target_dyn, fp->count > 0 ? fp->start + fp->count - 1 : fp->start);
             break;
         }
         case OP_FUSED_PROGRAM: {
@@ -1687,10 +1790,10 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             }
             for (int j = 0; j < fp->n_scalars; j++) {
                 int idx = fp->n_arrays + 1 + j;
-                if (fp->scalar_kinds[j] == 0) {
+                if (fp->scalar_kinds[j] == FUSED_SCALAR_CONST) {
                     descs_stack[idx].is_array = 0;
                     descs_stack[idx].number = fp->scalar_consts[j];
-                } else if (fp->scalar_kinds[j] == 1) {
+                } else if (fp->scalar_kinds[j] == FUSED_SCALAR_SLOT) {
                     descs_stack[idx].is_array = 0;
                     descs_stack[idx].number = scalar_as_double(&scalars[fp->scalar_slots[j]]);
                 } else {
@@ -1717,12 +1820,11 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             unsigned int prog_flags = 0;
             int frc = fp->exec_fn(fp->cp_ptr, descs_stack, total_descs, &out_desc,
                                   fp->block, 0, &prog_flags);
-            if (frc < 0) {
-                tape_discard_outputs(t);
-                t->in_use = 0;
+            if (frc < 0 && PyErr_Occurred()) {
+                tape_abandon(t);
                 return -1;
             }
-            if (frc == 0) {
+            if (frc <= 0) {
                 fp_flags_clear();
                 goto runtime_fallback;
             }
@@ -1802,10 +1904,9 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         case OP_DYN_TO_SCALAR: {
-            int64_t v = (int64_t)op->idx_const[0];
-            for (int k = 0; k < op->idx_nterms[0]; k++) {
-                v += (int64_t)op->idx_coeffs[0][k] * (int64_t)dyn[op->idx_slots[0][k]];
-            }
+            npy_intp value;
+            if (!affine_index(op, 0, dyn, &value)) goto runtime_fallback;
+            int64_t v = (int64_t)value;
             memset(&scalars[op->out_buf], 0, sizeof(ScalarVal));
             if (!replay_cast_bytes(&v, NPY_INT64, &scalars[op->out_buf].u, op->out_typenum)) {
                 goto runtime_fallback;
@@ -1814,7 +1915,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         case OP_COPY_DYN: {
-            dyn[op->out_buf] = dyn[op->dyn_idx];
+            set_dyn_int(t, op->out_buf, dyn[op->dyn_idx]);
             break;
         }
         case OP_LOOP_BREAK_IF_ZERO: {
@@ -2019,7 +2120,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (cnt > 0) {
                 bm_nonzero(mp, (int64_t *)ptrs[op->out_buf], (size_t)n, cnt);
             }
-            dyn[op->dyn_idx] = (npy_intp)cnt;
+            set_dyn_int(t, op->dyn_idx, (npy_intp)cnt);
             break;
         }
         case OP_BM_COMPRESS: {
@@ -2030,7 +2131,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (ns < 0 || nm < 0 || ns != nm || ns > t->bufs[op->out_buf].nelems) goto runtime_fallback;
             size_t cnt = bm_compress(ptrs[op->in_bufs[0]], (const uint64_t *)ptrs[op->in_bufs[1]],
                                      ptrs[op->out_buf], (size_t)ns, (size_t)dtype_itemsize(src->typenum));
-            dyn[op->dyn_idx] = (npy_intp)cnt;
+            set_dyn_int(t, op->dyn_idx, (npy_intp)cnt);
             break;
         }
         case OP_BM_WHERE: {
@@ -2117,8 +2218,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
 
     PyObject *ret = build_return_node(t, t->ret_root);
     if (ret == NULL) {
-        tape_discard_outputs(t);
-        t->in_use = 0;
+        if (!PyErr_Occurred()) goto runtime_fallback;
+        tape_abandon(t);
         return -1;
     }
     /* Clean replay: commit mutated input roots and release all transient storage. */
@@ -2141,7 +2242,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     for (int i = 0; i < t->n_bufs; i++) {
         Py_CLEAR(t->out_arrs[i]);
     }
-    tape_release_lazy_refs(t);
+    tape_release_inputs(t);
     t->in_use = 0;
     *out_result = ret;
     return 1;
@@ -2149,7 +2250,6 @@ replay_tape_execute(Tape *t, PyObject **out_result)
 runtime_fallback:
     replay_g_stats.runtime_fallbacks++;
 discard_and_fallback:
-    tape_discard_outputs(t);
-    t->in_use = 0;
+    tape_abandon(t);
     return 0;
 }
