@@ -622,6 +622,18 @@ def test_clip_picks_the_zero_that_numpy_picks(dtype: str, body: str, shape: tupl
     assert _compare(f"def f(x, high):\n    return {body}", calls) > 0
 
 
+@pytest.mark.parametrize(("shape", "axes"), [((4, 2, 1), (2, 1, 0)), ((1, 4, 2), (2, 1, 0)), ((4, 1, 2), (2, 1, 0)),
+                                             ((4, 2, 3), (2, 1, 0)), ((4, 2, 3), (1, 0, 2))])
+@pytest.mark.parametrize("body", ["np.clip(x, low, high)", "np.clip(x, low, high, out=x)"])
+def test_clip_of_arrays_in_one_other_memory_order(shape: tuple[int, ...], axes: tuple[int, ...], body: str) -> None:
+    """An axis of length one is not a run of its own."""
+    random = np.random.default_rng(5)
+    calls = [tuple(random.choice([0.0, -0.0], [shape[axis] for axis in axes]).transpose(np.argsort(axes))
+                   for _ in range(3)) for _ in range(CALLS)]
+    assert calls[0][0].shape == shape
+    assert _compare(f"def f(x, low, high):\n    return {body}", calls) > 0
+
+
 @pytest.mark.parametrize(("shape", "bound", "dtype", "replayed"), [
     ((), (), "f8", False),
     ((1,), (1,), "f8", False),

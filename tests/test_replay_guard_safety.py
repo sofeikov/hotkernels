@@ -40,6 +40,8 @@ CHANGE = 4
 ALARM_SECONDS = 0.02
 # Iterations of a loop that a tape runs for about a tenth of a second.
 LONG_TRIPS = 1_000_000
+# Repetitions of a test that depends on which addresses new objects get.
+ADDRESS_ROUNDS = 10
 # Additions of a thread to an array that a tape changes too.
 THREAD_ADDITIONS = 10
 # Number of the tool that a test registers with `sys.monitoring`. Debuggers, coverage and profilers use others.
@@ -921,6 +923,21 @@ def f(x):
 """
     _, hits = _run_calls(source, _vector)
     assert hits > 0
+
+
+@pytest.mark.parametrize("body", [
+    "values[1] = -(values[1] * 1.0); x[i] = values[0]; values[1] = values[1] * 1.0; "
+    "values[0] = values[1]; values[0] = -values[0]",
+    "x[i] = values[0]; values[0] = -values[0]",
+    "x[i] = values[0]; values[0] = -(values[0] * 1.0); values[1] = values[0] * 1.0",
+])
+def test_nan_that_a_loop_makes_anew(body: str) -> None:
+    """A NaN of one iteration may lie where that of the iteration before lay, and still have another sign."""
+    source = f"def f(x, v):\n    values = [-v, -v]\n    for i in range(12):\n        {body}\n    return x"
+    for _ in range(ADDRESS_ROUNDS):
+        replay.clear()
+        _, hits = _run_calls(source, lambda call: (np.arange(14.0) + call, NAN))
+        assert hits > 0
 
 
 @pytest.mark.parametrize("result", ["low", "min(low, 1.0)", "(low, 1.0)[0]"])

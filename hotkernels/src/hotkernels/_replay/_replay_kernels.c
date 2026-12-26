@@ -2194,10 +2194,8 @@ replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *i
     npy_intp es2 = (npy_intp)dtype_itemsize(t2);
     npy_intp esout = (npy_intp)dtype_itemsize(tout);
 
-    int fast = buf_is_c_contiguous(out);
-    if (!scalar0 && (in0->nelems != out->nelems || in0->ndim != out->ndim || !buf_is_c_contiguous(in0))) fast = 0;
-    if (!scalar1 && (in1->nelems != out->nelems || in1->ndim != out->ndim || !buf_is_c_contiguous(in1))) fast = 0;
-    if (!scalar2 && (in2->nelems != out->nelems || in2->ndim != out->ndim || !buf_is_c_contiguous(in2))) fast = 0;
+    int fast = buf_is_dense(out) && (scalar0 || replay_same_memory_order(in0, out)) &&
+               (scalar1 || replay_same_memory_order(in1, out)) && (scalar2 || replay_same_memory_order(in2, out));
     if (fast) {
         char *args[4] = {base0, base1, base2, outp};
         npy_intp dims[1] = {out->nelems};

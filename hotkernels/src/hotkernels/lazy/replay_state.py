@@ -54,6 +54,8 @@ class LoopState:
         self._tracer = tracer
         # Mutable containers that existed before the loop, by identity.
         self.shared: dict[int, Any] = before.shared if before is not None else {}
+        # Objects that a token names by their address. While they are held, no other object can get it.
+        self._named: list[Any] = []
         self._collect = before is None
         # Scalar slots that the state refers to.
         self.scalar_ids: set[int] = set()
@@ -90,6 +92,18 @@ class LoopState:
             self.shared[id(value)] = value
         return id(value) if id(value) in self.shared else None
 
+    def _name(self, value: Any) -> int:
+        """Name an object by its address, which stays its own for as long as this state exists.
+
+        Args:
+            value: Any object.
+
+        Returns:
+            Its `id`.
+        """
+        self._named.append(value)
+        return id(value)
+
     def _token(self, value: Any, seen: dict[int, int]) -> tuple:
         """Turn a value into a tuple that is equal for equal states.
 
@@ -106,7 +120,7 @@ class LoopState:
         kind = type(value)
         if (kind in (float, complex) or isinstance(value, np.generic)) and value != value:
             # A container finds a NaN by its identity, so another NaN is another state.
-            return ("nan", id(value))
+            return ("nan", self._name(value))
         if kind is float:
             return ("float", struct.pack("=d", value))
         if kind is complex:
@@ -118,20 +132,20 @@ class LoopState:
         if isinstance(value, FailClosed):
             state = getattr(value, "_state", None) if hasattr(type(value), "_state") else None
             if state is None:
-                return ("object", id(value))
+                return ("object", self._name(value))
             fields = state()
             if "_scalar_id" in vars(value):
                 self.scalar_ids.add(value._scalar_id)
             return ("recorded", kind.__name__, fields)
         if isinstance(value, (np.dtype, type, np.ufunc, types.ModuleType)):
-            return ("object", id(value))
+            return ("object", self._name(value))
         if isinstance(value, slice):
             return ("slice", self._token(value.start, seen), self._token(value.stop, seen),
                     self._token(value.step, seen))
         if kind is range:
             return ("range", value.start, value.stop, value.step)
         if isinstance(value, tuple):
-            return ("tuple", id(kind), *(self._token(item, seen) for item in value))
+            return ("tuple", self._name(kind), *(self._token(item, seen) for item in value))
         if id(value) in seen:
             return ("again", seen[id(value)])
         seen[id(value)] = len(seen)
@@ -148,7 +162,7 @@ class LoopState:
             A comparable tuple.
         """
         if isinstance(value, types.MethodType):
-            return ("method", id(value.__func__), self._token(value.__self__, seen))
+            return ("method", self._name(value.__func__), self._token(value.__self__, seen))
         if isinstance(value, types.BuiltinMethodType):
             return ("method", value.__name__, self._token(value.__self__, seen))
         name = type(value).__name__
@@ -167,7 +181,7 @@ class LoopState:
             return (name, self._identity(value), value.dtype.str, value.shape, value.strides, value.tobytes())
         if isinstance(value, types.FunctionType):
             cells = tuple(self._cell_token(cell, seen) for cell in value.__closure__ or ())
-            return (name, self._identity(value), id(value.__code__), self._token(value.__defaults__, seen),
+            return (name, self._identity(value), self._name(value.__code__), self._token(value.__defaults__, seen),
                     self._token(value.__kwdefaults__, seen), cells)
         raise _LoopCaptureFailed(f"a loop beside an object of type {name}, whose state cannot be compared")
 
