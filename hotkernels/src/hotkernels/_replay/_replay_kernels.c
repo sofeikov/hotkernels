@@ -307,7 +307,7 @@ replay_exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void
         char *args[2] = {inp, outp};
         npy_intp dims[1] = {in->nelems};
         npy_intp steps[2] = {in_step, out_step};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 1, dims[0], steps, data);
         return;
     }
     int nd = out->ndim;
@@ -315,7 +315,7 @@ replay_exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void
         char *args[2] = {inp, outp};
         npy_intp dims[1] = {1};
         npy_intp steps[2] = {0, 0};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 1, dims[0], steps, data);
         return;
     }
     if (nd > MAX_DIMS) return;
@@ -338,7 +338,7 @@ replay_exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void
         char *args[2] = {inp + ioff, outp + ooff};
         npy_intp dims[1] = {inner};
         npy_intp steps[2] = {in_inner, out_inner};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 1, dims[0], steps, data);
     }
 }
 
@@ -364,7 +364,7 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
         char *args[3] = {base0, base1, outp};
         npy_intp dims[1] = {out->nelems};
         npy_intp steps[3] = {scalar0 ? 0 : es0, scalar1 ? 0 : es1, esout};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 2, dims[0], steps, data);
         return;
     }
     int nd = out->ndim;
@@ -372,7 +372,7 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
         char *args[3] = {base0, base1, outp};
         npy_intp dims[1] = {1};
         npy_intp steps[3] = {0, 0, 0};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 2, dims[0], steps, data);
         return;
     }
     if (nd > MAX_DIMS) return;
@@ -407,7 +407,7 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
         char *args[3] = {base0 + aoff, base1 + boff, outp + ooff};
         npy_intp dims[1] = {inner};
         npy_intp steps[3] = {a_inner, b_inner, out_inner};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 2, dims[0], steps, data);
     }
 }
 
@@ -2176,7 +2176,7 @@ replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *i
         char *args[4] = {base0, base1, base2, outp};
         npy_intp dims[1] = {out->nelems};
         npy_intp steps[4] = {scalar0 ? 0 : es0, scalar1 ? 0 : es1, scalar2 ? 0 : es2, esout};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 3, dims[0], steps, data);
         return;
     }
     int nd = out->ndim;
@@ -2184,7 +2184,7 @@ replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *i
         char *args[4] = {base0, base1, base2, outp};
         npy_intp dims[1] = {1};
         npy_intp steps[4] = {0, 0, 0, 0};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 3, dims[0], steps, data);
         return;
     }
     if (nd > MAX_DIMS) return;
@@ -2208,7 +2208,7 @@ replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *i
         }
         char *args[4] = {base0 + off0, base1 + off1, base2 + off2, outp + ooff};
         npy_intp dims[1] = {inner};
-        replay_run_loop(fn, args, dims[0], steps, data);
+        replay_run_loop(fn, args, 3, dims[0], steps, data);
     }
 }
 
@@ -2352,7 +2352,7 @@ replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *sca
     if (count > 0) {
         char *args[3] = {packed, (char *)scalar_bytes, packed};
         npy_intp steps[3] = {es, 0, es};
-        replay_run_loop(fn, args, count, steps, data);
+        replay_run_loop(fn, args, 2, count, steps, data);
         mask_copy_packed(mask, dst, mst, packed, es, 1);
     }
     free(packed);

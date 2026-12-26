@@ -1359,7 +1359,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                     npy_intp es_in = (npy_intp)dtype_itemsize(op->in_typenums[0]);
                     npy_intp es_out = (npy_intp)dtype_itemsize(op->out_typenum);
                     npy_intp steps[2] = {es_in, es_out};
-                    replay_run_loop(fn, args, dims[0], steps, data);
+                    replay_run_loop(fn, args, 1, dims[0], steps, data);
                 }
                 break;
             }
@@ -1367,7 +1367,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 char *args[2] = {(char *)ptrs[op->in_bufs[0]], (char *)ptrs[op->out_buf]};
                 npy_intp dims[1] = {op->n};
                 npy_intp steps[2] = {sizeof(double), sizeof(double)};
-                replay_run_loop(fn, args, dims[0], steps, data);
+                replay_run_loop(fn, args, 1, dims[0], steps, data);
                 break;
             }
             const BufSpec *in = &t->bufs[op->in_bufs[0]];
@@ -1403,7 +1403,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                         (npy_intp)dtype_itemsize(op->in_typenums[1]),
                         (npy_intp)dtype_itemsize(op->out_typenum),
                     };
-                    replay_run_loop(fn, args, dims[0], steps, data);
+                    replay_run_loop(fn, args, 2, dims[0], steps, data);
                 }
                 break;
             } else if (op->fast_kind == FAST_BIN_DYN_SCALAR_R) {
@@ -1424,7 +1424,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                         0,
                         (npy_intp)dtype_itemsize(op->out_typenum),
                     };
-                    replay_run_loop(fn, args, dims[0], steps, data);
+                    replay_run_loop(fn, args, 2, dims[0], steps, data);
                 }
                 break;
             } else if (op->fast_kind == FAST_BIN_DYN_SCALAR_L) {
@@ -1445,7 +1445,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                         (npy_intp)dtype_itemsize(op->in_typenums[1]),
                         (npy_intp)dtype_itemsize(op->out_typenum),
                     };
-                    replay_run_loop(fn, args, dims[0], steps, data);
+                    replay_run_loop(fn, args, 2, dims[0], steps, data);
                 }
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_CONTIG) {
@@ -1456,7 +1456,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 };
                 npy_intp dims[1] = {op->n};
                 npy_intp steps[3] = {sizeof(double), sizeof(double), sizeof(double)};
-                replay_run_loop(fn, args, dims[0], steps, data);
+                replay_run_loop(fn, args, 2, dims[0], steps, data);
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_SCALAR_R) {
                 sval = scalar_as_double(op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v);
@@ -1467,7 +1467,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 };
                 npy_intp dims[1] = {op->n};
                 npy_intp steps[3] = {sizeof(double), 0, sizeof(double)};
-                replay_run_loop(fn, args, dims[0], steps, data);
+                replay_run_loop(fn, args, 2, dims[0], steps, data);
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_SCALAR_L) {
                 sval = scalar_as_double(op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v);
@@ -1478,7 +1478,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 };
                 npy_intp dims[1] = {op->n};
                 npy_intp steps[3] = {0, sizeof(double), sizeof(double)};
-                replay_run_loop(fn, args, dims[0], steps, data);
+                replay_run_loop(fn, args, 2, dims[0], steps, data);
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_ROW_R) {
                 npy_intp M = op->n, N = op->k;
@@ -1492,7 +1492,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                     npy_intp steps[3] = {sizeof(double), sizeof(double), sizeof(double)};
                     for (npy_intp r = 0; r < M; r++) {
                         char *args[3] = {(char *)(a + r * N), (char *)b, (char *)(out + r * N)};
-                        replay_run_loop(fn, args, dims[0], steps, data);
+                        replay_run_loop(fn, args, 2, dims[0], steps, data);
                     }
                 }
                 break;
@@ -1505,7 +1505,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 npy_intp steps[3] = {sizeof(double), sizeof(double), sizeof(double)};
                 for (npy_intp r = 0; r < M; r++) {
                     char *args[3] = {(char *)a, (char *)(b + r * N), (char *)(out + r * N)};
-                    replay_run_loop(fn, args, dims[0], steps, data);
+                    replay_run_loop(fn, args, 2, dims[0], steps, data);
                 }
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_COL_R) {
@@ -1522,7 +1522,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                     npy_intp steps[3] = {sizeof(double), 0, sizeof(double)};
                     for (npy_intp r = 0; r < M; r++) {
                         char *args[3] = {(char *)(a + r * N), (char *)(b + r), (char *)(out + r * N)};
-                        replay_run_loop(fn, args, dims[0], steps, data);
+                        replay_run_loop(fn, args, 2, dims[0], steps, data);
                     }
                 }
                 break;
@@ -1535,7 +1535,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 npy_intp steps[3] = {0, sizeof(double), sizeof(double)};
                 for (npy_intp r = 0; r < M; r++) {
                     char *args[3] = {(char *)(a + r), (char *)(b + r * N), (char *)(out + r * N)};
-                    replay_run_loop(fn, args, dims[0], steps, data);
+                    replay_run_loop(fn, args, 2, dims[0], steps, data);
                 }
                 break;
             }

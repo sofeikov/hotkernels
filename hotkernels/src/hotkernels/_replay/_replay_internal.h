@@ -825,13 +825,23 @@ buf_byte_extent(const BufSpec *b, npy_intp *lo, npy_intp *hi)
     *hi += (npy_intp)dtype_itemsize(b->typenum);
 }
 
-/* Run an elementwise loop of NumPy over one run of elements. NumPy gives steps of zero to a run of one
- * element, and some loops take another path then, which can round differently. */
+/* Run an elementwise loop of NumPy over one run of elements, with the steps NumPy gives it. For a single
+ * element whose result goes over an operand, as in `x[:1] *= y[:1]`, NumPy uses its iterator, whose steps are
+ * zero then, and some loops take another path for those, which can round differently.
+ *   args   the operands, then the result
+ *   nin    how many operands there are, at most 3 */
 static inline void
-replay_run_loop(PyUFuncGenericFunction fn, char **args, npy_intp n, const npy_intp *steps, void *data)
+replay_run_loop(PyUFuncGenericFunction fn, char **args, int nin, npy_intp n, const npy_intp *steps, void *data)
 {
-    static const npy_intp one_element[4] = {0, 0, 0, 0};
-    fn(args, &n, n == 1 ? one_element : steps, data);
+    static const npy_intp no_steps[4] = {0, 0, 0, 0};
+    if (n == 1) {
+        for (int i = 0; i < nin; i++) {
+            if (args[i] == args[nin]) {
+                steps = no_steps;
+            }
+        }
+    }
+    fn(args, &n, steps, data);
 }
 
 /* 1 if the strides of `b` are those of a contiguous array with its axes in some order. */

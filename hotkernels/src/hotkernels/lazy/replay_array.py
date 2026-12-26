@@ -1992,6 +1992,13 @@ class TracedArray(RecordedValue):
             else:
                 target_buf = out_ta._buf_id
 
+        cast = needs_cast_back or any(
+            kind == "array" and operand._val.dtype != _typenum_to_dtype(loop_in[pos])
+            for pos, (kind, operand, _actual_t) in enumerate(actual))
+        if cast and out_val.size == 1 and (out_val.ndim > 1 or out_ta is not None):
+            # NumPy casts these inside its iterator, which hands a single element to the loop in another way.
+            raise _TraceAbort("one element that is converted inside a ufunc")
+
         in_bufs: list[int] = []
         op_dict: dict[str, Any] = {
             "opcode": _replay.OP_UFUNC_BINARY,

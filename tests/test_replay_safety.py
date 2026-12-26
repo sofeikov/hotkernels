@@ -618,7 +618,11 @@ def test_memory_order_of_a_reused_temporary(fn: Callable[..., Any], size: int) -
         rng = np.random.default_rng(call)
         return rng.standard_normal((size, size)), rng.standard_normal((size, size))
 
-    _compare(fn, make, replayed=None)
+    # On some builds of CPython 3.14 NumPy reuses temporaries only while a frame evaluator is installed, so the
+    # calls to compare with are made with replay on, before anything is recorded.
+    replay.enable(warmup=CALLS)
+    want = [_outcome(fn, make(call)) for call in range(CALLS)]
+    assert [_outcome(fn, make(call)) for call in range(CALLS)] == want
 
 
 def dot_outer(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -744,8 +748,23 @@ def scale_one_selected(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return x
 
 
-@pytest.mark.parametrize("fn", [scale_one_selected, lambda x, y: x[:1] * y[:1], lambda x, y: x[:1] * y[0]],
-                         ids=["selected", "arrays", "scalar"])
+def scale_one_element(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Multiply an array of one element in place."""
+    x[:1] *= y[:1]
+    return x
+
+
+def assign_one_product(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Compute a product of one element and then write it over an operand."""
+    x[:1] = x[:1] * y[:1]
+    return x
+
+
+@pytest.mark.parametrize("fn", [
+    scale_one_selected, scale_one_element, assign_one_product, lambda x, y: x[:1] * y[:1], lambda x, y: x[:1] * y[0],
+    lambda x, y: x[:1, None] * y[:1], lambda x, y: x[:1, None] * y[:1, None], lambda x, y: x[y.real > 0.5] * y[0],
+    lambda x, y: x[:1] * y[:1] * x[1:2]],
+    ids=["selected", "in_place", "assigned", "arrays", "scalar", "broadcast", "matrices", "selection", "chain"])
 def test_complex_product_of_one_element(fn: Callable[..., Any]) -> None:
     """NumPy's loops round a run of one complex element in a way of their own."""
     def make(call: int) -> tuple[np.ndarray, np.ndarray]:
