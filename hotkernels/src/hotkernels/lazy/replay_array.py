@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import operator
+import warnings
 from typing import Any
 
 import numpy as np
@@ -64,6 +65,35 @@ _OVERFLOWING_UFUNCS = frozenset({
 # Which ufunc `a ** b` calls, by `(dtype, 0-d array?, exponent type, exponent, in place?)`.
 _POWER_UFUNCS: dict[tuple[Any, ...], tuple[Any, int]] = {}
 
+# First version of NumPy that warns of `array.shape = ...`, and how that warning begins.
+_SHAPE_WARNING_VERSION = "2.5.0"
+_SHAPE_WARNING_TEXT = "Setting the shape on a NumPy array has been deprecated"
+# What a warning filter can do so that each call of a function shows its warning, and not only the first.
+_REPEATING_ACTIONS = ("always", "all", "error")
+
+# Position of `dtype` among the arguments of `np.linspace`.
+_LINSPACE_DTYPE = 5
+
+
+def _shape_warning_repeats() -> bool:
+    """Say whether each `array.shape = ...` of the program warns, or raises, under the present filters.
+
+    A filter for one module counts as well, since the tape is not told which module asks.
+
+    Returns:
+        False when the warning is ignored, or shown once for each line, which the calls before the trace have done.
+    """
+    if np.lib.NumpyVersion(np.__version__) < _SHAPE_WARNING_VERSION:
+        return False
+    for action, message, category, module, _line in warnings.filters:
+        if not issubclass(DeprecationWarning, category) or (message and not message.match(_SHAPE_WARNING_TEXT)):
+            continue
+        if action in _REPEATING_ACTIONS:
+            return True
+        if module is None:
+            return False
+    return False
+
 
 def _dtype_of(value: Any) -> Any:
     """Give NumPy the real type for a dtype argument.
@@ -75,6 +105,101 @@ def _dtype_of(value: Any) -> Any:
         The argument with a recorded builtin type replaced by the real one.
     """
     return value.real if isinstance(value, RecordedType) else value
+
+
+def _is_type_of(dtype: Any, value: np.ndarray) -> bool:
+    """Say whether an array has a type already, so that a conversion to it changes nothing.
+
+    Args:
+        dtype: The type asked for, or None for the array's own.
+        value: The array.
+
+    Returns:
+        False also for a type that only equals the array's, as `np.longlong` equals `np.int64`.
+    """
+    if dtype is None:
+        return True
+    asked = np.dtype(dtype)
+    return asked == value.dtype and asked.num == value.dtype.num
+
+
+def _owner_of(value: np.ndarray) -> Any:
+    """Follow the chain of bases of an array to the object that holds its memory.
+
+    Args:
+        value: An array.
+
+    Returns:
+        The array itself when it owns its data.
+    """
+    owner: Any = value
+    while getattr(owner, "base", None) is not None:
+        owner = owner.base
+    return owner
+
+
+def _new_base(tracer: _Tracer, value: np.ndarray) -> TracedArray:
+    """Allocate the array behind a result that NumPy returns as a view of a new array.
+
+    `np.linspace` and `a[:, idx]` fill an array that nobody else sees and return a view of it, so the result
+    does not own its data. The tape does the same.
+
+    Args:
+        tracer: Active trace recorder.
+        value: NumPy's own result, whose `base` is that array.
+
+    Returns:
+        A recording array for the base, to be written by the next instruction.
+    """
+    base = value.base
+    if type(base) is not np.ndarray or base.base is not None or base.dtype.num != value.dtype.num:
+        raise _TraceAbort("a result that is a view of an unknown object")
+    return _new_result(tracer, base)
+
+
+def _new_constant(tracer: _Tracer, value: np.ndarray) -> TracedArray:
+    """Record an array whose elements are the same on every call.
+
+    Args:
+        tracer: Active trace recorder.
+        value: NumPy's own result.
+
+    Returns:
+        The recorded array, a view of its base when `value` is one.
+    """
+    _dtype_to_typenum(value.dtype)
+    owner = _new_result(tracer, value) if value.base is None else _new_base(tracer, value)
+    _check_c_order(owner._val)
+    tracer.emit({"opcode": _replay.OP_CONST_BYTES, "out": owner._buf_id, "data": owner._val.tobytes()})
+    return owner if value.base is None else owner._typed_view(value)
+
+
+def _reads_what_it_wrote(target: np.ndarray, source: np.ndarray) -> bool:
+    """Say whether an element-by-element copy may read an element that it has already written.
+
+    Args:
+        target: One-dimensional array that is written.
+        source: Array of one dimension or none that is read, broadcast to the target.
+
+    Returns:
+        False when no element of the source shares a byte with a target element of another position. The order
+        of the copy then does not matter.
+    """
+    count = target.size
+    if count <= 1:
+        return False
+    step, read_step = target.strides[0], source.strides[0] if source.size > 1 else 0
+    offset = source.__array_interface__["data"][0] - target.__array_interface__["data"][0]
+    position = np.arange(count)
+    # First byte of each source element, counted from the first byte of the target.
+    read = offset + position * read_step
+    if step < 0:
+        # Count from the other end, so that the target runs forward.
+        read = read[::-1] - (count - 1) * step
+        step = -step
+    first = np.maximum((read - target.itemsize) // step + 1, 0)
+    last = np.minimum((read + source.itemsize - 1) // step, count - 1)
+    return bool(np.any((first <= last) & ((first < position) | (last > position))))
 
 
 def _check_real_target(source: np.dtype, target: np.dtype) -> None:
@@ -138,9 +263,15 @@ def _in_numpy_order(result: TracedArray, real: Any) -> TracedArray:
     Returns:
         `result`, or a copy of it in the other order.
     """
-    if not isinstance(real, np.ndarray) or real.strides == result._val.strides or (
-            real.flags.c_contiguous and result._val.flags.c_contiguous):
+    if not isinstance(real, np.ndarray) or real.strides == result._val.strides:
         return result
+    if real.flags.c_contiguous and result._val.flags.c_contiguous:
+        # The elements are in the same places. Only the stride of an axis of length one differs.
+        info = result._tracer.bufs[result._buf_id]
+        if result._view or result._transposed or real.dtype != result._val.dtype:
+            return result
+        info.strides = tuple(int(stride) for stride in real.strides)
+        return TracedArray(real, result._tracer, result._buf_id)
     ordered = _new_result(result._tracer, np.array(real, dtype=result._val.dtype, copy=True, order="K"))
     result._tracer.emit({"opcode": _replay.OP_COPY, "in_bufs": (result._buf_id,), "out": ordered._buf_id})
     return ordered
@@ -436,29 +567,27 @@ class _TracedMGrid(FailClosed):
             raise _TraceAbort("empty np.mgrid")
         if real_x.dtype != np.int64 or real_y.dtype != np.int64:
             raise _TraceAbort("np.mgrid requires int64 output")
-        real_x = np.ascontiguousarray(real_x)
-        real_y = np.ascontiguousarray(real_y)
         start0 = int(s0.start or 0)
         step0 = int(1 if s0.step is None else s0.step)
         start1 = int(s1.start or 0)
         step1 = int(1 if s1.step is None else s1.step)
-        bx = self._tracer.new_buf(_replay.BUF_SCRATCH, real_x)
-        by = self._tracer.new_buf(_replay.BUF_SCRATCH, real_y)
+        both = _new_base(self._tracer, real_x)
+        rows, columns = both._typed_view(real_x), both._typed_view(real_y)
         self._tracer.emit({
             "opcode": _replay.OP_MGRID_2D,
             "subop": 0,
-            "out": bx,
+            "out": rows._buf_id,
             "n": start0,
             "m": step0,
         })
         self._tracer.emit({
             "opcode": _replay.OP_MGRID_2D,
             "subop": 1,
-            "out": by,
+            "out": columns._buf_id,
             "n": start1,
             "m": step1,
         })
-        return _TracedGrid((TracedArray(real_x, self._tracer, bx), TracedArray(real_y, self._tracer, by)))
+        return _TracedGrid((rows, columns))
 
 
 def _scalar_or_array_return(
@@ -839,6 +968,9 @@ def _record_masked_update(target: TracedArray, mask: TracedArray, ufunc: Any, ot
     traced = isinstance(other, (_TracedScalar, _TracedFloat))
     if mask._val.shape != target._val.shape or not (traced or _is_plain_scalar(other)):
         return False
+    if mask._buf_id != target._buf_id and tracer.root_buf(mask._buf_id) == tracer.root_buf(target._buf_id):
+        # NumPy may read an element of the mask that it has just written.
+        return False
     dst_dtype = target._val.dtype
     dst_t = _dtype_to_typenum(dst_dtype)
     loop_in0, loop_in1, loop_out = _resolve_ufunc_types(ufunc, (dst_t, _scalar_typenum(dst_dtype, other)))
@@ -1009,6 +1141,34 @@ def _is_index(part: Any) -> bool:
         True for an integer, plain or traced, but not for a boolean.
     """
     return isinstance(part, (int, np.integer, _TracedInt)) and not isinstance(part, bool)
+
+
+def _is_basic_part(part: Any) -> bool:
+    """Say whether one part of a key selects a view and not a copy.
+
+    Args:
+        part: A part of an index key.
+
+    Returns:
+        True for an integer, a slice, an ellipsis and a new axis.
+    """
+    return part is None or part is Ellipsis or isinstance(part, slice) or _is_index(part)
+
+
+def _is_fixed_key(key: Any) -> bool:
+    """Say whether a key names the same elements on every call.
+
+    Args:
+        key: A basic index key.
+
+    Returns:
+        False when a part of it is, or holds, a recording object, whose value belongs to this call only.
+    """
+    if isinstance(key, tuple):
+        return all(_is_fixed_key(part) for part in key)
+    if isinstance(key, slice):
+        return all(_is_fixed_key(bound) for bound in (key.start, key.stop, key.step))
+    return key is None or key is Ellipsis or (_is_index(key) and not isinstance(key, _TracedInt))
 
 
 def _operand_type(operand: Any, dtype: np.dtype) -> tuple[str, Any, int]:
@@ -1464,7 +1624,10 @@ class TracedArray(RecordedValue):
             raise _TraceAbort("in-place shape assignment requires contiguous static array")
         if self._tracer.bufs[self._tracer.root_buf(self._buf_id)].kind == _replay.BUF_INPUT:
             raise _TraceAbort("in-place shape assignment to an argument")
-        self._val.shape = new_shape
+        if _shape_warning_repeats():
+            raise _TraceAbort("in-place shape assignment, which warns on every call")
+        self._tracer.reshaped_roots.add(self._tracer.root_buf(self._buf_id))
+        self._val = self._val.reshape(new_shape)
         bid = self._tracer.new_view(self._buf_id, self._val, self._val, 0)
         self._buf_id = bid
         self._view = True
@@ -1500,6 +1663,10 @@ class TracedArray(RecordedValue):
             return self._val.T
         if self._val.ndim != 2:
             raise _TraceAbort("transpose only supported on 2D arrays")
+        if self._transposed:
+            # Back in the order of the first array, but still a view of it.
+            src = self._as_view()
+            return src._typed_view(src._val.T)
         return TracedArray(self._val.T, self._tracer, self._buf_id, transposed=not self._transposed)
 
     def _as_view(self) -> TracedArray:
@@ -1515,9 +1682,11 @@ class TracedArray(RecordedValue):
 
     @property
     def real(self) -> TracedArray:
-        """Return the real part view of this array."""
+        """Return the real part of a complex array as a view, and a real array itself."""
         if self._tracer.current_mode() == "plain":
             return self._val.real
+        if not np.issubdtype(self._val.dtype, np.complexfloating):
+            return self
         src = self._as_view()
         if isinstance(src._val, np.generic) and np.issubdtype(src._val.dtype, np.complexfloating):
             comp_dt = np.dtype(np.float32 if src._val.dtype == np.dtype(np.complex64) else np.float64)
@@ -1564,10 +1733,11 @@ class TracedArray(RecordedValue):
 
     def _copy_keep_order(self) -> TracedArray:
         """Record a copy in the array's own memory order, as `np.copy` and `astype` make it."""
-        if self._as_view()._val.flags.c_contiguous:
-            return self._copy_contiguous()
         src = self._as_view()
-        res = _new_result(src._tracer, np.copy(src._val))
+        copied = np.copy(src._val)
+        if copied.strides == src._val.copy(order="C").strides:
+            return src._copy_contiguous()
+        res = _new_result(src._tracer, copied)
         src._tracer.emit({"opcode": _replay.OP_COPY, "in_bufs": (src._buf_id,), "out": res._buf_id})
         return res
 
@@ -1589,6 +1759,8 @@ class TracedArray(RecordedValue):
         """
         if self._tracer.current_mode() == "plain":
             return self._val.astype(_dtype_of(dtype), copy=copy)
+        if type(copy) is not bool:
+            raise _TraceAbort("astype with an unusual copy argument")
         src = self._as_view()
         src_dt = src._val.dtype
         dst_dt = np.dtype(_dtype_of(dtype))
@@ -1679,11 +1851,13 @@ class TracedArray(RecordedValue):
         Returns:
             A `TracedArray` backed by a `BUF_VIEW` when `view_val` shares memory, else a copy op.
         """
-        shares = view_val is self._val or np.may_share_memory(view_val, self._val)
+        # The memory of an array without elements overlaps nothing, so its owner decides.
+        shares = view_val is self._val or np.may_share_memory(view_val, self._val) or (
+            view_val.size == 0 and _owner_of(view_val) is _owner_of(self._val))
         if view_val.dtype != self._val.dtype:
             if not shares or np.dtype(view_val.dtype) not in SUPPORTED_DTYPES:
                 raise _TraceAbort("view with changed dtype unsupported")
-        if not shares:
+        if not shares and view_val.base is None:
             out_val = _check_c_order(view_val)
             out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
             self._tracer.emit({
@@ -1692,9 +1866,15 @@ class TracedArray(RecordedValue):
                 "out": out_buf,
             })
             return TracedArray(out_val, self._tracer, out_buf)
-        base_ptr = self._val.__array_interface__["data"][0] if self._val.size else 0
-        view_ptr = view_val.__array_interface__["data"][0] if view_val.size else 0
-        delta = int(view_ptr) - int(base_ptr)
+        if not shares:
+            # `a.T.reshape(-1)` copies `a.T` and returns a view of the copy.
+            copied = _new_base(self._tracer, view_val)
+            if copied._val.shape != self._val.shape:
+                raise _TraceAbort("a copy of another shape behind a view")
+            self._tracer.emit({"opcode": _replay.OP_COPY, "in_bufs": (self._buf_id,), "out": copied._buf_id})
+            return copied._typed_view(view_val)
+        # An array without elements has an address too, inside or at the end of the memory it is a view of.
+        delta = int(view_val.__array_interface__["data"][0]) - int(self._val.__array_interface__["data"][0])
         bid = self._tracer.new_view(self._buf_id, self._val, view_val, delta)
         return TracedArray(view_val, self._tracer, bid, view=True)
 
@@ -1716,11 +1896,7 @@ class TracedArray(RecordedValue):
         op = self._as_view()
         if self._tracer.root_buf(op._buf_id) != self._tracer.root_buf(target._buf_id):
             return op
-        op_buf = self._tracer.bufs[op._buf_id]
-        tgt_buf = self._tracer.bufs[target._buf_id]
-        if op_buf.dyn_terms or tgt_buf.dyn_terms:
-            if allow_identical_view and op._buf_id == target._buf_id:
-                return op
+        if op._moving_buf() != target._moving_buf():
             return op._copy_contiguous()
         same_view = (
             op._val.dtype == target._val.dtype
@@ -1733,6 +1909,97 @@ class TracedArray(RecordedValue):
         if same_view or np.may_share_memory(op._val, target._val):
             return op._copy_contiguous()
         return op
+
+    def _moving_buf(self) -> int:
+        """Find the view that gives this array another place in each iteration of a loop.
+
+        Two arrays with the same answer keep their distance, so that the recorded
+        ones show whether they overlap.
+
+        Returns:
+            Buffer ID of the nearest view with a loop index in its offset, which
+            may be this array, or -1 when no index moves it.
+        """
+        bufs = self._tracer.bufs
+        buf_id = self._buf_id
+        while buf_id >= 0 and not bufs[buf_id].dyn_terms:
+            buf_id = bufs[buf_id].parent
+        return buf_id
+
+    def _refuse_moving(self, reason: str) -> None:
+        """Stop the recording of the loop, or the trace outside of one.
+
+        Args:
+            reason: What depends on the loop index.
+        """
+        if self._tracer.capture_loops and self._tracer.loop_frames:
+            raise _LoopCaptureFailed(reason)
+        raise _TraceAbort(reason)
+
+    def _assignment_source(self, target: TracedArray) -> TracedArray:
+        """Return the array that the tape reads for `target[...] = self`.
+
+        NumPy copies a source that overlaps the target first, except when the
+        target has one dimension and both run in the same direction. It then
+        goes from element to element, and with two different strides it may read
+        what it has just written. With equal strides it starts from the end that
+        makes this harmless.
+
+        Args:
+            target: The array written to.
+
+        Returns:
+            This array, or a copy of it when it overlaps the target.
+
+        Raises:
+            _TraceAbort or _LoopCaptureFailed: When NumPy may read an element it has written.
+        """
+        op = self._as_view()
+        if self._tracer.root_buf(op._buf_id) != self._tracer.root_buf(target._buf_id):
+            return op
+        written, read = target._val, op._val
+        # One element that is repeated is at most written over itself.
+        repeats_itself = read.size == 1 and read.dtype == written.dtype
+        if written.ndim == 1 and written.size > 1 and not repeats_itself:
+            step = written.strides[0]
+            opposite = read.ndim == 1 and step * read.strides[0] < 0
+            if not opposite and step != (read.strides[0] if read.size > 1 else 0):
+                if op._moving_buf() != target._moving_buf():
+                    self._refuse_moving("a copy with two strides within one array that a loop index moves")
+                if _reads_what_it_wrote(written, read):
+                    raise _TraceAbort("an overlapping copy with two strides")
+        return op._materialize_if_overlapping(target)
+
+    def _mask_of_write(self, mask: TracedArray) -> TracedArray:
+        """Return the mask that the tape reads for `self[mask] = value`.
+
+        NumPy does not copy a mask that shares memory with the target, so it
+        reads mask elements that it has just written.
+
+        Args:
+            mask: Boolean array of the same shape.
+
+        Returns:
+            The mask, or a copy of it when it is the target itself.
+
+        Raises:
+            _TraceAbort or _LoopCaptureFailed: When a write may change another element of the mask.
+        """
+        tracer = self._tracer
+        if mask._buf_id == self._buf_id:
+            return mask._copy_contiguous()
+        if tracer.root_buf(mask._buf_id) != tracer.root_buf(self._buf_id):
+            return mask
+        if mask._moving_buf() != self._moving_buf():
+            self._refuse_moving("a mask within the array it selects from, moved by a loop index")
+        if np.may_share_memory(mask._val, self._val):
+            raise _TraceAbort("a mask that overlaps the array it selects from")
+        return mask
+
+    def _require_writable(self) -> None:
+        """Guard the writeable flag for an assignment that changes no element, such as `a[:] = a`."""
+        if not self._tracer.bufs[self._buf_id].mutated:
+            self._tracer.check_writable(self._buf_id)
 
     def _cast_operand(self, target_typenum: int) -> int:
         """Return a buffer ID holding this array cast to `target_typenum`.
@@ -2678,6 +2945,11 @@ class TracedArray(RecordedValue):
                 rev_out: Any = TracedArray(o_rev_val, self._tracer, o_rev_bid, view=True)
             else:
                 rev_out = out
+            real_kw: dict[str, Any] = {} if mean is _NO_VALUE else {"mean": _unwrap_plain(mean)}
+            # NumPy's own result, for its memory order.
+            real = None if out is not None else np.var(
+                src._val, axis=axis, dtype=dtype, ddof=ddof_val, keepdims=bool(keepdims),
+                where=True if w_ta is None else w_ta._val, **real_kw)
             res = rev_src._var_gen(
                 rev_axis, dtype, rev_out, ddof, keepdims, rev_where, rev_mean, correction,
             )
@@ -2687,14 +2959,10 @@ class TracedArray(RecordedValue):
                 r_perm = tuple(range(res._val.ndim - 1, -1, -1))
                 tr_val = res._val.transpose(r_perm)
                 tr_bid = self._tracer.new_view(res._buf_id, res._val, tr_val, 0)
-                out_arr = np.array(tr_val, order="C")
-                out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_arr)
-                self._tracer.emit({
-                    "opcode": _replay.OP_COPY,
-                    "in_bufs": (tr_bid,),
-                    "out": out_buf,
-                })
-                return TracedArray(out_arr, self._tracer, out_buf)
+                real[...] = tr_val
+                ordered = _new_result(self._tracer, real)
+                self._tracer.emit({"opcode": _replay.OP_COPY, "in_bufs": (tr_bid,), "out": ordered._buf_id})
+                return ordered
             return res
         if dtype is not None:
             try:
@@ -3494,6 +3762,12 @@ class TracedArray(RecordedValue):
         res = TracedArray(out_val, src._tracer, out_buf)
         if indexed:
             real = src._val[(slice(None),) * norm_ax + (idx._val,)]
+            if real.base is not None:
+                # NumPy puts the axis of the index first and returns a view with the axes in their places.
+                view = _new_base(src._tracer, real)._typed_view(real)
+                src._tracer.check_writable(view._buf_id)
+                src._tracer.emit({"opcode": _replay.OP_COPY, "in_bufs": (out_buf,), "out": view._buf_id})
+                return view
             if not real.flags.c_contiguous:
                 ordered = _new_result(src._tracer, real)
                 src._tracer.emit({"opcode": _replay.OP_COPY, "in_bufs": (out_buf,), "out": ordered._buf_id})
@@ -3869,7 +4143,7 @@ class TracedArray(RecordedValue):
         """
         self._tracer.check_writable(self._buf_id)
         src = source._materialize_if_overlapping(self, allow_identical_view=True)
-        mask = mask._materialize_if_overlapping(self, allow_identical_view=True)
+        mask = self._mask_of_write(mask)
         dst_t = _dtype_to_typenum(self._val.dtype)
         src_bid = src._cast_operand(dst_t)
         self._val[mask._val] = source._val[mask._val]
@@ -3918,7 +4192,10 @@ class TracedArray(RecordedValue):
                     and not key_mask._transposed and key_mask._buf_id == m_mask._buf_id
                     and m_target._val.shape == self._val.shape):
                 same = m_target._buf_id == self._buf_id
-                if same and (update is None or _record_masked_update(self, key_mask, *update)):
+                if same and update is None:
+                    self._require_writable()
+                    return
+                if same and _record_masked_update(self, key_mask, *update):
                     return
                 if update is None:
                     self._assign_where(key_mask, m_target)
@@ -3935,6 +4212,7 @@ class TracedArray(RecordedValue):
                     raise _TraceAbort("unsupported operation on a masked selection")
                 return
             if same:
+                self._require_writable()
                 return
             if value._target._val.shape != self._val.shape:
                 raise _TraceAbort("shape mismatch in a[m] = b[m]")
@@ -3942,9 +4220,8 @@ class TracedArray(RecordedValue):
             return
 
         # Augmented assignment writeback (`a[i, 1:-1] += e`) and slice/broadcast/cast copies.
-        has_dyn_key = isinstance(key, _TracedInt) or (
-            isinstance(key, tuple) and any(isinstance(p, _TracedInt) for p in key)
-        )
+        key_parts = key if isinstance(key, tuple) else (key,)
+        has_dyn_key = any(isinstance(p, _TracedInt) for p in key_parts)
         is_mask_key = isinstance(key, _TracedMask) or (
             isinstance(key, TracedArray) and key._val.dtype == np.bool_
         )
@@ -3955,8 +4232,9 @@ class TracedArray(RecordedValue):
             except Exception:  # noqa: BLE001 - unsupported keys fall through to the patterns below
                 target = None
             val_buf = self._tracer.bufs[val_ta._buf_id]
+            # Only a key that is the same on every call names the same elements on every call.
             is_inplace_writeback = (
-                (not has_dyn_key and not val_buf.dyn_terms)
+                (_is_fixed_key(key) and val_ta._moving_buf() == self._moving_buf())
                 or (has_dyn_key and bool(val_buf.dyn_terms)
                     and val_buf.parent == self._buf_id and val_buf.mutated)
             )
@@ -3967,50 +4245,27 @@ class TracedArray(RecordedValue):
                     and target.strides == val_ta._val.strides
                     and target.__array_interface__["data"][0] == val_ta._val.__array_interface__["data"][0]
                     and (not has_dyn_key or self._is_view_at(key, val_buf))):
+                self._require_writable()
                 return
-            if isinstance(target, np.ndarray):
-                is_scatter2d = (
-                    isinstance(key, tuple)
-                    and len(key) == 2
-                    and isinstance(key[0], _TracedArange)
-                    and isinstance(key[1], TracedArray)
-                    and val_ta._gather_meta is not None
-                )
-                is_paired_scatter2d = (
-                    isinstance(key, tuple)
-                    and len(key) == 2
-                    and self._val.ndim == 2
-                    and isinstance(key[0], TracedArray)
-                    and isinstance(key[1], TracedArray)
-                    and key[0]._val.ndim == 1
-                    and key[1]._val.ndim == 1
-                    and key[0]._val.dtype in (np.int32, np.int64)
-                    and key[1]._val.dtype in (np.int32, np.int64)
-                )
-                is_fancy_1d = (
-                    isinstance(key, TracedArray)
-                    and key._val.dtype in (np.int32, np.int64)
-                    and key._val.ndim == 1
-                )
-                if not is_scatter2d and not is_paired_scatter2d and not is_fancy_1d:
-                    target_ta = self.__getitem__(key)
-                    if isinstance(target_ta, TracedArray) and target_ta._view:
-                        try:
-                            bshape = np.broadcast_shapes(target_ta._val.shape, val_ta._val.shape)
-                        except ValueError:
-                            bshape = None
-                        if bshape == target_ta._val.shape:
-                            self._tracer.check_writable(target_ta._buf_id)
-                            src = val_ta._materialize_if_overlapping(target_ta, allow_identical_view=False)
-                            dst_t = _dtype_to_typenum(target_ta._val.dtype)
-                            src_bid = src._cast_operand(dst_t)
-                            target_ta._val[...] = val_ta._val
-                            self._tracer.emit({
-                                "opcode": _replay.OP_COPY,
-                                "in_bufs": (src_bid,),
-                                "out": target_ta._buf_id,
-                            })
-                            return
+            if isinstance(target, np.ndarray) and all(_is_basic_part(p) for p in key_parts):
+                target_ta = self.__getitem__(key)
+                if isinstance(target_ta, TracedArray) and target_ta._view:
+                    try:
+                        bshape = np.broadcast_shapes(target_ta._val.shape, val_ta._val.shape)
+                    except ValueError:
+                        bshape = None
+                    if bshape == target_ta._val.shape:
+                        self._tracer.check_writable(target_ta._buf_id)
+                        src = val_ta._assignment_source(target_ta)
+                        dst_t = _dtype_to_typenum(target_ta._val.dtype)
+                        src_bid = src._cast_operand(dst_t)
+                        target_ta._val[...] = val_ta._val
+                        self._tracer.emit({
+                            "opcode": _replay.OP_COPY,
+                            "in_bufs": (src_bid,),
+                            "out": target_ta._buf_id,
+                        })
+                        return
 
         if self._dynamic_set(key, value):
             return
@@ -4042,7 +4297,7 @@ class TracedArray(RecordedValue):
             if mask_ta._val.ndim == 0 or mask_ta._val.shape != self._val.shape:
                 raise _TraceAbort("mask shape mismatch")
             count = mask_ta._compress_len_cache
-            mask_ta = self._index_array(mask_ta)
+            mask_ta = self._mask_of_write(mask_ta)
             if isinstance(value, TracedArray):
                 if (not self._val.flags.c_contiguous or not mask_ta._val.flags.c_contiguous
                         or mask_ta._val.shape != self._val.shape
@@ -4224,6 +4479,7 @@ class TracedArray(RecordedValue):
         # Pattern 3: dy[targets[t]] = _TracedDynRowView (tail of `dy[k] -= 1`)
         if isinstance(key, _TracedInt) and isinstance(value, _TracedDynRowView):
             if value._parent_buf == self._buf_id and value._dyn_idx == key._dyn_idx:
+                self._require_writable()
                 return
             raise _TraceAbort("mismatched dynamic row view writeback")
         # Pattern 4: dscores[np.arange(n), y] = gathered_and_shifted (tail of `dscores[arange(n), y] -= 1`)
@@ -4239,6 +4495,7 @@ class TracedArray(RecordedValue):
             usable, update = value._selection_update()
             if usable and src_buf == self._buf_id and idx_buf == key[1]._buf_id and key[0]._n == M:
                 if update is None:
+                    self._require_writable()
                     return
                 ufunc, change = update
                 if ufunc in (np.add, np.subtract) and type(change) in (int, float):
@@ -4603,12 +4860,13 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         if kwargs or len(args) != 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.array arguments")
         src = args[0]
+        if copy is not None and type(copy) is not bool:
+            raise _TraceAbort("np.array with an unusual copy argument")
+        if _is_type_of(dtype, src._val):
+            # `copy=None` copies only where the type asks for it.
+            return src._copy_keep_order() if copy else src
         if copy is False:
-            if dtype is None or np.dtype(dtype) == src._val.dtype:
-                return src
             raise _TraceAbort("np.array(copy=False) of another type")
-        if dtype is None or np.dtype(dtype) == src._val.dtype:
-            return src._copy_keep_order()
         return src.astype(dtype, copy=True)
 
     if func is np.asarray:
@@ -4616,9 +4874,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         if kwargs or len(args) != 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.asarray arguments")
         src = args[0]
-        if dtype is None or np.dtype(dtype) == src._val.dtype:
-            return src
-        return src.astype(dtype, copy=False)
+        return src if _is_type_of(dtype, src._val) else src.astype(dtype, copy=False)
 
     if func is np.dot:
         if kwargs or len(args) != 2:
@@ -4726,31 +4982,20 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
             raise _TraceAbort("np.linspace requires static scalar keyword arguments")
         if kwargs.get("retstep", False):
             raise _TraceAbort("np.linspace(retstep=True) unsupported")
+        dtype = kwargs.get("dtype", args[_LINSPACE_DTYPE] if len(args) > _LINSPACE_DTYPE else None)
+        for end in (*args[:2], kwargs.get("start"), kwargs.get("stop")):
+            if dtype is not None and end is not None:
+                _check_real_target(np.asarray(end).dtype, np.dtype(dtype))
         out_val = np.linspace(*args, **kwargs)
         if not isinstance(out_val, np.ndarray):
             raise _TraceAbort("np.linspace did not return an array")
-        out_val = np.array(out_val, order="C")
-        _dtype_to_typenum(out_val.dtype)
-        out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        tracer.emit({
-            "opcode": _replay.OP_CONST_BYTES,
-            "out": out_buf,
-            "data": out_val.tobytes(),
-        })
-        return TracedArray(out_val, tracer, out_buf)
+        return _new_constant(tracer, out_val)
 
     if func is np.tri:
         out_val = np.tri(*args, **kwargs)
         if not isinstance(out_val, np.ndarray):
             raise _TraceAbort("np.tri did not return an array")
-        _dtype_to_typenum(out_val.dtype)
-        out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        tracer.emit({
-            "opcode": _replay.OP_CONST_BYTES,
-            "out": out_buf,
-            "data": out_val.tobytes(),
-        })
-        return TracedArray(out_val, tracer, out_buf)
+        return _new_constant(tracer, out_val)
 
     if func is np.copy:
         if kwargs or len(args) != 1 or not isinstance(args[0], TracedArray):
@@ -4829,6 +5074,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
             raise _TraceAbort("np.full requires scalar fill_value")
         real_fill = fill_val._val if isinstance(fill_val, _TracedScalar) else fill_val
         dt = np.dtype(dtype) if dtype is not None else np.asarray(real_fill).dtype
+        _check_real_target(np.asarray(real_fill).dtype, dt)
         t_out = _dtype_to_typenum(dt)
         out_val = np.full(shape_arg, real_fill, dtype=dt)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
@@ -4853,6 +5099,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
             raise _TraceAbort("np.full_like requires scalar fill_value")
         real_fill = fill_val._val if isinstance(fill_val, _TracedScalar) else fill_val
         dt = np.dtype(dtype) if dtype is not None else src._val.dtype
+        _check_real_target(np.asarray(real_fill).dtype, dt)
         t_out = _dtype_to_typenum(dt)
         res = _new_result(tracer, np.full_like(src._static(), real_fill, dtype=dt))
         op_dict = {"opcode": _replay.OP_FILL, "out": res._buf_id}

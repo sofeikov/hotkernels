@@ -87,6 +87,8 @@ class _ReturnTemplate:
         self.view_bufs: set[int] = set()
         # Lists and dictionaries met so far, by identity.
         self._containers: set[int] = set()
+        # Recording arrays met so far, by identity, that are returned as views.
+        self._views: set[int] = set()
 
     def _add(self, **node: Any) -> int:
         """Append a node.
@@ -169,9 +171,16 @@ class _ReturnTemplate:
             Index of its node.
         """
         bufs = self._tracer.bufs
+        if val._view or val._transposed:
+            # The engine makes a new object for each node, where NumPy has one.
+            if id(val) in self._views:
+                raise _TraceAbort("returning one view twice")
+            self._views.add(id(val))
         val = val._as_view()
         if val._view:
             root = self._tracer.root_buf(val._buf_id)
+            if root in self._tracer.reshaped_roots:
+                raise _TraceAbort("returning an array whose shape was set in place")
             if root in self._tracer.lazy_inputs:
                 raise _TraceAbort("returning view of lazy input array unsupported")
             buf_id = val._buf_id
@@ -188,6 +197,9 @@ class _ReturnTemplate:
         if val._len_dyn_idx >= 0 and val._buf_id in self.output_bufs:
             raise _TraceAbort("returning one selection twice")
         self.output_bufs.add(val._buf_id)
+        if val._len_dyn_idx >= 0 and val._val.base is not None:
+            # `np.nonzero` returns a view of a column, which `base_slot` asks for.
+            return self._add(kind=_replay.RET_ARRAY, slot=val._buf_id, base_slot=val._buf_id)
         return self._add(kind=_replay.RET_ARRAY, slot=val._buf_id)
 
 

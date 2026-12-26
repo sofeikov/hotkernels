@@ -263,6 +263,9 @@ class _Tracer:
     trip_counts: list[_TripCount] = field(default_factory=list)
     # Number of writes to each root buffer so far, to see whether one changed since it was read.
     root_writes: dict[int, int] = field(default_factory=dict)
+    # Root buffers of arrays that got another shape in place. Such an array still owns its data, while the
+    # tape has a view of it, so neither can be returned.
+    reshaped_roots: set[int] = field(default_factory=set)
     # Value that each loop index had last in the traced call, by its slot.
     index_values: dict[int, int] = field(default_factory=dict)
     # Monotonic counter bumped on every in-place mutation so mask-slice shortcuts stay valid.
@@ -812,8 +815,10 @@ class _Tracer:
                 raise _LoopCaptureFailed("extra buffer allocation in loop iteration")
             bid = val.template.buf_ids[val.buf_cursor]
             info = self.bufs[bid]
-            if (info.kind != kind or info.typenum != typenum or info.shape != shape
-                    or info.strides != strides):
+            # The strides of two arrays in C order differ only for axes of length one, where NumPy's stride
+            # may have been noted after the slot was made.
+            same_layout = info.strides == strides or (info.contiguous and bool(arr.flags.c_contiguous))
+            if info.kind != kind or info.typenum != typenum or info.shape != shape or not same_layout:
                 raise _LoopCaptureFailed("buffer shape/dtype changed between loop iterations")
             val.buf_cursor += 1
             return bid
