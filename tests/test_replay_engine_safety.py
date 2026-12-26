@@ -949,6 +949,8 @@ def test_install_options_do_not_change_what_replay_gives(arguments: str) -> None
                     rng = np.random.default_rng(size)
                     w0, g = (rng.standard_normal(size).astype(dtype) for _ in range(2))
                     for fn in (update, chain, columns):
+                        # Equal code shares its tapes, of which there are at most four.
+                        hotkernels.replay.clear()
                         twin = types.FunctionType(fn.__code__.replace(), globals())
                         hits = hotkernels.replay.stats()["hits"]
                         w = w0.copy()
