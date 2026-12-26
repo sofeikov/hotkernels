@@ -5708,6 +5708,8 @@ static int core_elide_enabled = 0;
  * operand until they are verified: another thread can run between two bytecodes of the probe, and its calls reach
  * this file by paths that prove nothing about their operands. */
 static unsigned long core_elide_calibrator = 0;
+/* The probe's two lazy arrays, borrowed from `core_elide_calibrate` while `core_elide_probing`. Compared, never read. */
+static PyObject *core_elide_probe_arrays[2] = {NULL, NULL};
 static Py_ssize_t core_elide_hits = 0;
 static void *core_elide_eval_saddr = NULL;
 static void *core_elide_eval_code_saddr = NULL;
@@ -5734,12 +5736,13 @@ core_is_unique_temp(PyObject *obj)
 }
 
 /* True when a weak reference to `obj` exists: its holder can still reach the object, whatever the reference count
- * says, so the object is no temporary. */
+ * says, so the object is no temporary. The offset is negative for a class made in Python on CPython 3.12 and later,
+ * `LazyArray` among them: the interpreter keeps the list in front of the object. */
 static inline int
 core_has_weakrefs(PyObject *obj)
 {
     Py_ssize_t offset = Py_TYPE(obj)->tp_weaklistoffset;
-    return offset > 0 && *(PyObject **)((char *)obj + offset) != NULL;
+    return offset != 0 && *(PyObject **)((char *)obj + offset) != NULL;
 }
 
 /* True unless another thread is calibrating now. */
@@ -5747,6 +5750,19 @@ static inline int
 core_elide_is_ours(void)
 {
     return !core_elide_calibrating || PyThread_get_thread_ident() == core_elide_calibrator;
+}
+
+/* True for a call the probe makes, on one of its own arrays. A profile function, a signal handler or a finalizer can
+ * run on the calibrating thread between two of the probe's calls, and must not teach it. */
+static int
+core_elide_is_probe_call(PyObject *const *operands, Py_ssize_t count)
+{
+    for (Py_ssize_t place = 0; place < count; place++) {
+        if (operands[place] == core_elide_probe_arrays[0] || operands[place] == core_elide_probe_arrays[1]) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int
@@ -5982,9 +5998,12 @@ core_elide_calibrate(void)
         "    _ = 2.0 + _b; _ = 2.0 - _b; _ = 2.0 * _b; _ = 2.0 / _b\n"
         "    _ = -_a; _ = +_a; _ = abs(_a)\n";
 
+    core_elide_probe_arrays[0] = a_lz;
+    core_elide_probe_arrays[1] = b_lz;
     core_elide_probing = 1;
     PyObject *res = PyRun_String(probe_code, Py_file_input, ns, ns);
     core_elide_probing = 0;
+    core_elide_probe_arrays[0] = core_elide_probe_arrays[1] = NULL;
     if (res == NULL || core_elide_n_chains == 0) {
         Py_XDECREF(res);
         goto cleanup;
@@ -6140,7 +6159,9 @@ made_by_its_loop(PyObject *callable, PyObject *const *operands, PyObject *const 
         if (!core_elide_is_ours()) {
             /* Another thread calibrates: this call neither teaches it a chain nor reuses an operand. */
         } else if (core_elide_probing) {
-            core_elide_record(caller_fp);
+            if (core_elide_is_probe_call(operands, count)) {
+                core_elide_record(caller_fp);
+            }
         } else {
             if (!core_elide_calibrated && !core_elide_calibrating) {
                 core_elide_calibrate();
