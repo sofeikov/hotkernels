@@ -1,0 +1,108 @@
+# When replay may stand in for a call
+
+`hotkernels.install(replay=True)` runs a hot function once with recording objects in place of its arrays, compiles what it recorded into a tape, and runs the tape on later calls. A tape is a list of NumPy operations with no Python in it. This document says when a tape may replace the function, and how the package makes sure of it. The mechanism itself is in [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md).
+
+The rule is one sentence: **a function is replayed only when everything it does is on the tape or fixed by a guard; every other function runs as plain NumPy.** A function that is refused costs a little time. A function that is wrongly accepted gives a wrong number without a message, so each check below refuses when it cannot decide.
+
+For example, `def f(x): return x * x.sum()` is replayed: the sum and the product are both on the tape. `def g(x): log.append(x.sum()); return x` is not: the append is neither on the tape nor fixed by a guard.
+
+## What can go wrong
+
+A tape differs from its function in one of four ways.
+
+1. **An effect is missing.** The function appends to a list, draws a random number or changes a dictionary, and the tape does not.
+2. **A value is frozen.** The function computes a Python number from its data, and the tape holds the number of the traced call.
+3. **A loop is summarised wrongly.** The recorder looks at the first iterations of a loop and assumes that the others are the same.
+4. **An operation is computed wrongly.** The tape holds the right operation, and the engine runs it on the wrong bytes, in the wrong type or in the wrong order.
+
+The first three are closed by limits on what is accepted. The fourth is closed by fixes in the engine.
+
+## Effects: the traced call runs in a namespace of its own
+
+The traced call does not run in the module's globals. It runs as a copy of the function whose globals are a new dictionary, built for this one call. The dictionary holds only the names that the function and its helpers use, and each is one of these:
+
+| The name refers to | The traced call gets |
+|---|---|
+| The `numpy` module, or a function imported from it | The recording form |
+| An array, or a concrete lazy array | A recording array over a private copy |
+| A number, a string, `None`, or a tuple of those; a NumPy scalar, a dtype, a scalar type | The object itself, fixed by a guard |
+| A Python function of the same module, without a closure | A copy that runs in the same private namespace, checked by the same rules |
+| `range`, `len`, `float`, `int`, `bool`, `isinstance` and `abs`, `min`, `max`, `sum` and similar | The recording form, or the builtin itself when it has no effect and keeps nothing |
+| Anything else: a list, a generator object, a class, `print`, another module | A stand-in that stops the trace at the first use |
+
+The stand-in stops the trace **before** the object is touched. `rng.standard_normal()` stops at the attribute, so the generator is not advanced. The original call then runs as usual, and it is the only run that anyone can see. A name that is only used in a branch that is not taken, such as the class in `raise ShapeError(...)`, costs nothing.
+
+Arguments are held to the same rule. An array argument is a recording array over a private copy. A dictionary or a list argument is a recording container that can be read, and that stops the trace when it is changed.
+
+The module's own dictionary is never written, so other threads that run code of the same module see their own globals throughout.
+
+The bytecode is checked before the call as well. A function is refused when it stores a global or a closure variable, imports, defines a class, sets an attribute other than `shape`, reads a name that starts with an underscore, catches an exception, or tests identity with anything but a constant. A function that catches exceptions is refused because the handler may run on one call and not on the next, and a tape has no branches. `with np.errstate(...)` is not a handler, and is not affected.
+
+## Values: a recording object never turns into a plain number
+
+A Python number that depends on the data must stay a recording object until it is used in an operation on the tape. Each recording type therefore defines every operation that Python can ask of it, and each one either records or stops the trace. None of them is a subclass of `int` or `float`, because C code reads the number inside such a subclass without asking it. `math.sqrt(x.sum())` and `prices[int(x.argmax())]` stop the trace.
+
+These are recorded, since they are common and exact:
+
+- `float(s)` of a `float64` result, then `+`, `-`, `*` and `/` with an array or another number. `x / float(x.sum())` is replayed.
+- `len(p)` and `p.size` of a selection such as `p = x[x > 0]`, used in arithmetic with a `float64` result.
+
+An `int` argument that is used only as `range(n)` may change between calls. The bytecode decides this before the trace: every load of the name must be the single bound of a `range` call. Any other `int` argument is an ordinary `int` in the traced call, and its value is a guard. A replayed trip count may be smaller than the traced one and not larger, because only the traced iterations have been checked against the bounds of the arrays.
+
+An argument that is the same object as another gives the same recording object. Two arguments that share memory are refused if the function writes to either.
+
+## Loops: the later iterations are proved, not assumed
+
+A counted loop is recorded once and run many times. The recorder checks that this is right by induction. It takes the state of the function after one recorded iteration and after the next, and accepts the loop only if
+
+1. both iterations recorded the same operations, and
+2. the state after them is the same.
+
+The state is every local variable, followed into its containers. Recording objects are compared by the slot they stand for, and plain values by type and bits. If both conditions hold, the next iteration starts from the same state, does the same operations and ends in the same state, and so does each one after it. The loop index is a recording object, and any use of it other than an affine index into an array stops the recording of the loop.
+
+For example, in
+
+```python
+for t in range(6):
+    if t in milestones:
+        lr *= 0.1
+    w -= lr * g
+```
+
+the test `t in milestones` asks the index for its hash, and that ends the loop's recording. In `for i in range(n): out.append(x[i].sum())` the list has one more element after each iteration, so the states differ.
+
+Some state is not in the local variables. A comprehension keeps its list on the interpreter's stack, and `zip(range(n), rates)` keeps an iterator there. Only a `for` statement directly over `range(...)`, with no comprehension of its own around it, is recorded as a loop.
+
+A loop that is not accepted is unrolled when its trip count is fixed: each iteration is recorded by itself, which is exact. A long loop that is refused runs as plain NumPy.
+
+**Running scalars.** A variable such as `s` in `s += x[i].sum()` keeps one slot for its old and its new value. This is right only when the old value is not read after the new one is written. In `ratio = new / old; old = new` it is, so that loop is unrolled.
+
+**After the loop.** A variable that was set in the loop refers to the slot of the last iteration when the recorder can name that slot. Otherwise it is replaced by an object that stops the loop's recording if it is used.
+
+## The engine
+
+| Limit or fix | What it prevents |
+|---|---|
+| A fused kernel that finishes with an overlapping block writes to a temporary when its output is also an input | An update applied twice to the last elements |
+| A scalar is converted to the type of the loop before the loop reads it | An integer read as the bits of a double |
+| Setting a loop index recomputes the views that depend on it | The first iteration reading the last row |
+| A returned array is made with the strides that were recorded, and a result that NumPy lays out in another order than C stops the trace | Scrambled elements, and sums that differ in the last bits |
+| A bit mask that is needed across a loop keeps its memory for the whole loop | A mask overwritten by another one |
+| A selection by bit mask is used only when both branches have the shape of the result | A read past a row that should be repeated |
+| An operation that can raise a floating-point flag is kept even if nothing reads its result | A lost warning or `FloatingPointError` |
+| `**` is recorded as the operation that NumPy's operator chooses, and stops the trace where that is not known; `**=` writes in place | A different type or last bit, or a lost update |
+| The guards compare byte order, alignment and, for an array that is written, the writeable flag | A misread array, or a write to a read-only one |
+| The guards compare the builtins that the function uses, not the whole dictionary | A new trace for each result that a prompt displays |
+| A running tape is held by the thread that runs it, with the arrays it reads | A crash when another thread clears or evicts the tape |
+| Only the elements that the traced call changed are copied back | Writes of other threads undone |
+
+## Limits that remain
+
+- **pandas' `ChainedAssignmentError` warning.** CPython runs a Python call in another way while a frame evaluation function is installed, and the caller keeps one more reference to each argument for as long as the call lasts. pandas counts those references to find a chained assignment, so it does not see one while replay is on. The data are the same. Replay needs the frame evaluation function, so this cannot be put right in it.
+- **Floating-point warnings of the traced call** come from the plain run. If an operation of the trace raises a flag that is not ignored, the trace stops and the call runs again as plain NumPy, so the warning is given once and names the user's line.
+
+## How it is checked
+
+`tests/test_replay_safety.py` holds a test for each way of going wrong that is listed above. Each runs a function several times on changing data, with replay and without, and compares the values bit for bit, with their types, their memory order, the arguments after the call and the state of the objects the function can reach. A second set asks that the functions which should be replayed still are, so that a limit cannot quietly refuse everything.
+
+A generator of random functions does the same for combinations that nobody wrote down. It draws a body from array operations, reductions, in-place updates, selections and loops, and compares each call with plain NumPy.
