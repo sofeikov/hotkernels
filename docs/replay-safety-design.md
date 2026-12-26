@@ -55,7 +55,10 @@ A Python number that depends on the data must stay a recording object until it i
 These are recorded, since they are common and exact:
 
 - `float(s)` of a `float64` result, then `+`, `-` and `*` with an array or another number, and `/` where the divisor cannot be a Python number that is zero, since Python raises an error there and NumPy does not. `x / float(x.sum())` is replayed, and `1.0 / float(x.sum())` is not.
+- `int(i)` of an integer result such as `x.argmax()`, used as an index of an array.
 - `len(p)` and `p.size` of a selection such as `p = x[x > 0]`, used in arithmetic with a `float64` result.
+
+`float()` of a `float32` or an integer result stops the trace, and so does a function that returns `int(s)`. The exact form exists, a cast to `float64`, but nothing records it yet. A function that returns the result itself, `x.sum()`, is replayed for each of these types.
 
 An `int` argument that is used only as `range(n)` may change between calls. The bytecode decides this before the trace: every load of the name must be the single bound of a `range` call. Any other `int` argument is an ordinary `int` in the traced call, and its value is a guard. A replayed trip count is at least one, since a name that only the loop binds is unbound after none. It may be smaller than the traced one and not larger, because only the traced iterations have been checked against the bounds of the arrays.
 

@@ -346,6 +346,7 @@ print(hotkernels.replay.stats())  # hits: calls that ran from a recording; trace
 - use a value from the data for anything but arithmetic, such as `math.sqrt(x.sum())`, `f"{x.mean()}"` or `table[int(x.argmax())]` where `table` is a list;
 - have an argument that is `None`, a string, a tuple or another object, also if it is a default that they do not use. Arrays, numbers, dictionaries of arrays and lists of integers are fine;
 - have keyword-only parameters, `*args` or `**kwargs`;
+- call `float()` on a `float32` or integer result, or return `int()` of one: return `x.sum()` itself, or use `x.sum(dtype=np.float64)` where the sum in double precision is what you want;
 - pass arrays to another library, SciPy and pandas included.
 
 To let replay take part of such a function, move the array work into a function of its own.
