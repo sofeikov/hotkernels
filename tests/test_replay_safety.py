@@ -569,6 +569,194 @@ def test_value_kept_from_an_earlier_iteration(fn: Callable[..., Any]) -> None:
     _compare(fn, _vector, replayed=True)
 
 
+def select_and_halve(x: np.ndarray) -> np.ndarray:
+    """Select from an array and compute on the selection, again and again."""
+    kept = x * 1.0
+    for _ in range(3):
+        kept = kept[kept > 0.1] * 0.5
+    return kept
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_selection_made_in_a_loop_has_its_own_length(dtype: type) -> None:
+    """A selection returned after a loop has the selected elements and nothing behind them."""
+    _compare(select_and_halve, lambda call: (np.random.default_rng(call).standard_normal(12).astype(dtype),),
+             replayed=True)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: np.isnan(x[:, :3].T), lambda x: np.isfinite(x[:, :3].T), lambda x: np.isinf(x[:, :3].T),
+    lambda x: np.signbit(x[:, :3].T), lambda x: np.isnan(x.T), lambda x: x[:, :3].T > 0.0],
+    ids=["isnan", "isfinite", "isinf", "signbit", "dense", "greater"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_predicate_of_a_transposed_block(fn: Callable[..., Any], dtype: type) -> None:
+    """A mask of an array with gaps, walked across its rows, marks the right elements."""
+    def make(call: int) -> tuple[np.ndarray]:
+        x = np.random.default_rng(call).standard_normal((41, 5)).astype(dtype)
+        x[x > 1.0], x[x < -1.5] = np.nan, np.inf
+        return (x,)
+
+    _compare(fn, make, replayed=True)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: x.sum(axis=0), lambda x: x.mean(axis=0), lambda x: x.var(axis=0), lambda x: x.T.sum(axis=1)],
+    ids=["sum", "mean", "var", "transposed"])
+@pytest.mark.parametrize("shape", [(1000, 1), (1000, 2), (1, 1000)])
+def test_sum_of_one_column(fn: Callable[..., Any], shape: tuple[int, int]) -> None:
+    """A single column is added pairwise, as NumPy does once it has dropped the axis of length 1."""
+    _compare(fn, lambda call: (np.random.default_rng(call).standard_normal(shape),), replayed=True)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda a, b: (a.T * 2.0) - b, lambda a, b: b + (a.T * 2.0), lambda a, b: ((a.T * 2.0) - b).sum()],
+    ids=["left", "right", "sum"])
+@pytest.mark.parametrize("size", [181, 182])
+def test_memory_order_of_a_reused_temporary(fn: Callable[..., Any], size: int) -> None:
+    """From 256 KiB on NumPy computes in the memory of a temporary, whose order the result then has."""
+    def make(call: int) -> tuple[np.ndarray, np.ndarray]:
+        rng = np.random.default_rng(call)
+        return rng.standard_normal((size, size)), rng.standard_normal((size, size))
+
+    _compare(fn, make, replayed=None)
+
+
+def dot_outer(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Multiply a column by a row with `np.dot`."""
+    return np.dot(a[:, None], b[None, :])
+
+
+@pytest.mark.parametrize("fn", [
+    lambda a, b: a[:, None] @ b[None, :], dot_outer, lambda a, b: a.sum() + (a[:, None] @ b[None, :])], ids=["matmul", "dot", "beside_a_sum"])
+@pytest.mark.parametrize("tiny", [1e-200, 1.0])
+def test_outer_product_that_underflows(fn: Callable[..., Any], tiny: float) -> None:
+    """A negative product too small for a double has the sign that BLAS gives its zero."""
+    def make(call: int) -> tuple[np.ndarray, np.ndarray]:
+        a, b = np.arange(1.0, 6.0) + call, -np.arange(1.0, 8.0)
+        a[1] *= tiny
+        b[2] *= tiny
+        return a, b
+
+    # BLAS may give the zeros of this small `np.dot` different signs, and then nothing is recorded.
+    recorded = None if fn.__name__ == "dot_outer" else True
+    _compare(fn, make, replayed=recorded if tiny == 1.0 else False)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: (lambda t: (t, t))((x + 1.0).T), lambda x: (lambda t: [t, t])(x.sum()),
+    lambda x: (lambda t: {"a": t, "b": t})(x[0]), lambda x: (lambda t: (t, t))(x + 1.0), lambda x: (x.T, x.T)],
+    ids=["view", "scalar", "dictionary", "array", "two_views"])
+def test_one_object_returned_twice(fn: Callable[..., Any]) -> None:
+    """Two places of a result hold one object exactly when they do in plain NumPy."""
+    def same(x: np.ndarray) -> bool:
+        result = fn(x)
+        first, second = result.values() if isinstance(result, dict) else result
+        return first is second
+
+    want = same(np.ones((3, 4)))
+    replay.enable()
+    assert [same(np.ones((3, 4)) * call) for call in range(CALLS)] == [want] * CALLS
+
+
+@pytest.mark.parametrize("dtype", [np.complex128, np.float64, np.float32])
+def test_selection_by_a_mask_that_is_packed_into_bits(dtype: type) -> None:
+    """A two-dimensional mask computed from a view with steps still replays."""
+    def select(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return x[y.real > 2.5]
+
+    _compare(select, lambda call: (np.ones((4, 5), dtype) * call, np.arange(20.0).reshape(4, 5) + 0j), replayed=True)
+
+
+def power_into(x: np.ndarray, e: np.ndarray) -> np.ndarray:
+    """Overwrite an array with a power of itself."""
+    x[...] = x ** e
+    return x
+
+
+@pytest.mark.parametrize("fn", [lambda x, e: x ** e, lambda x, e: x ** e + 1, power_into], ids=["last", "used", "written"])
+def test_integer_to_a_negative_power(fn: Callable[..., Any]) -> None:
+    """The `ValueError` of a negative exponent reaches the caller, and the arrays stay as they were."""
+    def make(call: int) -> tuple[np.ndarray, np.ndarray]:
+        exponents = np.arange(6)
+        if call >= CALLS - 2:
+            exponents[3] = -1
+        return np.arange(2, 8) + call, exponents
+
+    _compare(fn, make, replayed=True)
+
+
+FACTOR = np.float32(1e30)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: x * 1e39, lambda x: np.clip(x, 0.0, 1e39), lambda x: np.where(x > 1e39, x, 0.0),
+    lambda x: x * (FACTOR * FACTOR)], ids=["times", "clip", "compare", "computed"])
+def test_error_of_a_constant_that_was_ignored_while_recording(fn: Callable[..., Any]) -> None:
+    """A tape recorded where overflow is ignored does not serve a call that wants to hear of it."""
+    x = np.arange(1, 7, dtype=np.float32)
+    plain = _twin(fn)
+    replay.enable()
+    with np.errstate(over="ignore"):
+        for _ in range(CALLS):
+            fn(x)
+        replayed = replay.stats()["hits"]
+    with np.errstate(over="raise"):
+        for _ in range(CALLS):
+            assert _outcome(fn, (x,)) == _outcome(plain, (x,))
+    assert replayed > 0
+
+
+def pad(x: np.ndarray) -> np.ndarray:
+    """Write to the elements behind the eighth."""
+    x[8:] = 0.0
+    return x * 2.0
+
+
+def test_empty_slice_of_a_read_only_array() -> None:
+    """A write to no elements of a read-only array raises, as in NumPy."""
+    def make(call: int) -> tuple[np.ndarray]:
+        x = np.arange(8.0) + call
+        x.flags.writeable = call < CALLS - 2
+        return (x,)
+
+    _compare(pad, make, replayed=True)
+
+
+@pytest.mark.parametrize("fn", [
+    lambda x: x[:, :5].reshape(-1), lambda x: x[:, :5].T.reshape(-1), lambda x: x[:, :5].reshape(5, 4) + 1.0],
+    ids=["block", "transposed", "used"])
+def test_reshape_that_copies(fn: Callable[..., Any]) -> None:
+    """A reshape that has to copy returns a view of the copy, which has the old shape."""
+    replay.enable()
+    for call in range(CALLS):
+        x = np.arange(24.0).reshape(4, 6) + call
+        want, got = _twin(fn)(x), fn(x)
+        assert got.flags.owndata == want.flags.owndata
+        assert (got.base is None) == (want.base is None)
+        assert got.base is None or got.base.shape == want.base.shape
+        assert np.array_equal(got, want)
+    assert replay.stats()["hits"] > 0
+
+
+def scale_one_selected(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Multiply the only element that a mask selects."""
+    x[y.real > 0.5] *= y[0]
+    return x
+
+
+@pytest.mark.parametrize("fn", [scale_one_selected, lambda x, y: x[:1] * y[:1], lambda x, y: x[:1] * y[0]],
+                         ids=["selected", "arrays", "scalar"])
+def test_complex_product_of_one_element(fn: Callable[..., Any]) -> None:
+    """NumPy's loops round a run of one complex element in a way of their own."""
+    def make(call: int) -> tuple[np.ndarray, np.ndarray]:
+        rng = np.random.default_rng(call)
+        y = rng.uniform(-1.0, 0.0, 9) + 1j * rng.standard_normal(9)
+        y[call] += 1.6
+        return rng.standard_normal(9) + 1j * rng.standard_normal(9), y
+
+    _compare(fn, make, replayed=True)
+
+
 def test_integer_argument_keeps_its_type() -> None:
     """An integer beside an array is a Python number, for every element type (bug 21)."""
     def scale(x: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:

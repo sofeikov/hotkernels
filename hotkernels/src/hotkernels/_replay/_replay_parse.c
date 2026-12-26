@@ -1489,6 +1489,9 @@ replay_py_register_tape(PyObject *self, PyObject *args)
     t->refs = 1;
     t->cacheable = 1;
     t->in_use = 0;
+    /* The recorder raises what the caller does not ignore. An error that was ignored while a constant was
+     * computed or cast left no trace, so the tape serves only calls that ignore the same categories. */
+    t->ignored_flags = FP_ALL & ~replay_current_err_mask();
 
     PyObject *f_globals = PyDict_GetItemString(spec, "globals");
     PyObject *f_builtins = PyDict_GetItemString(spec, "builtins");
@@ -2266,7 +2269,8 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                     op->subop == RED_SUM && op->in_typenums[0] == NPY_DOUBLE &&
                     op->out_typenum == NPY_DOUBLE && in0->ndim == 2 &&
                     buf_is_c_contiguous(in0) && buf_is_c_contiguous(outb) &&
-                    (op->n == 1 || op->n == 2)) {
+                    /* NumPy drops an axis of length 1 and then adds a single column pairwise. */
+                    ((op->n == 1 && in0->dims[1] > 1) || op->n == 2)) {
                     op->fast_kind = (op->n == 1) ? FAST_RED_SUM_AXIS0_F64 : FAST_RED_SUM_AXIS1_F64;
                     op->n = in0->dims[0];
                     op->k = in0->dims[1];

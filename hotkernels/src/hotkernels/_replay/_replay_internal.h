@@ -825,6 +825,15 @@ buf_byte_extent(const BufSpec *b, npy_intp *lo, npy_intp *hi)
     *hi += (npy_intp)dtype_itemsize(b->typenum);
 }
 
+/* Run an elementwise loop of NumPy over one run of elements. NumPy gives steps of zero to a run of one
+ * element, and some loops take another path then, which can round differently. */
+static inline void
+replay_run_loop(PyUFuncGenericFunction fn, char **args, npy_intp n, const npy_intp *steps, void *data)
+{
+    static const npy_intp one_element[4] = {0, 0, 0, 0};
+    fn(args, &n, n == 1 ? one_element : steps, data);
+}
+
 /* 1 if the strides of `b` are those of a contiguous array with its axes in some order. */
 static inline int
 buf_is_dense(const BufSpec *b)
@@ -1247,6 +1256,8 @@ typedef struct Tape {
     struct Tape *next_unfreed; /* link in the list of tapes waiting to be freed */
     int cacheable;
     int in_use;                /* 1 from the first guard to the end of the call: buffers and slots belong to that call */
+    unsigned int ignored_flags; /* FP_* categories the caller ignored when the tape was recorded */
+    unsigned int err_mask;     /* FP_* categories the running call does not ignore, set by the guards */
     int n_args;
     WatchedDict *globals_wd;
     uint64_t globals_ver;

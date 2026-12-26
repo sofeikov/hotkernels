@@ -316,6 +316,10 @@ dict_has_keys(PyObject *dict, PyObject *keys)
 static int
 tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
 {
+    t->err_mask = replay_current_err_mask();
+    if ((t->err_mask & t->ignored_flags) != 0) {
+        return 0;
+    }
     /* 1. Builtins & globals dict watches.
      * Fast path: 1 integer compare when dict was untouched.
      * Slow path (fresh exec scope or mutated globals): two-pass validation and
@@ -749,7 +753,9 @@ build_return_node(Tape *t, int idx)
     switch (r->kind) {
     case RET_ARRAY: {
         const BufSpec *b = &t->bufs[r->slot];
-        if (t->out_arrs[r->slot] != NULL) {
+        /* The array of a slot whose length depends on the data has room for the longest result, so it is
+         * never returned itself. */
+        if (b->len_dyn_idx < 0 && t->out_arrs[r->slot] != NULL) {
             return Py_NewRef((PyObject *)t->out_arrs[r->slot]);
         }
         if (b->len_dyn_idx < 0) {
@@ -776,8 +782,7 @@ build_return_node(Tape *t, int idx)
             memcpy(PyArray_DATA(arr), t->live_ptrs[r->slot],
                    (size_t)cur_len * (size_t)dtype_itemsize(b->typenum));
         }
-        t->out_arrs[r->slot] = arr;
-        return Py_NewRef((PyObject *)arr);
+        return (PyObject *)arr;
     }
     case RET_INPUT_ARRAY: {
         for (int i = 0; i < t->n_inputs; i++) {
@@ -1111,7 +1116,7 @@ other_threads_exist(void)
 int
 replay_tape_execute(Tape *t, PyObject **out_result)
 {
-    unsigned int err_mask = replay_current_err_mask();
+    unsigned int err_mask = t->err_mask;
 
     int may_race = other_threads_exist();
 
@@ -1184,6 +1189,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         /* Some of NumPy's loops (comparisons, negative, absolute) clear the flags when they start or
          * end, so what earlier operations raised is kept here before each one. */
         keep_flags(&acc_fp_flags, last_raises_no_flag);
+        /* A few loops report an error as a Python exception, as an integer to a negative power. */
+        if (PyErr_Occurred()) goto runtime_fallback;
         last_raises_no_flag = op->raises_no_flag;
         switch (op->opcode) {
         case OP_SET_DYN_CONST: {
@@ -1307,10 +1314,15 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         }
         case OP_MATMUL: {
             if (op->fast_kind == FAST_MATMUL_K1_F64) {
+                /* `acc_fp_flags` has what the earlier operations raised. */
+                fp_flags_clear();
                 replay_outer_product_k1((const double *)ptrs[op->in_bufs[0]],
                                         (const double *)ptrs[op->in_bufs[1]],
                                         (double *)ptrs[op->out_buf], op->n, op->m,
                                         op->subop == MATMUL_KEEP_ZERO_SIGN ? -0.0 : 0.0);
+                /* BLAS may round `0 + a * b` once, which gives a negative product that underflows another
+                 * zero than two roundings do. */
+                if (fp_flags_read() & FP_UNDERFLOW) goto runtime_fallback;
                 break;
             }
             PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
@@ -1347,7 +1359,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                     npy_intp es_in = (npy_intp)dtype_itemsize(op->in_typenums[0]);
                     npy_intp es_out = (npy_intp)dtype_itemsize(op->out_typenum);
                     npy_intp steps[2] = {es_in, es_out};
-                    fn(args, dims, steps, data);
+                    replay_run_loop(fn, args, dims[0], steps, data);
                 }
                 break;
             }
@@ -1355,7 +1367,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 char *args[2] = {(char *)ptrs[op->in_bufs[0]], (char *)ptrs[op->out_buf]};
                 npy_intp dims[1] = {op->n};
                 npy_intp steps[2] = {sizeof(double), sizeof(double)};
-                fn(args, dims, steps, data);
+                replay_run_loop(fn, args, dims[0], steps, data);
                 break;
             }
             const BufSpec *in = &t->bufs[op->in_bufs[0]];
@@ -1391,7 +1403,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                         (npy_intp)dtype_itemsize(op->in_typenums[1]),
                         (npy_intp)dtype_itemsize(op->out_typenum),
                     };
-                    fn(args, dims, steps, data);
+                    replay_run_loop(fn, args, dims[0], steps, data);
                 }
                 break;
             } else if (op->fast_kind == FAST_BIN_DYN_SCALAR_R) {
@@ -1412,7 +1424,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                         0,
                         (npy_intp)dtype_itemsize(op->out_typenum),
                     };
-                    fn(args, dims, steps, data);
+                    replay_run_loop(fn, args, dims[0], steps, data);
                 }
                 break;
             } else if (op->fast_kind == FAST_BIN_DYN_SCALAR_L) {
@@ -1433,7 +1445,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                         (npy_intp)dtype_itemsize(op->in_typenums[1]),
                         (npy_intp)dtype_itemsize(op->out_typenum),
                     };
-                    fn(args, dims, steps, data);
+                    replay_run_loop(fn, args, dims[0], steps, data);
                 }
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_CONTIG) {
@@ -1444,7 +1456,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 };
                 npy_intp dims[1] = {op->n};
                 npy_intp steps[3] = {sizeof(double), sizeof(double), sizeof(double)};
-                fn(args, dims, steps, data);
+                replay_run_loop(fn, args, dims[0], steps, data);
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_SCALAR_R) {
                 sval = scalar_as_double(op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v);
@@ -1455,7 +1467,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 };
                 npy_intp dims[1] = {op->n};
                 npy_intp steps[3] = {sizeof(double), 0, sizeof(double)};
-                fn(args, dims, steps, data);
+                replay_run_loop(fn, args, dims[0], steps, data);
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_SCALAR_L) {
                 sval = scalar_as_double(op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v);
@@ -1466,7 +1478,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 };
                 npy_intp dims[1] = {op->n};
                 npy_intp steps[3] = {0, sizeof(double), sizeof(double)};
-                fn(args, dims, steps, data);
+                replay_run_loop(fn, args, dims[0], steps, data);
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_ROW_R) {
                 npy_intp M = op->n, N = op->k;
@@ -1480,7 +1492,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                     npy_intp steps[3] = {sizeof(double), sizeof(double), sizeof(double)};
                     for (npy_intp r = 0; r < M; r++) {
                         char *args[3] = {(char *)(a + r * N), (char *)b, (char *)(out + r * N)};
-                        fn(args, dims, steps, data);
+                        replay_run_loop(fn, args, dims[0], steps, data);
                     }
                 }
                 break;
@@ -1493,7 +1505,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 npy_intp steps[3] = {sizeof(double), sizeof(double), sizeof(double)};
                 for (npy_intp r = 0; r < M; r++) {
                     char *args[3] = {(char *)a, (char *)(b + r * N), (char *)(out + r * N)};
-                    fn(args, dims, steps, data);
+                    replay_run_loop(fn, args, dims[0], steps, data);
                 }
                 break;
             } else if (op->fast_kind == FAST_BIN_F64_COL_R) {
@@ -1510,7 +1522,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                     npy_intp steps[3] = {sizeof(double), 0, sizeof(double)};
                     for (npy_intp r = 0; r < M; r++) {
                         char *args[3] = {(char *)(a + r * N), (char *)(b + r), (char *)(out + r * N)};
-                        fn(args, dims, steps, data);
+                        replay_run_loop(fn, args, dims[0], steps, data);
                     }
                 }
                 break;
@@ -1523,7 +1535,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                 npy_intp steps[3] = {0, sizeof(double), sizeof(double)};
                 for (npy_intp r = 0; r < M; r++) {
                     char *args[3] = {(char *)(a + r), (char *)(b + r * N), (char *)(out + r * N)};
-                    fn(args, dims, steps, data);
+                    replay_run_loop(fn, args, dims[0], steps, data);
                 }
                 break;
             }
@@ -1771,10 +1783,12 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         case OP_OUTER_ADD_K1: {
+            fp_flags_clear();
             replay_outer_add_k1((const double *)ptrs[op->in_bufs[0]],
                                 (const double *)ptrs[op->in_bufs[1]],
                                 (double *)ptrs[op->out_buf], op->n, op->m,
                                 op->subop == MATMUL_KEEP_ZERO_SIGN ? -0.0 : 0.0);
+            if (fp_flags_read() & FP_UNDERFLOW) goto runtime_fallback;
             break;
         }
         case OP_CONST_BYTES: {
@@ -2274,6 +2288,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
 
     /* Check hardware FP flags (including any accumulated across OP_FUSED_PROGRAM) against active np.errstate mask. */
     keep_flags(&acc_fp_flags, last_raises_no_flag);
+    if (PyErr_Occurred()) goto runtime_fallback;
     if ((acc_fp_flags & err_mask) != 0) {
         fp_flags_clear();
         replay_g_stats.fp_fallbacks++;
@@ -2315,6 +2330,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     return 1;
 
 runtime_fallback:
+    /* The plain call that follows raises the error itself, with the caller's arrays as they were. */
+    PyErr_Clear();
     replay_g_stats.runtime_fallbacks++;
 discard_and_fallback:
     tape_abandon(t);

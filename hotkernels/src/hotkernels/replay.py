@@ -85,8 +85,8 @@ class _ReturnTemplate:
         self.output_bufs: set[int] = set()
         # Views returned to the caller.
         self.view_bufs: set[int] = set()
-        # Lists and dictionaries met so far, by identity.
-        self._containers: set[int] = set()
+        # Objects met so far that the engine makes anew at each place, by identity.
+        self._built: set[int] = set()
 
     def _add(self, **node: Any) -> int:
         """Append a node.
@@ -99,6 +99,19 @@ class _ReturnTemplate:
         """
         self.nodes.append(node)
         return len(self.nodes) - 1
+
+    def _build_once(self, val: Any) -> None:
+        """Stop the trace if an object is returned in two places, which the engine would fill with two objects.
+
+        Args:
+            val: A container, a view or a scalar that the traced call returned.
+
+        Raises:
+            _TraceAbort: When it was met before.
+        """
+        if id(val) in self._built:
+            raise _TraceAbort(f"returning one {type(val).__name__} twice")
+        self._built.add(id(val))
 
     def slots(self, *kinds: int) -> set[int]:
         """List the slots that the return value reads.
@@ -126,6 +139,9 @@ class _ReturnTemplate:
         Raises:
             _TraceAbort: When the engine cannot build the value.
         """
+        if isinstance(val, (_TracedMask, _TracedFloat, _TracedScalar)) or (
+                isinstance(val, TracedArray) and (val._view or val._transposed)):
+            self._build_once(val)
         if isinstance(val, _TracedMask):
             val = val._materialize()
         if isinstance(val, TracedArray):
@@ -145,9 +161,7 @@ class _ReturnTemplate:
         if type(val) is tuple:
             return self._add(kind=_replay.RET_TUPLE, children=tuple([self.add(item) for item in val]))
         if type(val) in (list, dict):
-            if id(val) in self._containers:
-                raise _TraceAbort("returning one container twice")
-            self._containers.add(id(val))
+            self._build_once(val)
         if type(val) is list:
             return self._add(kind=_replay.RET_LIST, children=tuple([self.add(item) for item in val]))
         if type(val) is dict:

@@ -65,6 +65,12 @@ _OVERFLOWING_UFUNCS = frozenset({
 _POWER_UFUNCS: dict[tuple[Any, ...], tuple[Any, int]] = {}
 
 
+# From this size on, NumPy's operators reuse the memory of an operand that is a temporary (`NPY_MIN_ELIDE_BYTES`).
+ELIDED_BYTES = 256 * 1024
+# The operators for which NumPy reuses a temporary on the right as well.
+COMMUTATIVE_OPERATORS = frozenset({np.add, np.multiply, np.bitwise_and, np.bitwise_or, np.bitwise_xor})
+
+
 def _dtype_of(value: Any) -> Any:
     """Give NumPy the real type for a dtype argument.
 
@@ -104,6 +110,34 @@ def _check_c_order(value: Any) -> Any:
     if isinstance(value, np.ndarray) and not value.flags.c_contiguous:
         raise _TraceAbort("a result whose memory order is not C order")
     return value
+
+
+def _refuse_if_elided(tracer: _Tracer, ufunc: Any, lhs: Any, rhs: Any, result: np.ndarray) -> None:
+    """Stop the trace where NumPy's operator may put the result into the memory of a temporary operand.
+
+    NumPy does this for a large operand that nothing else refers to, as the product in `a.T * 2.0 - b`, and the
+    result then has the memory order of that operand. The recorder holds a reference to every array, so it never
+    sees this, and it cannot tell a temporary from a variable. It matters only if the orders differ.
+
+    Args:
+        tracer: The recorder of the traced call.
+        ufunc: The ufunc of the operator.
+        lhs: Left operand.
+        rhs: Right operand.
+        result: The result, as computed without this.
+
+    Raises:
+        _TraceAbort: When the result's memory order may be another one.
+    """
+    if result.nbytes < ELIDED_BYTES:
+        return
+    for operand, reused in ((lhs, True), (rhs, ufunc in COMMUTATIVE_OPERATORS)):
+        # A temporary owns its memory, so it is neither an argument nor a view.
+        if (reused and isinstance(operand, TracedArray) and not operand._transposed
+                and tracer.bufs[operand._buf_id].kind == _replay.BUF_SCRATCH
+                and operand._val.shape == result.shape and operand._val.dtype == result.dtype
+                and operand._val.strides != result.strides):
+            raise _TraceAbort("the memory order depends on whether an operand is a temporary")
 
 
 def _new_result(tracer: _Tracer, value: np.ndarray) -> TracedArray:
@@ -1627,6 +1661,10 @@ class TracedArray(RecordedValue):
             return self._val.reshape(*shape)
         src = self._as_view()
         view_val = src._val.reshape(*shape)
+        if view_val.size and not np.may_share_memory(view_val, src._val):
+            # NumPy copies the array in its old shape and returns a view of the copy.
+            copy = src._copy_contiguous()
+            return copy._typed_view(copy._val.reshape(*shape))
         return src._typed_view(view_val)
 
     def swapaxes(self, axis1: int, axis2: int) -> TracedArray:
@@ -1679,7 +1717,10 @@ class TracedArray(RecordedValue):
         Returns:
             A `TracedArray` backed by a `BUF_VIEW` when `view_val` shares memory, else a copy op.
         """
-        shares = view_val is self._val or np.may_share_memory(view_val, self._val)
+        # NumPy finds no shared memory in an array without elements, but a write to an empty slice of a
+        # read-only array still raises.
+        empty_view = view_val.size == 0 and view_val.dtype == self._val.dtype
+        shares = view_val is self._val or empty_view or np.may_share_memory(view_val, self._val)
         if view_val.dtype != self._val.dtype:
             if not shares or np.dtype(view_val.dtype) not in SUPPORTED_DTYPES:
                 raise _TraceAbort("view with changed dtype unsupported")
@@ -1692,9 +1733,9 @@ class TracedArray(RecordedValue):
                 "out": out_buf,
             })
             return TracedArray(out_val, self._tracer, out_buf)
-        base_ptr = self._val.__array_interface__["data"][0] if self._val.size else 0
-        view_ptr = view_val.__array_interface__["data"][0] if view_val.size else 0
-        delta = int(view_ptr) - int(base_ptr)
+        delta = 0
+        if view_val.size:
+            delta = int(view_val.__array_interface__["data"][0]) - int(self._val.__array_interface__["data"][0])
         bid = self._tracer.new_view(self._buf_id, self._val, view_val, delta)
         return TracedArray(view_val, self._tracer, bid, view=True)
 
@@ -1919,6 +1960,7 @@ class TracedArray(RecordedValue):
             out_val = ufunc(_unwrap_plain(lhs), _unwrap_plain(rhs), out=out_ta._val)
         else:
             out_val = ufunc(_unwrap_plain(lhs), _unwrap_plain(rhs))
+            _refuse_if_elided(self._tracer, ufunc, lhs, rhs, out_val)
 
         # Actual operand dtypes (weak scalar resolves against the other array dtype).
         arr_dtype = self._val.dtype

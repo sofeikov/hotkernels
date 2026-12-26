@@ -1322,7 +1322,7 @@ def _lower_bitmasks(
             kind=_replay.BUF_BITMASK,
             typenum=_replay.NPY_BOOL,
             shape=b.shape,
-            strides=(1,),
+            strides=b.strides,
             contiguous=True,
             len_dyn_idx=b.len_dyn_idx,
         ))
@@ -1823,11 +1823,12 @@ _SILENT_UFUNCS: frozenset[Any] = frozenset({
     np.maximum, np.minimum, np.fmax, np.fmin,
 })
 # Ufuncs on real numbers whose result for an element is the correctly rounded or exact one, whichever part of
-# NumPy's loop computes it.
+# NumPy's loop computes it. Not `np.isnan`, `np.isinf`, `np.isfinite` and `np.signbit`: on ARM64 NumPy's loops for
+# them are wrong when the boolean output has gaps, and NumPy itself never calls them so here.
 _EXACT_ELEMENT_UFUNCS: frozenset[Any] = frozenset({
     np.add, np.subtract, np.multiply, np.true_divide, np.sqrt, np.square, np.reciprocal,
-    np.negative, np.positive, np.absolute, np.fabs, np.sign, np.signbit, np.copysign, np.conjugate,
-    np.floor, np.ceil, np.trunc, np.rint, np.isnan, np.isinf, np.isfinite,
+    np.negative, np.positive, np.absolute, np.fabs, np.sign, np.copysign, np.conjugate,
+    np.floor, np.ceil, np.trunc, np.rint,
     np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.not_equal,
     np.logical_and, np.logical_or, np.logical_xor, np.logical_not,
 })
