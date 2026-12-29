@@ -597,37 +597,42 @@ typedef struct {
     float mean_f32;
     bool is_f64;
     bool sq_pass;
+    int parts;
     _Atomic bool any_bad;
 } red_1d_par_ctx;
 
 static void red_1d_par_job(int tid, int n_threads, void *opaque) {
-    (void)n_threads;
     red_1d_par_ctx *c = (red_1d_par_ctx *)opaque;
-    const size_t s = c->starts[tid];
-    const size_t len = c->lens[tid];
-    if (c->is_f64) {
-        const double *x = (const double *)c->x + s;
-        if (c->sq_pass) {
-            c->sums_f64[tid] = pairwise_sq_f64(x, len, c->mean_f64);
-        } else {
-            double total;
-            if (sum_f64(x, &total, len) == HK_KERNEL_DECLINED) {
-                atomic_store_explicit(&c->any_bad, true, memory_order_relaxed);
-                return;
-            }
-            c->sums_f64[tid] = total;
+    for (int part = tid; part < c->parts; part += n_threads) {
+        if (atomic_load_explicit(&c->any_bad, memory_order_relaxed)) {
+            return;
         }
-    } else {
-        const float *x = (const float *)c->x + s;
-        if (c->sq_pass) {
-            c->sums_f32[tid] = pairwise_sq_f32(x, len, c->mean_f32);
-        } else {
-            float total;
-            if (sum_f32(x, &total, len) == HK_KERNEL_DECLINED) {
-                atomic_store_explicit(&c->any_bad, true, memory_order_relaxed);
-                return;
+        const size_t s = c->starts[part];
+        const size_t len = c->lens[part];
+        if (c->is_f64) {
+            const double *x = (const double *)c->x + s;
+            if (c->sq_pass) {
+                c->sums_f64[part] = pairwise_sq_f64(x, len, c->mean_f64);
+            } else {
+                double total;
+                if (sum_f64(x, &total, len) == HK_KERNEL_DECLINED) {
+                    atomic_store_explicit(&c->any_bad, true, memory_order_relaxed);
+                    return;
+                }
+                c->sums_f64[part] = total;
             }
-            c->sums_f32[tid] = total;
+        } else {
+            const float *x = (const float *)c->x + s;
+            if (c->sq_pass) {
+                c->sums_f32[part] = pairwise_sq_f32(x, len, c->mean_f32);
+            } else {
+                float total;
+                if (sum_f32(x, &total, len) == HK_KERNEL_DECLINED) {
+                    atomic_store_explicit(&c->any_bad, true, memory_order_relaxed);
+                    return;
+                }
+                c->sums_f32[part] = total;
+            }
         }
     }
 }
@@ -638,6 +643,7 @@ static bool reduce_1d_parallel_f64(const double *x, size_t mid, size_t denom, hk
     ctx.x = x;
     ctx.is_f64 = true;
     ctx.sq_pass = false;
+    ctx.parts = parts;
     ctx.mean_f64 = 0.0;
     ctx.mean_f32 = 0.0f;
     atomic_init(&ctx.any_bad, false);
@@ -707,6 +713,7 @@ static bool reduce_1d_parallel_f32(const float *x, size_t mid, size_t denom, hk_
     ctx.x = x;
     ctx.is_f64 = false;
     ctx.sq_pass = false;
+    ctx.parts = parts;
     ctx.mean_f64 = 0.0;
     ctx.mean_f32 = 0.0f;
     atomic_init(&ctx.any_bad, false);

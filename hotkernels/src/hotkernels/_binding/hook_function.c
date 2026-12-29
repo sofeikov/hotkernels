@@ -1406,7 +1406,7 @@ static HK_NOINLINE PyObject *try_interp(PyObject *callable, PyObject *const *arg
                     PyArray_DATA(arrays[X]), PyArray_DATA(arrays[XP]), PyArray_DATA(arrays[FP]),
                     PyArray_DATA((PyArrayObject *)result), (size_t)points, (size_t)queries,
                 };
-                hk_pool_dispatch_nogil(nt, interp_par_job, &ctx, NULL);
+                hk_pool_dispatch_auto(nt, interp_par_job, &ctx, NULL);
             } else {
                 interp_f64(PyArray_DATA(arrays[X]), PyArray_DATA(arrays[XP]), PyArray_DATA(arrays[FP]),
                            PyArray_DATA((PyArrayObject *)result), (size_t)points, (size_t)queries);

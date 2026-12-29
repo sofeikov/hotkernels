@@ -36,6 +36,131 @@ RANDOM_PAR_MIN_WORDS = 262_144
 RANDOM_SIZES = (*range(126, 134), *range(255, 264), 511, 1023, 1024, 4099, 33_333)
 # The half word a Generator that starts with one has in its cache.
 CACHED_UINTEGER = 0xDEADBEEF
+# Real-threshold sizes for 1-D reductions / stable sorts (HK_PAR_MIN_* = 262,144)
+# and math ufuncs (HK_PAR_MIN_MATH_* = 16,384 / 32,768).
+REAL_REDUCE_SORT_SIZE = 300_000
+REAL_MATH_SIZE = 100_000
+# Virtual memory and stack limits (KB) that make pthread_create fail on Linux
+# while leaving enough space for the test arrays (issue #682).
+LINUX_STACK_LIMIT_KB = 1_000_000
+LINUX_VMEM_LIMIT_KB = 2_000_000
+# Script run under Linux process/memory limits to verify pthread_create failure handling.
+OS_LIMIT_SCRIPT = f"""
+import numpy as np, hotkernels
+from hotkernels import _pool
+
+rng = np.random.default_rng(0)
+n = {REAL_REDUCE_SORT_SIZE}
+x64 = rng.random(n)
+x32 = x64.astype(np.float32)
+keys_i64 = rng.integers(-10**9, 10**9, size=n, dtype=np.int64)
+sec_f64 = rng.random(n)
+
+want_64 = (np.std(x64), np.var(x64), np.mean(x64), np.sum(x64))
+want_32 = (np.std(x32), np.var(x32), np.mean(x32), np.sum(x32))
+want_argsort = np.argsort(x64, kind="stable")
+want_sort = np.sort(x64, kind="stable")
+want_lex = np.lexsort((sec_f64, keys_i64))
+
+hotkernels.install(threads=4)
+for got, want in zip((np.std(x64), np.var(x64), np.mean(x64), np.sum(x64)), want_64):
+    assert np.asarray(got).tobytes() == np.asarray(want).tobytes(), (got, want)
+for got, want in zip((np.std(x32), np.var(x32), np.mean(x32), np.sum(x32)), want_32):
+    assert np.asarray(got).tobytes() == np.asarray(want).tobytes(), (got, want)
+assert np.argsort(x64, kind="stable").tobytes() == want_argsort.tobytes()
+assert np.sort(x64, kind="stable").tobytes() == want_sort.tobytes()
+assert np.lexsort((sec_f64, keys_i64)).tobytes() == want_lex.tobytes()
+assert _pool.worker_count() < 3, f"expected fewer than 3 workers, got {{_pool.worker_count()}}"
+"""
+# Script run in a fresh process to verify sub-interpreters do not crash parallel hooks (issue #682).
+SUBINTERP_SCRIPT = f"""
+import sys
+import numpy as np
+import hotkernels
+from hotkernels import _binding
+
+rng = np.random.default_rng(42)
+n_math = {REAL_MATH_SIZE}
+n_sort = {REAL_REDUCE_SORT_SIZE}
+x64 = np.linspace(0.01, 2.0, n_math)
+y64 = np.linspace(0.5, 3.0, n_math)
+x32 = x64.astype(np.float32)
+y32 = y64.astype(np.float32)
+s64 = rng.standard_normal(n_sort)
+k_i64 = rng.integers(-10**9, 10**9, size=n_sort, dtype=np.int64)
+edges = np.sort(rng.standard_normal(256))
+needles = rng.standard_normal(n_math)
+xp = np.linspace(-5.0, 5.0, 256)
+fp = np.sin(xp)
+xq = rng.uniform(-6.0, 6.0, n_math)
+fft_in = rng.standard_normal((16, 128)) + 1j * rng.standard_normal((16, 128))
+
+# Baseline with inexact=True, threads=1 before any sub-interpreter exists.
+hotkernels.install(inexact=True, threads=1)
+ref_exp = np.exp(x64)
+ref_pow_s = np.power(x64, 2.3)
+ref_pow_i = np.power(x64, 3)
+ref_pow_a = np.power(x64, y64)
+ref_cos = np.cos(x64)
+ref_atan2 = np.arctan2(x64, y64)
+ref_exp32 = np.exp(x32)
+ref_atan2_32 = np.arctan2(x32, y32)
+ref_as = np.argsort(s64, kind="stable")
+ref_s = np.sort(s64, kind="stable")
+ref_lex = np.lexsort((s64, k_i64))
+ref_uniq = np.unique(k_i64, return_index=True, return_inverse=True, return_counts=True)
+ref_red = (np.std(s64), np.var(s64), np.mean(s64), np.sum(s64))
+ref_fft = np.fft.fft(fft_in, axis=-1)
+ref_ss = np.searchsorted(edges, needles)
+ref_interp = np.interp(xq, xp, fp)
+
+def check_all() -> None:
+    assert np.exp(x64).tobytes() == ref_exp.tobytes()
+    assert np.power(x64, 2.3).tobytes() == ref_pow_s.tobytes()
+    assert np.power(x64, 3).tobytes() == ref_pow_i.tobytes()
+    assert np.power(x64, y64).tobytes() == ref_pow_a.tobytes()
+    assert np.cos(x64).tobytes() == ref_cos.tobytes()
+    assert np.arctan2(x64, y64).tobytes() == ref_atan2.tobytes()
+    assert np.exp(x32).tobytes() == ref_exp32.tobytes()
+    assert np.arctan2(x32, y32).tobytes() == ref_atan2_32.tobytes()
+    assert np.argsort(s64, kind="stable").tobytes() == ref_as.tobytes()
+    assert np.sort(s64, kind="stable").tobytes() == ref_s.tobytes()
+    assert np.lexsort((s64, k_i64)).tobytes() == ref_lex.tobytes()
+    got_uniq = np.unique(k_i64, return_index=True, return_inverse=True, return_counts=True)
+    for g, r in zip(got_uniq, ref_uniq):
+        assert g.tobytes() == r.tobytes()
+    for g, r in zip((np.std(s64), np.var(s64), np.mean(s64), np.sum(s64)), ref_red):
+        assert np.asarray(g).tobytes() == np.asarray(r).tobytes()
+    assert np.fft.fft(fft_in, axis=-1).tobytes() == ref_fft.tobytes()
+    assert np.searchsorted(edges, needles).tobytes() == ref_ss.tobytes()
+    assert np.interp(xq, xp, fp).tobytes() == ref_interp.tobytes()
+
+hotkernels.install(inexact=True, threads=4)
+
+if sys.version_info >= (3, 14):
+    from concurrent.futures import InterpreterPoolExecutor
+    with InterpreterPoolExecutor(2) as ex:
+        assert sum(ex.map(int, ["1", "2", "3"])) == 6
+    check_all()
+else:
+    try:
+        import _interpreters as interps
+    except ImportError:
+        import _xxsubinterpreters as interps
+    interp_id = interps.create()
+    try:
+        # Exercise while a sub-interpreter is open.
+        check_all()
+    finally:
+        interps.destroy(interp_id)
+    # Exercise after the sub-interpreter has been closed.
+    check_all()
+
+# Also exercise the GIL-held branch after a sub-interpreter has existed.
+_binding.set_parallel_threshold({TEST_THRESHOLD})
+assert np.exp(x64[:512]).tobytes() == ref_exp[:512].tobytes()
+check_all()
+"""
 
 
 def _assert_bits_equal(actual: np.ndarray, expected: np.ndarray) -> None:
@@ -49,11 +174,13 @@ def _assert_bits_equal(actual: np.ndarray, expected: np.ndarray) -> None:
 
 @pytest.fixture(autouse=True)
 def _clean_state() -> Iterator[None]:
-    """Restore clean hotkernels, threshold, and fusion state around each test."""
+    """Restore clean hotkernels, threshold, worker limit, and fusion state around each test."""
     hotkernels.uninstall()
     hotkernels.fuse.disable()
     _binding.set_parallel_threshold(0)
+    _pool.set_worker_limit(-1)
     yield
+    _pool.set_worker_limit(-1)
     _binding.set_parallel_threshold(0)
     hotkernels.fuse.disable()
     hotkernels.uninstall()
@@ -557,3 +684,117 @@ def test_api_env_vars_report_and_cli(monkeypatch: pytest.MonkeyPatch, tmp_path) 
     )
     assert "--threads N" in help_proc.stdout or "--threads N" in help_proc.stderr
     del proc
+
+
+@pytest.mark.parametrize("worker_limit", (0, 1, 2))
+@pytest.mark.parametrize("threads", (4, 8))
+def test_worker_pool_fewer_threads_than_requested(worker_limit: int, threads: int) -> None:
+    """Every parallel family stays bit-exact when fewer worker threads start than requested."""
+    rng = np.random.default_rng(123 + worker_limit * 10 + threads)
+    n_real = REAL_REDUCE_SORT_SIZE
+    x64_real = rng.standard_normal(n_real)
+    x32_real = x64_real.astype(np.float32)
+    sort_arrays = [
+        x64_real,
+        rng.integers(-10**9, 10**9, size=n_real, dtype=np.int64),
+        rng.integers(0, 2**63 - 1, size=n_real, dtype=np.uint64),
+        x32_real,
+        rng.integers(-100_000, 100_000, size=n_real, dtype=np.int32),
+        rng.integers(0, 1_000_000, size=n_real, dtype=np.uint32),
+        np.full(n_real, 7, dtype=np.int64),
+    ]
+    x64_nan = x64_real.copy()
+    x64_nan[17] = -0.0
+    x64_nan[100_000] = 0.0
+    x64_nan[200_000] = np.nan
+    x64_nan[250_000] = -np.nan
+    x64_nan[500] = x64_nan[150_000]
+    sort_arrays.append(x64_nan)
+    key_a = rng.integers(0, 100, size=n_real, dtype=np.int64)
+    key_b = rng.standard_normal(n_real)
+    uniq_i64 = rng.integers(0, 500, size=n_real, dtype=np.int64)
+
+    # NumPy baselines for 1-D reductions and stable sorts.
+    ref_red64 = (np.std(x64_real), np.var(x64_real), np.mean(x64_real), np.sum(x64_real))
+    ref_red32 = (np.std(x32_real), np.var(x32_real), np.mean(x32_real), np.sum(x32_real))
+    ref_as = [np.argsort(a, kind="stable") for a in sort_arrays]
+    ref_s = [np.sort(a, kind="stable") for a in sort_arrays]
+    ref_lex = np.lexsort((key_b, key_a))
+    ref_uniq = np.unique(uniq_i64, return_index=True, return_inverse=True, return_counts=True)
+
+    # Single-threaded hotkernels baselines for the remaining parallel families.
+    x_math = rng.uniform(0.1, 2.5, 4096)
+    m2d = rng.standard_normal((128, 64))
+    fft_in = rng.standard_normal((16, 128)) + 1j * rng.standard_normal((16, 128))
+    edges = np.sort(rng.standard_normal(256))
+    needles = rng.standard_normal(2049)
+    xp = np.linspace(-5.0, 5.0, 256)
+    fp = np.sin(xp)
+    xq = rng.uniform(-6.0, 6.0, 2049)
+
+    _binding.set_parallel_threshold(TEST_THRESHOLD)
+    hotkernels.install(inexact=True, threads=1)
+    ref_exp = np.exp(x_math)
+    ref_pow = np.power(x_math, 2.3)
+    ref_std2d = np.std(m2d, axis=0)
+    ref_fft = np.fft.fft(fft_in, axis=-1)
+    ref_ss = np.searchsorted(edges, needles)
+    ref_interp = np.interp(xq, xp, fp)
+    ref_rng = np.random.default_rng(77).random(4096)
+    ref_red_small = (np.std(x64_real[:4096]), np.var(x64_real[:4096]), np.mean(x32_real[:4096]))
+
+    # Cap pool workers and run at real thresholds first, then at TEST_THRESHOLD.
+    _pool.set_worker_limit(worker_limit)
+    _binding.set_parallel_threshold(0)
+    hotkernels.install(inexact=True, threads=threads)
+
+    for got, ref in zip((np.std(x64_real), np.var(x64_real), np.mean(x64_real), np.sum(x64_real)), ref_red64):
+        _assert_bits_equal(got, ref)
+    for got, ref in zip((np.std(x32_real), np.var(x32_real), np.mean(x32_real), np.sum(x32_real)), ref_red32):
+        _assert_bits_equal(got, ref)
+    for a, r_as, r_s in zip(sort_arrays, ref_as, ref_s):
+        _assert_bits_equal(np.argsort(a, kind="stable"), r_as)
+        _assert_bits_equal(np.sort(a, kind="stable"), r_s)
+        copy = a.copy()
+        copy.sort(kind="stable")
+        _assert_bits_equal(copy, r_s)
+    _assert_bits_equal(np.lexsort((key_b, key_a)), ref_lex)
+    got_uniq = np.unique(uniq_i64, return_index=True, return_inverse=True, return_counts=True)
+    for g, r in zip(got_uniq, ref_uniq):
+        _assert_bits_equal(g, r)
+
+    _binding.set_parallel_threshold(TEST_THRESHOLD)
+    _assert_bits_equal(np.exp(x_math), ref_exp)
+    _assert_bits_equal(np.power(x_math, 2.3), ref_pow)
+    _assert_bits_equal(np.std(m2d, axis=0), ref_std2d)
+    _assert_bits_equal(np.fft.fft(fft_in, axis=-1), ref_fft)
+    _assert_bits_equal(np.searchsorted(edges, needles), ref_ss)
+    _assert_bits_equal(np.interp(xq, xp, fp), ref_interp)
+    _assert_bits_equal(np.random.default_rng(77).random(4096), ref_rng)
+    for got, ref in zip((np.std(x64_real[:4096]), np.var(x64_real[:4096]), np.mean(x32_real[:4096])),
+                        ref_red_small):
+        _assert_bits_equal(got, ref)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ulimit -s / -v pthread_create failure repro")
+def test_worker_pool_os_thread_limit_linux() -> None:
+    """1-D reductions and stable sorts stay exact when OS limits prevent starting workers."""
+    env = os.environ.copy()
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    cmd = [
+        "bash",
+        "-c",
+        f"ulimit -s {LINUX_STACK_LIMIT_KB}; ulimit -v {LINUX_VMEM_LIMIT_KB}; "
+        f'exec "$1" -c "$2"',
+        "bash",
+        sys.executable,
+        OS_LIMIT_SCRIPT,
+    ]
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_subinterpreter_does_not_crash_parallel_hooks() -> None:
+    """Parallel ufuncs and sorts stay safe after a sub-interpreter has been created."""
+    proc = subprocess.run([sys.executable, "-c", SUBINTERP_SCRIPT], capture_output=True, text=True)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

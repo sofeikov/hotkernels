@@ -35,6 +35,7 @@ typedef struct {
     pthread_cond_t work_cv;
     pthread_cond_t done_cv;
     int n_workers;
+    int worker_limit;
     pthread_t workers[HK_POOL_MAX_THREADS];
     hk_pool_job_fn job_fn;
     void *job_ctx;
@@ -55,6 +56,7 @@ static hk_thread_pool g_hk_pool = {
     .work_cv = PTHREAD_COND_INITIALIZER,
     .done_cv = PTHREAD_COND_INITIALIZER,
     .n_workers = 0,
+    .worker_limit = -1,
 };
 
 static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
@@ -75,6 +77,7 @@ static void pool_atfork_child(void) {
     pthread_cond_init(&g_hk_pool.work_cv, NULL);
     pthread_cond_init(&g_hk_pool.done_cv, NULL);
     g_hk_pool.n_workers = 0;
+    g_hk_pool.worker_limit = -1;
     g_hk_pool.job_fn = NULL;
     g_hk_pool.job_ctx = NULL;
     atomic_store_explicit(&g_hk_pool.gen_and_threads, 0, memory_order_relaxed);
@@ -159,6 +162,9 @@ static void pool_ensure_workers_locked(int needed_workers) {
     if (needed_workers > HK_POOL_MAX_THREADS - 1) {
         needed_workers = HK_POOL_MAX_THREADS - 1;
     }
+    if (g_hk_pool.worker_limit >= 0 && needed_workers > g_hk_pool.worker_limit) {
+        needed_workers = g_hk_pool.worker_limit;
+    }
     while (g_hk_pool.n_workers < needed_workers) {
         const int tid = g_hk_pool.n_workers + 1;
         g_hk_pool.slots[tid].thread_id = tid;
@@ -180,6 +186,7 @@ static void hk_pool_shutdown(void) {
             pthread_join(g_hk_pool.workers[i], NULL);
         }
         g_hk_pool.n_workers = 0;
+        g_hk_pool.worker_limit = -1;
         atomic_store_explicit(&g_hk_pool.shutting_down, 0, memory_order_relaxed);
         atomic_store_explicit(&g_hk_pool.gen_and_threads, 0, memory_order_relaxed);
     }
@@ -202,8 +209,12 @@ static int pool_run_and_unlock(int n_threads, hk_pool_job_fn fn, void *ctx, unsi
     }
     if (n_threads > 1) {
         pool_ensure_workers_locked(n_threads - 1);
-        if (n_threads > g_hk_pool.n_workers + 1) {
-            n_threads = g_hk_pool.n_workers + 1;
+        int avail = g_hk_pool.n_workers;
+        if (g_hk_pool.worker_limit >= 0 && avail > g_hk_pool.worker_limit) {
+            avail = g_hk_pool.worker_limit;
+        }
+        if (n_threads > avail + 1) {
+            n_threads = avail + 1;
         }
     }
     if (n_threads <= 1) {
@@ -285,6 +296,25 @@ static PyObject *pool_worker_count(PyObject *module, PyObject *Py_UNUSED(ignored
     return PyLong_FromLong(n);
 }
 
+static PyObject *pool_set_worker_limit(PyObject *module, PyObject *arg) {
+    (void)module;
+    if (!PyLong_CheckExact(arg)) {
+        PyErr_SetString(PyExc_TypeError, "set_worker_limit(limit) takes an int");
+        return NULL;
+    }
+    int overflow = 0;
+    const long limit = PyLong_AsLongAndOverflow(arg, &overflow);
+    if (overflow != 0 || limit < -1 || limit >= HK_POOL_MAX_THREADS) {
+        PyErr_Format(PyExc_ValueError, "set_worker_limit(limit): limit must be -1 or in [0, %d)",
+                     HK_POOL_MAX_THREADS);
+        return NULL;
+    }
+    pthread_mutex_lock(&g_hk_pool.dispatch_lock);
+    g_hk_pool.worker_limit = (int)limit;
+    pthread_mutex_unlock(&g_hk_pool.dispatch_lock);
+    Py_RETURN_NONE;
+}
+
 #else /* _WIN32 */
 
 static _Atomic int g_win_error = 0;
@@ -314,6 +344,22 @@ static PyObject *pool_worker_count(PyObject *module, PyObject *Py_UNUSED(ignored
     return PyLong_FromLong(0);
 }
 
+static PyObject *pool_set_worker_limit(PyObject *module, PyObject *arg) {
+    (void)module;
+    if (!PyLong_CheckExact(arg)) {
+        PyErr_SetString(PyExc_TypeError, "set_worker_limit(limit) takes an int");
+        return NULL;
+    }
+    int overflow = 0;
+    const long limit = PyLong_AsLongAndOverflow(arg, &overflow);
+    if (overflow != 0 || limit < -1 || limit >= HK_POOL_MAX_THREADS) {
+        PyErr_Format(PyExc_ValueError, "set_worker_limit(limit): limit must be -1 or in [0, %d)",
+                     HK_POOL_MAX_THREADS);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 #endif /* _WIN32 */
 
 static const hk_pool_api g_hk_pool_api = {
@@ -326,6 +372,7 @@ static const hk_pool_api g_hk_pool_api = {
 
 static PyMethodDef pool_methods[] = {
     {"worker_count", pool_worker_count, METH_NOARGS, "Return the number of spawned background worker threads."},
+    {"set_worker_limit", pool_set_worker_limit, METH_O, "Cap active pool workers (-1 = no limit, 0..MAX_THREADS-1)."},
     {NULL, NULL, 0, NULL},
 };
 
