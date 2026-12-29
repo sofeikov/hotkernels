@@ -579,11 +579,129 @@ def from_rle(values: np.ndarray, run_ends: np.ndarray, *,
     return wrap_compressed(payload, "from_rle", strict=strict, exposed=exposed)
 
 
+# Sentinel distinguishing a missing attribute from an attribute explicitly set to None.
+_MISSING = object()
+# NumPy `ndarray`'s default `__array_priority__`; foreign types with a higher priority take left binary operators.
+_ARRAY_PRIORITY = 0.0
+# Built-in operand types that never override NumPy binary operators via `__array_ufunc__` or `__array_priority__`.
+_PLAIN_OPERAND_TYPES = (np.ndarray, int, float, bool, complex)
+# Log and trigger label when iterating a pending 1-D lenient lazy array to yield NumPy scalars.
+_ITER_1D = "Iteration over a 1-D array"
+# Bits per byte in Arrow boolean bit buffers.
+_ARROW_BITS_PER_BYTE = 8
+# Maximum dictionary palette sizes for `uint8` and `uint16` compressed dictionary codes.
+_ARROW_U8_MAX = 256
+_ARROW_U16_MAX = 65_536
+
+
 def _readonly_view(arr: np.ndarray) -> np.ndarray:
     """Return a zero-copy read-only NumPy view (`WRITEABLE = False`) of `arr`."""
     view = arr.view()
     view.flags.writeable = False
     return view
+
+
+def _arrow_to_numpy(arrow_array: Any) -> np.ndarray:
+    """Convert an Arrow array or duck-typed equivalent to a read-only NumPy `ndarray`.
+
+    Args:
+        arrow_array: A `pyarrow.Array`, duck-typed Arrow object with `to_numpy`,
+            or array-like fallback.
+
+    Returns:
+        A read-only NumPy `ndarray` preserving nulls (e.g. `None` for nullable
+        booleans, `NaN` for nullable floats).
+    """
+    if not hasattr(arrow_array, "to_numpy"):
+        return _readonly_view(np.asarray(arrow_array))
+    try:
+        arr = arrow_array.to_numpy(zero_copy_only=False)
+    except TypeError:
+        arr = arrow_array.to_numpy()
+    return _readonly_view(np.asarray(arr))
+
+
+def _arrow_bool_to_bitmask(arrow_array: Any) -> compressed.Bitmask | None:
+    """Convert a non-null Arrow boolean array (including sliced offsets) to a `Bitmask`.
+
+    Args:
+        arrow_array: A `pyarrow.BooleanArray` or duck-typed object exposing
+            `buffers()`, `__len__`, and optional `offset` / `null_count`.
+
+    Returns:
+        A packed read-only `Bitmask` with trailing bits cleared, or None when
+        the array has nulls or lacks a readable value buffer so the caller
+        falls back to `_arrow_to_numpy`.
+    """
+    if int(getattr(arrow_array, "null_count", 0)) > 0:
+        return None
+    bufs = arrow_array.buffers()
+    if len(bufs) < 2 or bufs[1] is None:
+        return None
+    n = len(arrow_array)
+    if n == 0:
+        empty = np.empty(0, dtype=np.uint64)
+        empty.flags.writeable = False
+        return compressed.Bitmask(empty, (0,), 0, clean=True)
+    offset = int(getattr(arrow_array, "offset", 0))
+    raw = np.frombuffer(bufs[1], dtype=np.uint8)
+    nwords = compressed.word_count(n)
+    nbytes_needed = (n + _ARROW_BITS_PER_BYTE - 1) // _ARROW_BITS_PER_BYTE
+    byte_offset = offset // _ARROW_BITS_PER_BYTE
+    bit_shift = offset % _ARROW_BITS_PER_BYTE
+    padded = np.zeros(nwords * _ARROW_BITS_PER_BYTE, dtype=np.uint8)
+    if bit_shift == 0:
+        chunk = raw[byte_offset : byte_offset + nbytes_needed]
+        copy_len = min(chunk.size, nbytes_needed)
+        padded[:copy_len] = chunk[:copy_len]
+    else:
+        end_byte = (offset + n + _ARROW_BITS_PER_BYTE - 1) // _ARROW_BITS_PER_BYTE
+        src = raw[byte_offset:end_byte]
+        lo_len = min(nbytes_needed, src.size)
+        lo = src[:lo_len] >> np.uint8(bit_shift)
+        if src.size > 1:
+            hi_len = min(lo_len, src.size - 1)
+            lo[:hi_len] |= src[1 : 1 + hi_len] << np.uint8(_ARROW_BITS_PER_BYTE - bit_shift)
+        padded[:lo_len] = lo
+    words = padded.view(np.uint64)
+    compressed._zero_tail(words, n)
+    words.flags.writeable = False
+    return compressed.Bitmask(words, (n,), n, clean=True)
+
+
+def _arrow_rle_slice(values: np.ndarray, run_ends: np.ndarray, offset: int,
+                     length: int) -> tuple[np.ndarray, np.ndarray]:
+    """Slice Arrow Run-End Encoded `values` and `run_ends` to `[offset : offset + length]`.
+
+    Arrow REE slices keep the un-sliced child `values` and `run_ends` buffers
+    and record the logical window in the parent array's `offset` and length.
+
+    Args:
+        values: 1-D read-only NumPy view of run values.
+        run_ends: 1-D read-only NumPy view of strictly increasing cumulative run ends.
+        offset: Non-negative logical start index.
+        length: Non-negative logical slice length.
+
+    Returns:
+        `(sliced_values, sliced_run_ends)` as read-only C-contiguous arrays
+        whose last run end equals `length` (or empty arrays when `length == 0`).
+    """
+    if run_ends.dtype not in (np.dtype(np.int32), np.dtype(np.int64)) or not run_ends.flags.c_contiguous:
+        run_ends = _readonly_view(np.ascontiguousarray(run_ends, dtype=np.int64))
+    if not values.flags.c_contiguous:
+        values = _readonly_view(np.ascontiguousarray(values))
+    if length == 0:
+        return _readonly_view(values[:0]), _readonly_view(run_ends[:0])
+    if offset == 0 and run_ends.size > 0 and int(run_ends[-1]) == length:
+        return values, run_ends
+    stop = offset + length
+    first = int(np.searchsorted(run_ends, offset, side="right"))
+    last = int(np.searchsorted(run_ends, stop - 1, side="right"))
+    sliced_values = _readonly_view(np.ascontiguousarray(values[first : last + 1]))
+    sliced_ends = np.ascontiguousarray(run_ends[first : last + 1], dtype=np.int64) - np.int64(offset)
+    sliced_ends[-1] = length
+    sliced_ends.flags.writeable = False
+    return sliced_values, sliced_ends
 
 
 def from_arrow(arrow_array: Any, *, strict: bool = False) -> "LazyArray":
@@ -592,35 +710,63 @@ def from_arrow(arrow_array: Any, *, strict: bool = False) -> "LazyArray":
     Supports both real `pyarrow` arrays (without importing `pyarrow` eagerly)
     and duck-typed Arrow-compatible objects exposing `indices`/`dictionary`,
     `run_ends`/`values`, or `to_numpy`. External buffers are marked read-only
-    and `exposed=True`.
+    and `exposed=True`. Arrays with nulls or unsupported layouts fall back to
+    dense conversion via `to_numpy(zero_copy_only=False)`.
+
+    Args:
+        arrow_array: Arrow array or duck-typed equivalent to ingest.
+        strict: Whether the returned `LazyArray` refuses escaping reads without `gather()`.
+
+    Returns:
+        A settled compressed or dense `LazyArray` with read-only exposed buffers.
     """
     if hasattr(arrow_array, "indices") and hasattr(arrow_array, "dictionary"):
-        codes = _readonly_view(np.asarray(arrow_array.indices.to_numpy(zero_copy_only=True)))
-        if codes.dtype not in (np.dtype(np.uint8), np.dtype(np.uint16)):
-            codes = codes.astype(np.uint8 if arrow_array.dictionary.length <= 256 else np.uint16, copy=True)
-            codes.flags.writeable = False
-        palette = _readonly_view(np.asarray(arrow_array.dictionary.to_numpy(zero_copy_only=True)))
-        return from_dictionary(codes, palette, strict=strict, exposed=True)
+        has_nulls = (
+            int(getattr(arrow_array, "null_count", 0)) > 0
+            or int(getattr(arrow_array.indices, "null_count", 0)) > 0
+            or int(getattr(arrow_array.dictionary, "null_count", 0)) > 0
+        )
+        if not has_nulls:
+            try:
+                codes = _readonly_view(np.asarray(arrow_array.indices.to_numpy(zero_copy_only=True)))
+                palette = _readonly_view(np.asarray(arrow_array.dictionary.to_numpy(zero_copy_only=True)))
+            except Exception:
+                codes = palette = None
+            if (codes is not None and palette is not None
+                    and palette.ndim == 1 and palette.size <= _ARROW_U16_MAX
+                    and (codes.size == 0 or int(codes.min()) >= 0)):
+                if not palette.flags.c_contiguous:
+                    palette = _readonly_view(np.ascontiguousarray(palette))
+                if codes.dtype not in (np.dtype(np.uint8), np.dtype(np.uint16)) or not codes.flags.c_contiguous:
+                    code_dtype = np.uint8 if palette.size <= _ARROW_U8_MAX else np.uint16
+                    codes = np.ascontiguousarray(codes.astype(code_dtype, copy=True))
+                    codes.flags.writeable = False
+                return from_dictionary(codes, palette, strict=strict, exposed=True)
+        return wrap(_arrow_to_numpy(arrow_array), "from_arrow", strict=strict, owned=False)
     if hasattr(arrow_array, "run_ends") and hasattr(arrow_array, "values"):
-        run_ends = _readonly_view(np.asarray(arrow_array.run_ends.to_numpy(zero_copy_only=True)))
-        values = _readonly_view(np.asarray(arrow_array.values.to_numpy(zero_copy_only=True)))
-        return from_rle(values, run_ends, strict=strict, exposed=True)
+        has_nulls = (
+            int(getattr(arrow_array, "null_count", 0)) > 0
+            or int(getattr(arrow_array.run_ends, "null_count", 0)) > 0
+            or int(getattr(arrow_array.values, "null_count", 0)) > 0
+        )
+        if not has_nulls:
+            try:
+                run_ends = _readonly_view(np.asarray(arrow_array.run_ends.to_numpy(zero_copy_only=True)))
+                values = _readonly_view(np.asarray(arrow_array.values.to_numpy(zero_copy_only=True)))
+            except Exception:
+                run_ends = values = None
+            if run_ends is not None and values is not None and run_ends.ndim == 1 and values.ndim == 1:
+                offset = int(getattr(arrow_array, "offset", 0))
+                length = (len(arrow_array) if hasattr(arrow_array, "__len__")
+                          else (int(run_ends[-1]) if run_ends.size else 0))
+                sliced_values, sliced_ends = _arrow_rle_slice(values, run_ends, offset, length)
+                return from_rle(sliced_values, sliced_ends, shape=(length,), strict=strict, exposed=True)
+        return wrap(_arrow_to_numpy(arrow_array), "from_arrow", strict=strict, owned=False)
     if hasattr(arrow_array, "buffers") and str(getattr(arrow_array, "type", "")) == "bool":
-        bufs = arrow_array.buffers()
-        if len(bufs) >= 2 and bufs[1] is not None:
-            raw = np.frombuffer(bufs[1], dtype=np.uint8)
-            n = len(arrow_array)
-            nwords = compressed.word_count(n)
-            padded = np.zeros(nwords * 8, dtype=np.uint8)
-            copy_len = min(raw.size, padded.size)
-            padded[:copy_len] = raw[:copy_len]
-            words = padded.view(np.uint64)
-            compressed._zero_tail(words, n)
-            words.flags.writeable = False
-            return wrap_compressed(compressed.Bitmask(words, (n,), n, clean=True), "from_arrow",
-                                   strict=strict, exposed=True)
-    dense = _readonly_view(np.asarray(arrow_array.to_numpy() if hasattr(arrow_array, "to_numpy") else arrow_array))
-    return wrap(dense, "from_arrow", strict=strict, owned=False)
+        bitmask = _arrow_bool_to_bitmask(arrow_array)
+        if bitmask is not None:
+            return wrap_compressed(bitmask, "from_arrow", strict=strict, exposed=True)
+    return wrap(_arrow_to_numpy(arrow_array), "from_arrow", strict=strict, owned=False)
 
 
 # Byte widths of float dtypes that can be viewed as unsigned integer bit patterns.
@@ -1887,6 +2033,157 @@ def _as_array(value: Any, dtype: Any = None, copy: bool | None = None) -> np.nda
     return np.array(value, dtype=dtype, copy=True) if copy else np.asarray(value, dtype=dtype)
 
 
+def _has_foreign_ufunc(obj: Any) -> bool:
+    """Say whether `obj` defines a custom `__array_ufunc__` other than `ndarray` or `LazyArray`.
+
+    Args:
+        obj: Any operand passed to a binary operator or ufunc.
+
+    Returns:
+        True for foreign NEP-13 types such as Astropy `Quantity` or pandas
+        `Series` that override `__array_ufunc__` with a callable of their own.
+    """
+    kind = type(obj)
+    if kind is LazyArray or kind in _PLAIN_OPERAND_TYPES or isinstance(obj, np.generic):
+        return False
+    hook = getattr(kind, "__array_ufunc__", _MISSING)
+    return (hook is not _MISSING and hook is not None
+            and hook is not np.ndarray.__array_ufunc__
+            and hook is not LazyArray.__array_ufunc__)
+
+
+# Python binary operator for every ufunc bound in `LazyArray`'s binary dunder methods,
+# used when handing off a binary operation to a foreign array-like operand (Bug 5).
+_BINARY_OPERATORS = {**NUMBER_OPERATORS, np.matmul: operator.matmul}
+
+
+def _is_foreign_operand(other: Any) -> bool:
+    """Say whether `other` is a foreign array-like type that expects NumPy to defer.
+
+    Follows NumPy's NEP-13 (`__array_ufunc__`) and `__array_priority__` rules
+    so foreign types (Astropy `Unit`/`Quantity`, SciPy sparse arrays/matrices
+    and `LinearOperator`, pandas `Series`/`DataFrame`, masked arrays, `matrix`)
+    receive a materialized `ndarray` via their own operator instead of falling
+    into an object array or error.
+
+    Args:
+        other: The peer operand of a binary operator.
+
+    Returns:
+        True when `other` sets `__array_ufunc__` to `None` or a custom callable,
+        or defines `__array_priority__ > 0.0`.
+    """
+    kind = type(other)
+    if kind is LazyArray or kind in _PLAIN_OPERAND_TYPES or isinstance(other, np.generic):
+        return False
+    hook = getattr(kind, "__array_ufunc__", _MISSING)
+    if hook is None:
+        return True
+    if hook is not _MISSING and hook is not np.ndarray.__array_ufunc__ and hook is not LazyArray.__array_ufunc__:
+        return True
+    priority = getattr(other, "__array_priority__", None)
+    if priority is not None:
+        try:
+            if priority > _ARRAY_PRIORITY:
+                return True
+        except TypeError:
+            pass
+    return False
+
+
+def _foreign_binary(op: Callable[[Any, Any], Any], call: str, lazy: "LazyArray", other: Any,
+                    reflected: bool) -> Any:
+    """Materialize `lazy` and evaluate a binary operator with a foreign operand as NumPy would.
+
+    Materializing to a plain `ndarray` ensures both protocols work: objects that
+    convert via `__array__` (Astropy `Unit`, SciPy `LinearOperator`, `csr_array.__rmul__`)
+    and objects that require `isinstance(other, np.ndarray)` (SciPy `csr_array.__add__`,
+    comparisons) behave identically to plain NumPy.
+
+    Args:
+        op: Python binary operator callable (e.g. `operator.mul`, `operator.matmul`, `divmod`).
+        call: Human-readable call name for logging and error messages.
+        lazy: The `LazyArray` operand.
+        other: The foreign operand.
+        reflected: True when `other` is on the left (`other <op> lazy`).
+
+    Returns:
+        The foreign library's result directly, without wrapping it in `LazyArray`.
+
+    Raises:
+        NotGathered: When `lazy` is strict.
+    """
+    _hand_out(call, lazy._node.strict, True, [lazy._node],
+              f"{call} hands a lazy array to another library's operator: call .gather() on it first")
+    lazy._expose()
+    val = compressed.materialize_node(lazy._node, expose=True)
+    return op(other, val) if reflected else op(val, other)
+
+
+def _foreign_ufunc(ufunc: np.ufunc, method: str, inputs: tuple, out: tuple | None, kwargs: dict) -> Any:
+    """Materialize lazy operands and hand a ufunc call to a foreign `__array_ufunc__` operand.
+
+    When a foreign NEP-13 operand such as Astropy `Quantity` meets a `LazyArray`
+    in a ufunc, its own `__array_ufunc__` returns `NotImplemented` because
+    `ndarray.__array_ufunc__` defers to `LazyArray`. Materializing the lazy
+    operands to plain `ndarray`s and re-invoking the ufunc lets the foreign type
+    produce its own result (for example, a `Quantity` with its unit intact).
+
+    Args:
+        ufunc: The NumPy ufunc.
+        method: The ufunc method name (`"__call__"`, `"reduce"`, etc.).
+        inputs: Positional inputs to the ufunc, including at least one foreign operand.
+        out: Optional `out=` tuple passed to `__array_ufunc__`.
+        kwargs: Remaining keyword arguments for the ufunc call.
+
+    Returns:
+        The foreign library's result directly (or `out[0]` when a single lazy
+        `out` buffer was written in place and returned).
+
+    Raises:
+        NotGathered: When any lazy operand is strict.
+    """
+    call = f"np.{ufunc.__name__}" if method == "__call__" else f"np.{ufunc.__name__}.{method}"
+    lazies = _lazies_in((inputs, out, kwargs))
+    _hand_out(call, _strict(inputs, out, kwargs), True, [lazy._node for lazy in lazies],
+              f"{call} hands a lazy array to another library's ufunc: call .gather() on it first")
+    for lazy in lazies:
+        lazy._expose()
+    val_inputs = _valued(inputs)
+    val_kwargs = _valued(kwargs)
+    val_out = None
+    if out is not None:
+        val_out = _valued(out)
+        val_kwargs["out"] = val_out
+    result = getattr(ufunc, method)(*val_inputs, **val_kwargs)
+    if out is not None and len(out) == 1 and isinstance(out[0], LazyArray) and result is val_out[0]:
+        return out[0]
+    return result
+
+
+def _foreign_array_function(func: Callable[..., Any], args: tuple, kwargs: dict) -> Any:
+    """Materialize lazy operands and hand a NumPy function call to a foreign `__array_function__` type.
+
+    Args:
+        func: The public NumPy function dispatched via `__array_function__`.
+        args: Positional arguments as written.
+        kwargs: Keyword arguments as written.
+
+    Returns:
+        The foreign library's result directly, without wrapping it in `LazyArray`.
+
+    Raises:
+        NotGathered: When any lazy operand is strict.
+    """
+    call = f"np.{func.__name__}"
+    lazies = _lazies_in((args, kwargs))
+    _hand_out(call, _strict(args, kwargs), True, [lazy._node for lazy in lazies],
+              f"{call} hands a lazy array to another library's function: call .gather() on it first")
+    for lazy in lazies:
+        lazy._expose()
+    return func(*_valued(args), **_valued(kwargs))
+
+
 def _binary(ufunc: np.ufunc, reflected: bool = False, written: Callable[..., Any] | None = None) -> Callable[..., Any]:
     """Build the method for a binary operator.
 
@@ -1908,9 +2205,12 @@ def _binary(ufunc: np.ufunc, reflected: bool = False, written: Callable[..., Any
     operation, ruled_as = (ufunc, None) if written is None else (written, ufunc)
     # None where the ufunc stands for no operator of Python's: `@`.
     on_numbers = NUMBER_OPERATORS.get(ufunc)
+    foreign_op = _BINARY_OPERATORS.get(ufunc)
 
     def apply(self, other):
         """Defer the operator's call on the two operands, in the order written."""
+        if foreign_op is not None and _is_foreign_operand(other):
+            return _foreign_binary(foreign_op, call, self, other, reflected)
         args = (other, self) if reflected else (self, other)
         if on_numbers is not None and _number_operands(self, other):
             if reflected and type(other) is complex and self.dtype == PYTHON_FLOAT and not _strict(self):
@@ -2834,6 +3134,8 @@ def _divmod(reflected: bool = False) -> Callable[..., Any]:
     """
     def apply(self, other):
         """Make `divmod` on the two operands at once, in the order written."""
+        if _is_foreign_operand(other):
+            return _foreign_binary(divmod, DIVMOD_CALL, self, other, reflected)
         args = (other, self) if reflected else (self, other)
         return _at_once(divmod, DIVMOD_CALL, args, {})
     return apply
@@ -3213,19 +3515,32 @@ class LazyArray:
         """
         return None
 
-    def __iter__(self) -> Iterator["LazyArray"]:
-        """Iterate over the first dimension. No value is needed: each item is a lazy view.
+    def __iter__(self) -> Iterator[Any]:
+        """Iterate over the first dimension.
+
+        For a 1-D non-strict array, computes the array once if pending and
+        yields NumPy scalar elements (matching `ndarray.__iter__`), so
+        hash-based consumers such as `set(x)` and pandas `.isin(x)` receive
+        hashable scalars instead of unhashable 0-D `LazyArray` handles. For
+        multi-dimensional arrays and strict arrays, yields lazy views/elements
+        `self[0]`, `self[1]`, ... without computing values.
 
         Returns:
-            An iterator of `self[0]`, `self[1]`, ..., each deferred. Over one
-            dimension of an array that has its values, each is an element
-            that has its value, as `_element` says.
+            An iterator of NumPy scalars for 1-D non-strict arrays, or an
+            iterator of `LazyArray` slices/elements otherwise.
 
         Raises:
             TypeError: For an array without dimensions, as NumPy raises.
         """
-        if not self._node.shape:
+        node = self._node
+        if not node.shape:
             raise TypeError("iteration over a 0-d array")
+        if len(node.shape) == 1 and not node.strict:
+            self._settled_shape()
+            if node.pending or node.failure is not None:
+                _hand_out(_ITER_1D, False, False, [node],
+                          f"{_ITER_1D} needs the values of a lazy array: call .gather() first")
+            return iter(compressed.materialize_value(node.value))
         return (self[position] for position in range(self._settled_shape()[0]))
 
     def __format__(self, spec: str) -> str:
@@ -3359,8 +3674,14 @@ class LazyArray:
 
         Returns:
             A pending lazy array for a call that is deferred; the output for
-            a call that writes; otherwise the result made at once.
+            a call that writes; the foreign library's result when another
+            operand defines a custom `__array_ufunc__`; otherwise the result
+            made at once.
         """
+        if any(_has_foreign_ufunc(arg) for arg in inputs) or (
+            out is not None and any(_has_foreign_ufunc(arg) for arg in out)
+        ):
+            return _foreign_ufunc(ufunc, method, inputs, out, kwargs)
         if method == "__call__" and out is None:
             deferred = _try_defer(ufunc, ufunc.__name__, inputs, kwargs, None, sys._getframe(1))
             return deferred if deferred is not None else _at_once(ufunc, f"np.{ufunc.__name__}", inputs, kwargs)
@@ -3389,8 +3710,16 @@ class LazyArray:
 
         Returns:
             An answer from the shape alone; a pending lazy array; the output
-            of a call that writes; or the result made at once.
+            of a call that writes; the foreign library's result when another
+            operand type defines a custom `__array_function__`; or the result
+            made at once.
         """
+        if any(
+            t not in (np.ndarray, LazyArray)
+            and getattr(t, "__array_function__", None) not in (None, np.ndarray.__array_function__)
+            for t in types
+        ):
+            return _foreign_array_function(func, args, kwargs)
         # The output the call names, by keyword or by position: `np.sum(x, 0, None, y)` writes into `y`.
         place = _out_place(func)
         target = _named_out(place, args, kwargs)
