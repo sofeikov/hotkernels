@@ -229,6 +229,8 @@ static PyObject *out_names;          /* ("out",): the keyword names of a call th
 static PyObject *out_places;         /* `array._out_places`: where each callable takes `out` by position, or None */
 static PyObject *bare_input;         /* `array._BARE_INPUT`: sentinel node name for bare ndarray arguments */
 static PyObject *snapshot_node_fn;   /* `array._snapshot_node`: copies mutable bare-input / Broadcast nodes */
+static PyObject *is_read_only_fn;    /* `array._is_read_only`: checks whether a non-dense leaf node is read-only */
+static PyObject *broadcast_to_fn;    /* `np.broadcast_to`: marks read-only broadcast steps in `_steps` */
 /* `dtype.kind` of the element types the layer defers, from `rules.DEFERRED_KINDS`, ended by a zero. */
 #define MOST_KINDS 16
 static char deferred_kinds[MOST_KINDS];
@@ -956,6 +958,30 @@ node_of(PyObject *lazy)
         }
     }
     return PyObject_GetAttr(lazy, s_node);
+}
+
+/* Passive check for whether a `LazyArray` currently stands for a non-dense node without calling `node_of`
+ * (which would promote a bare `ndarray` from `at_once_below` into a `_Cell`). */
+static int
+is_lazy_non_dense(PyObject *lazy)
+{
+    PyObject *held = SLOT(lazy, lazy_at[L_HELD]);
+    if (held == NULL || Py_TYPE(held) != Cell) {
+        return 0;
+    }
+    PyObject *node = SLOT(held, cell_at[C_NODE]);
+    if (node != NULL && Py_TYPE(node) == Node && !is_dense_rep(node)) {
+        return 1;
+    }
+    PyObject *seen = SLOT(lazy, lazy_at[L_SEEN]);
+    if (seen != NULL && PyTuple_CheckExact(seen) && PyTuple_GET_SIZE(seen) == 2
+        && PyTuple_GET_ITEM(seen, 0) == node) {
+        PyObject *view_node = PyTuple_GET_ITEM(seen, 1);
+        if (view_node != NULL && Py_TYPE(view_node) == Node && !is_dense_rep(view_node)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Whether a value is one a lazy array can hold: an array or a NumPy scalar, or anything else with a `dtype`. */
@@ -3106,16 +3132,25 @@ try_defer_args(PyObject *operation, PyObject *name, PyObject *const *items, Py_s
     }
     PyObject *shape = PyTuple_GET_ITEM(signature, 0), *dtype = PyTuple_GET_ITEM(signature, 1);
     PyObject *kind = PyTuple_GET_ITEM(signature, 2), *spec = PyTuple_GET_ITEM(signature, 3);
+    int is_view = (kind == view_kind) ? 1 : (kind == elementwise_kind ? 0 : PyObject_RichCompareBool(kind, view_kind, Py_EQ));
+    if (is_view < 0) {
+        Py_DECREF(signature);
+        goto fail;
+    }
+    if (is_view == 1 && operation != getitem && count > 0 && Py_TYPE(items[0]) == Lazy) {
+        PyObject *first_arg = PyTuple_GET_ITEM(unwrapped, 0);
+        if (Py_TYPE(first_arg) == Node && !is_dense_rep(first_arg)) {
+            Py_DECREF(signature);
+            goto done;
+        }
+    }
     node = deferred(operation, name, unwrapped, kwargs, shape, dtype, kind, strict ? Py_True : Py_False, NULL, spec, frame);
     if (node == NULL) {
         Py_DECREF(signature);
         goto fail;
     }
-    int is_view = (kind == view_kind) ? 1 : (kind == elementwise_kind ? 0 : PyObject_RichCompareBool(kind, view_kind, Py_EQ));
     PyObject *base = count > 0 && Py_TYPE(items[0]) == Lazy ? items[0] : NULL;
-    if (is_view < 0) {
-        result = NULL;
-    } else if (!is_view || base == NULL || (operation == getitem && PyTuple_GET_SIZE(shape) == 0)) {
+    if (!is_view || base == NULL || (operation == getitem && PyTuple_GET_SIZE(shape) == 0)) {
         /* A new array. An index that leaves no dimension gives a number, which is a copy, not a view. */
         result = lazy_for(node);
     } else {
@@ -3635,21 +3670,54 @@ writable_as(PyObject *target, int waits)
         PyErr_Clear();
         return NULL;
     }
-    if (!is_dense_rep(held)) {
-        return NULL;
-    }
     if (has_value(held)) {
         PyObject *memory = SLOT(held, node_at[N_VALUE]);
         if (Py_TYPE(memory) == Ndarray && !PyArray_ISWRITEABLE((PyArrayObject *)memory)) {
             return NULL;
         }
+    } else if (!is_dense_rep(held) && SLOT(held, node_at[N_OPERATION]) == Py_None) {
+        PyObject *ro = PyObject_CallOneArg(is_read_only_fn, held);
+        if (ro == NULL) {
+            PyErr_Clear();
+            return NULL;
+        }
+        int is_ro = PyObject_IsTrue(ro);
+        Py_DECREF(ro);
+        if (is_ro != 0) {
+            if (is_ro < 0) {
+                PyErr_Clear();
+            }
+            return NULL;
+        }
     }
     PyObject *steps = SLOT(target, lazy_at[L_STEPS]);
     if (steps != NULL && PyTuple_CheckExact(steps) && PyTuple_GET_SIZE(steps) > 0) {
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(steps); i++) {
+            PyObject *step = PyTuple_GET_ITEM(steps, i);
+            if (SLOT(step, step_at[S_OPERATION]) == broadcast_to_fn) {
+                return NULL;
+            }
+        }
         PyObject *seen = SLOT(target, lazy_at[L_SEEN]);
         if (seen != NULL && PyTuple_CheckExact(seen) && PyTuple_GET_SIZE(seen) == 2
-            && PyTuple_GET_ITEM(seen, 0) == held && !is_dense_rep(PyTuple_GET_ITEM(seen, 1))) {
-            return NULL;
+            && PyTuple_GET_ITEM(seen, 0) == held) {
+            PyObject *view_node = PyTuple_GET_ITEM(seen, 1);
+            if (view_node != NULL && Py_TYPE(view_node) == Node && !is_dense_rep(view_node)
+                && SLOT(view_node, node_at[N_OPERATION]) == Py_None) {
+                PyObject *ro = PyObject_CallOneArg(is_read_only_fn, view_node);
+                if (ro == NULL) {
+                    PyErr_Clear();
+                    return NULL;
+                }
+                int is_ro = PyObject_IsTrue(ro);
+                Py_DECREF(ro);
+                if (is_ro != 0) {
+                    if (is_ro < 0) {
+                        PyErr_Clear();
+                    }
+                    return NULL;
+                }
+            }
         }
     }
     if (waits && views_alone && has_value(held)) {
@@ -7614,16 +7682,8 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (named || (road->kind == SWAPAXES && given != 2) || (road->kind == RAVEL && given != 0)) {
             goto python;
         }
-        if (Py_TYPE(args[0]) == Lazy) {
-            PyObject *src_node = node_of(args[0]);
-            if (src_node == NULL) {
-                return NULL;
-            }
-            int non_dense = (Py_TYPE(src_node) == Node && !is_dense_rep(src_node));
-            Py_DECREF(src_node);
-            if (non_dense) {
-                goto python;
-            }
+        if (Py_TYPE(args[0]) == Lazy && is_lazy_non_dense(args[0])) {
+            goto python;
         }
         if (road->kind == TRANSPOSE && given == 0) {
             result = view_now(args[0], road->operation, road->name, frame);
@@ -7794,13 +7854,7 @@ road_get(PyObject *self, PyObject *instance, PyObject *owner)
         PyObject *result = Miss;
         PyFrameObject *frame = PyEval_GetFrame();
         if (enabled && frame != NULL && Py_TYPE(instance) == Lazy) {
-            PyObject *src_node = node_of(instance);
-            if (src_node == NULL) {
-                return NULL;
-            }
-            int non_dense = (Py_TYPE(src_node) == Node && !is_dense_rep(src_node));
-            Py_DECREF(src_node);
-            if (non_dense) {
+            if (is_lazy_non_dense(instance)) {
                 return PyObject_CallOneArg(road->fallback, instance);
             }
             result = view_now(instance, road->operation, road->name, frame);
@@ -11238,7 +11292,9 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
         || take(given, "maybe_flush", NULL, &python_maybe_flush)
         || take(given, "run_armed_flush", NULL, &python_run_armed_flush)
         || take(given, "bare_input", &PyUnicode_Type, &bare_input)
-        || take(given, "snapshot_node", NULL, &snapshot_node_fn)) {
+        || take(given, "snapshot_node", NULL, &snapshot_node_fn)
+        || take(given, "is_read_only", NULL, &is_read_only_fn)
+        || take(given, "broadcast_to", NULL, &broadcast_to_fn)) {
         return NULL;
     }
     PyObject *generic = PyDict_GetItemString(given, "generic"), *kinds = PyDict_GetItemString(given, "deferred_kinds");

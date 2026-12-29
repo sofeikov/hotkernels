@@ -17,6 +17,7 @@ each call took, for the tools that measure a program.
 """
 from __future__ import annotations
 
+import operator
 import sys
 import time
 import warnings
@@ -922,8 +923,11 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
         if moved is not None:
             out = {"out": moved.value}
             LENT["python"] += 1
-    if node.kind == rules.VIEW and node.args and type(node.args[0]) is Node and node.args[0].rep != 0:
-        # Materialize the compressed base in place so NumPy's view shares memory with `base.value`.
+    if (node.kind == rules.VIEW and node.operation is not operator.getitem
+            and node.operation not in rules.SURE_VIEWS
+            and node.args and type(node.args[0]) is Node and node.args[0].rep != 0):
+        # Materialize the compressed base in place for doubtful views (reshape/ravel)
+        # so NumPy's view shares memory with `base.value`.
         compressed.materialize_node(node.args[0], expose=False)
     values = []
     for place, arg in enumerate(node.args):

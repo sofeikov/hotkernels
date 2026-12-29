@@ -1481,6 +1481,24 @@ def _made_lazy(result: Any, name: str, strict: bool, exposed: bool = False) -> A
     return result
 
 
+def _replace_compressed_cell(cell: _Cell, *, expose: bool = False) -> None:
+    """Materialize a compressed cell node and replace it with a fresh dense leaf node.
+
+    Replacing `cell.node` invalidates `_seen` on live views sharing `cell` whose cached
+    view node came from a transient materialization, forcing them to rebuild against
+    the dense backing array.
+
+    Args:
+        cell: The backing cell to materialize in place.
+        expose: Whether the materialized dense array may be known outside the layer.
+    """
+    cell_node = cell.node
+    if cell_node.rep != compressed.RepKind.DENSE and cell_node.operation is None and cell_node.failure is None:
+        dense = compressed.materialize_node(cell_node, expose=expose)
+        cell.node = graph.leaf(dense, cell_node.name, cell_node.kind,
+                               strict=cell_node.strict, exposed=cell_node.exposed or expose)
+
+
 def _materialize_cell_for_write(target: "LazyArray", trigger: Trigger) -> None:
     """Ensure a write target's backing cell is dense and its view node reflects that dense cell.
 
@@ -1488,9 +1506,7 @@ def _materialize_cell_for_write(target: "LazyArray", trigger: Trigger) -> None:
         target: The lazy array being written into (base array or view).
         trigger: Trigger passed to `evaluate.compute` if rebuilding the view creates a pending node.
     """
-    cell_node = target._cell.node
-    if cell_node.rep != compressed.RepKind.DENSE and cell_node.operation is None and cell_node.failure is None:
-        compressed.materialize_node(cell_node, expose=False)
+    _replace_compressed_cell(target._cell, expose=False)
     if target._steps:
         node = target._node
         if node.pending:
@@ -2105,7 +2121,8 @@ def _may_defer_write(target: "LazyArray") -> bool:
     if target._steps:
         if any(step.operation is np.broadcast_to for step in target._steps):
             return False
-        if _is_read_only(target._node):
+        seen = target._seen
+        if type(seen) is tuple and seen[0] is node and _is_read_only(seen[1]):
             return False
     return not (_views_stand_alone and node.operation is None and _seen_by_a_view(node))
 
@@ -3085,6 +3102,8 @@ class LazyArray:
             Exception: What computing it raised, with a note naming the line
                 that wrote the operation.
         """
+        if self._steps:
+            _replace_compressed_cell(self._cell, expose=True)
         evaluate.compute([self._node], Trigger(graph.GATHER, "gather"))
         self._expose()
         return compressed.materialize_node(self._node, expose=True)
@@ -3776,7 +3795,8 @@ def _set_up(core: Any) -> None:
                fresh_functions=FRESH_FUNCTIONS, never_deferred=NEVER_DEFERRED, at_once_result=_made_lazy, valued=VALUED, generic=np.generic, in_place_ufuncs=IN_PLACE_UFUNCS,
                deferred_kinds="".join(sorted(rules.DEFERRED_KINDS)), out_places=_out_places,
                fusable_ops=set(graph._FUSABLE_OPERATIONS) | {rules.stack_last}, maybe_flush=graph.maybe_flush_watermark,
-               run_armed_flush=graph.run_armed_flush, bare_input=_BARE_INPUT, snapshot_node=_snapshot_node)
+               run_armed_flush=graph.run_armed_flush, bare_input=_BARE_INPUT, snapshot_node=_snapshot_node,
+               is_read_only=_is_read_only, broadcast_to=np.broadcast_to)
 
 
 def _unspecialise(method: Callable[..., Any]) -> None:

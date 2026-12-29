@@ -177,6 +177,22 @@ def test_bug01_symbolic_views_and_writes_stay_connected(fused_env: tuple[Any, st
     assert type(cr._node.value) is compressed.Constant
     assert type(ct._node.value) is compressed.Constant
 
+    # Slice read inside an expression followed by a write to the base stays connected.
+    c_expr = lnp.zeros(SPLIT_SIZE)
+    v_expr = c_expr[10:10 + VEC_SIZE]
+    _ = (v_expr + 1.0).gather()
+    c_expr[15] = 99.0
+    assert v_expr.gather()[5] == 99.0
+
+    # Gathering a view of a compressed Constant shares memory in both directions.
+    c_shared = lnp.zeros(VEC_SIZE)
+    v_shared = c_shared[10:20]
+    raw_shared = v_shared.gather()
+    c_shared[15] = 99.0
+    assert raw_shared[5] == 99.0
+    raw_shared[2] = 77.0
+    assert c_shared.gather()[12] == 77.0
+
 
 def test_bug02_ellipsis_assign_copies_instead_of_aliasing(fused_env: tuple[Any, str]) -> None:
     """`buf[...] = y` on symbolic arrays copies values so later writes stay independent."""
