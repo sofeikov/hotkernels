@@ -18,10 +18,13 @@ the options, everything is passed to the script untouched.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
+import io
 import logging
 import os
-import runpy
+import pkgutil
 import sys
+import types
 from dataclasses import dataclass, field
 
 import hotkernels
@@ -178,16 +181,176 @@ def run(invocation: Invocation) -> None:
     """
     hotkernels.install(inexact=invocation.inexact, replay=invocation.replay, threads=invocation.threads)
     sys.argv = [invocation.target, *invocation.args]
-    profile = hotkernels.profile() if invocation.profile is not None else contextlib.nullcontext()
+    # Resolve before the script runs, in case it calls os.chdir().
+    profile_path = os.path.abspath(invocation.profile) if invocation.profile is not None else None
+    # Keep hotkernels' own __main__ module alive through finally after
+    # _run_target permanently replaces sys.modules["__main__"].
+    previous_main = sys.modules.get("__main__")
+    profile = hotkernels.profile() if profile_path is not None else contextlib.nullcontext()
     try:
         with profile:
             _run_target(invocation)
     finally:
-        if invocation.profile is not None:
-            profile.save(invocation.profile)
+        if profile_path is not None:
+            profile.save(profile_path)
             log.info("%s\n\nSaved to %s", profile, invocation.profile)
         if invocation.report:
             log.info("%s", hotkernels.report())
+        del previous_main
+
+
+def _exec_in_main(code: types.CodeType, *, file: str | None, spec=None,
+                  package: str | None = None, loader=None, cached: str | None = None) -> None:
+    """Execute `code` in a fresh `__main__` module kept in `sys.modules`.
+
+    Leaving the executed module installed in `sys.modules["__main__"]` matches
+    plain `python` so `atexit` handlers and surviving threads can pickle
+    classes and functions defined at top level.
+
+    Args:
+        code: Compiled code object to execute.
+        file: Value for `__file__`.
+        spec: Value for `__spec__`.
+        package: Value for `__package__`.
+        loader: Value for `__loader__`.
+        cached: Value for `__cached__`.
+    """
+    module = types.ModuleType("__main__")
+    module.__dict__.update(
+        __name__="__main__",
+        __file__=file,
+        __cached__=cached,
+        __doc__=None,
+        __loader__=loader,
+        __package__=package,
+        __spec__=spec,
+    )
+    sys.modules["__main__"] = module
+    exec(code, module.__dict__)
+
+
+def _find_module(mod_name: str):
+    """Locate a module or package's `__main__` and return its spec and code object.
+
+    Args:
+        mod_name: Dotted module name passed after `-m`.
+
+    Returns:
+        Tuple `(spec, code)` ready to execute as `__main__`.
+
+    Raises:
+        ImportError: If the module name is relative, cannot be found, is a
+            package without `__main__`, or has no code object.
+    """
+    if mod_name.startswith("."):
+        raise ImportError(f"Relative module names not supported: {mod_name!r}", name=mod_name)
+    pkg_name, _, _ = mod_name.rpartition(".")
+    if pkg_name:
+        try:
+            __import__(pkg_name)
+        except ImportError as error:
+            if error.name is None or (error.name != pkg_name and not pkg_name.startswith(error.name + ".")):
+                raise
+    spec = importlib.util.find_spec(mod_name)
+    if spec is None:
+        raise ImportError(f"No module named {mod_name}", name=mod_name)
+    if spec.submodule_search_locations is not None:
+        if mod_name == "__main__" or mod_name.endswith(".__main__"):
+            raise ImportError(f"Cannot use package as __main__ module: {mod_name!r}", name=mod_name)
+        pkg_main = f"{mod_name}.__main__"
+        try:
+            return _find_module(pkg_main)
+        except ImportError as error:
+            if mod_name not in sys.modules:
+                raise
+            raise ImportError(
+                f"{error}; {mod_name!r} is a package and cannot be directly executed",
+                name=mod_name,
+            ) from error
+    if spec.loader is None:
+        raise ImportError(f"{mod_name!r} is a namespace package and cannot be executed", name=mod_name)
+    code = spec.loader.get_code(spec.name)
+    if code is None:
+        raise ImportError(f"No code object available for {mod_name!r}", name=mod_name)
+    return spec, code
+
+
+def _set_path_head(entry: str, *, always_insert: bool = False) -> None:
+    """Place `entry` at the front of `sys.path` as plain `python` would.
+
+    Under `PYTHONSAFEPATH=1` or `-P`, plain `python` keeps `PYTHONPATH` intact
+    for regular scripts (`always_insert=False`), while directories and zip
+    archives still prepend themselves (`always_insert=True`).
+
+    Args:
+        entry: Absolute directory or archive path.
+        always_insert: True for directory or zip-archive execution.
+    """
+    if sys.flags.safe_path:
+        if always_insert:
+            sys.path.insert(0, entry)
+        return
+    if sys.path:
+        sys.path[0] = entry
+    else:
+        sys.path.insert(0, entry)
+
+
+def _run_module(mod_name: str) -> None:
+    """Run a module as `python -m mod_name` does, keeping it as `__main__`.
+
+    Args:
+        mod_name: Dotted module name.
+    """
+    spec, code = _find_module(mod_name)
+    if spec.origin is not None:
+        sys.argv[0] = spec.origin
+    _exec_in_main(
+        code,
+        file=spec.origin,
+        spec=spec,
+        package=spec.parent,
+        loader=spec.loader,
+        cached=spec.cached,
+    )
+
+
+def _run_path(target: str) -> None:
+    """Run a script, directory, or zip archive as `python target` does.
+
+    Args:
+        target: Path passed on the command line.
+
+    Raises:
+        ImportError: If a directory or zip archive has no runnable `__main__`.
+    """
+    script_path = os.path.abspath(target)
+    real_path = os.path.realpath(target)
+    importer = pkgutil.get_importer(script_path)
+    if importer is not None:
+        _set_path_head(real_path, always_insert=True)
+        spec = importer.find_spec("__main__")
+        if spec is None or spec.loader is None:
+            raise ImportError(f"can't find '__main__' module in {target!r}")
+        code = spec.loader.get_code("__main__")
+        if code is None:
+            raise ImportError(f"no code object available for '__main__' in {target!r}")
+        _exec_in_main(
+            code,
+            file=spec.origin,
+            spec=spec,
+            package=spec.parent,
+            loader=spec.loader,
+            cached=spec.cached,
+        )
+        return
+    _set_path_head(os.path.dirname(real_path))
+    with io.open_code(script_path) as handle:
+        code = pkgutil.read_code(handle)
+    if code is None:
+        with io.open_code(script_path) as handle:
+            code = compile(handle.read(), script_path, "exec")
+    _exec_in_main(code, file=script_path)
 
 
 def _run_target(invocation: Invocation) -> None:
@@ -197,13 +360,9 @@ def _run_target(invocation: Invocation) -> None:
         invocation: What to run; `sys.argv` is already set for it.
     """
     if invocation.is_module:
-        # run_module replaces sys.argv[0] with the module's file, as `python -m` does.
-        runpy.run_module(invocation.target, run_name="__main__", alter_sys=True)
+        _run_module(invocation.target)
     else:
-        # `python script.py` puts the script's directory first on the path;
-        # under `python -m` that place holds the working directory instead.
-        sys.path[0] = os.path.dirname(os.path.abspath(invocation.target))
-        runpy.run_path(invocation.target, run_name="__main__")
+        _run_path(invocation.target)
 
 
 def _configure_logging() -> None:
