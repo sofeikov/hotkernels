@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>Single-call kernels, whole-expression fusion, and PEP 523 replay for NumPy.</b><br>
-  ARM64 NEON and x86-64 AVX2, bit-identical to NumPy by default.
+  ARM64 NEON and x86-64 AVX2 / AVX-512, bit-identical to NumPy by default.
 </p>
 
 <p align="center">
@@ -78,7 +78,7 @@ hotkernels.fuse.disable()
 - **Opt-in PEP 523 replay:** `hotkernels.install(replay=True)` enables trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is active) for unmodified NumPy loops on CPython 3.12–3.14 GIL builds (clean no-op on 3.11 and unsupported platforms).
 - **Opt-in inexact kernels:** `hotkernels.install(inexact=True)` adds 30 within-tolerance kernels (float32/float64 `np.cumsum`, clean-room float64 `arctan2`/`cos`/`sin`/`exp`/`cbrt`/`tanh`/`log`/`log1p`/`tan`/`hypot`/`power` and float32 `cos`/`sin`/`exp`/`log`/`tanh`/`arctan2` within 1 ULP, clean-room `scipy.special.erf`/`erfc`/`expit` on float64 and float32 when `scipy.special` is imported, and power-of-two/smooth `np.fft.fft`/`ifft`/`rfft`/`irfft`), and unlocks 25 L1-tiled inexact math steps in `_fused` so fused expressions keep transcendental calls in L1 cache.
 - **Scoped activation:** `with hotkernels.enabled():` installs kernels for one block and restores the prior state on exit.
-- **Portable everywhere:** Prebuilt wheels target macOS Apple Silicon (ARM64) and Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI1/2, LZCNT, MOVBE, POPCNT). On older CPUs or other platforms, `install()` is a safe no-op and `report()` explains why.
+- **Portable everywhere:** Prebuilt wheels target macOS Apple Silicon (ARM64) and Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI1/2, LZCNT, MOVBE, POPCNT). On Linux, the same `x86-64-v3` wheel dispatches to `x86-64-v4` (AVX-512) at runtime on AMD Zen 4/5 and Intel Sapphire Rapids+ CPUs; older Intel CPUs that throttle under 512-bit code stay on AVX2 by default, and `HOTKERNELS_ISA=auto|avx2|avx512` overrides the choice. On older CPUs or other platforms, `install()` is a safe no-op and `report()` explains why.
 
 ## Results
 

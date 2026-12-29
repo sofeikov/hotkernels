@@ -25,6 +25,18 @@ _DATA_DIRECTIVES = re.compile(
 #   reserved_name: that register's name, for the message
 #   line_comment:  extra characters that start a comment, besides `//`
 #   prefixes:      words that may stand in front of a mnemonic on the same line
+# x86-64 on Linux reserves no general register. Instructions outside the
+# kernel's level are refused by the assembler, not here (see build.py).
+_X86_64_RULES = {
+    "calls": {"call"},
+    "syscalls": {"syscall", "sysenter", "int"},
+    "reserved": None,
+    "reserved_name": None,
+    "line_comment": ["#"],
+    "prefixes": {"notrack", "bnd", "lock", "rep", "repe", "repz", "repne", "repnz",
+                 "data16", "addr32", "rex64"},
+}
+
 _RULES = {
     "arm64": {
         "calls": {"bl", "blr", "blraa", "blrab", "blraaz", "blrabz"},
@@ -34,17 +46,8 @@ _RULES = {
         "line_comment": [";"],
         "prefixes": set(),
     },
-    # x86-64 on Linux reserves no general register. Instructions outside the
-    # kernel's level are refused by the assembler, not here (see build.py).
-    "x86_64": {
-        "calls": {"call"},
-        "syscalls": {"syscall", "sysenter", "int"},
-        "reserved": None,
-        "reserved_name": None,
-        "line_comment": ["#"],
-        "prefixes": {"notrack", "bnd", "lock", "rep", "repe", "repz", "repne", "repnz",
-                     "data16", "addr32", "rex64"},
-    },
+    "x86_64": _X86_64_RULES,
+    "x86_64_avx512": _X86_64_RULES,
 }
 
 

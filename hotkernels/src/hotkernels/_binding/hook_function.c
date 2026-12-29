@@ -1782,8 +1782,8 @@ typedef union {
 // float32, where_f64 for float64 and int64, which it moves as bit patterns.
 // The pointers are the condition, the two sides and the output.
 static inline void where_kernel(int type_num, const bool *c, const void *a, const void *b, void *out, size_t n) {
-    if (type_num == NPY_FLOAT) where_f32(c, a, b, out, n);
-    else where_f64(c, a, b, out, n);
+    if (type_num == NPY_FLOAT) hk_fn_where_f32(c, a, b, out, n);
+    else hk_fn_where_f64(c, a, b, out, n);
 }
 
 // Run where_f64 or where_f32 (where_kernel) into a new array of the

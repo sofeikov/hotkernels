@@ -46,5 +46,6 @@ KERNEL = Kernel(
     # NumPy's `x[mask]` takes branches that depend on the data, and on the judge's few timing inputs
     # the processor learns them, so NumPy is timed on fresh inputs (docs/numpy-pool-design.md).
     numpy_branches=True,
+    avx512_requires=("avx512vbmi2",),
     distributions={"half_selected": _masked(HALF_SELECTED), "few_selected": _masked(FEW_SELECTED)},
 )

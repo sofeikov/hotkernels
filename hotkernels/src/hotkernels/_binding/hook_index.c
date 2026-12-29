@@ -394,10 +394,10 @@ static inline size_t compress_block(hk_kernel kernel, const char *x, const bool 
     const void *from = x;
     void *to = out;
     switch (kernel) {
-    case HK_COMPRESS_F64: return compress_f64(from, mask, to, n);
-    case HK_COMPRESS_F32: return compress_f32(from, mask, to, n);
-    case HK_COMPRESS_I16: return compress_i16(from, mask, to, n);
-    default: return compress_u8(from, mask, to, n);
+    case HK_COMPRESS_F64: return hk_fn_compress_f64(from, mask, to, n);
+    case HK_COMPRESS_F32: return hk_fn_compress_f32(from, mask, to, n);
+    case HK_COMPRESS_I16: return hk_fn_compress_i16(from, mask, to, n);
+    default: return hk_fn_compress_u8(from, mask, to, n);
     }
 }
 
@@ -665,8 +665,8 @@ HK_NOINLINE bool hk_try_maskfill(PyObject *array, PyObject *selector, PyObject *
 #if defined(__x86_64__)
     HK_BEGIN_NOGIL(n)
 #endif
-    if (kernel == HK_MASKFILL_F64) maskfill_f64(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f64);
-    else maskfill_f32(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f32);
+    if (kernel == HK_MASKFILL_F64) hk_fn_maskfill_f64(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f64);
+    else hk_fn_maskfill_f32(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f32);
 #if defined(__x86_64__)
     HK_END_NOGIL
 #endif
