@@ -73,7 +73,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 54
+#define CORE_VERSION 55
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -88,8 +88,8 @@ static const char *const NODE_FIELDS[N_FIELDS] = {
 enum { L_HELD, L_STEPS, L_SEEN, L_FIELDS };
 static const char *const LAZY_FIELDS[L_FIELDS] = {"_held", "_steps", "_seen"};
 /* The fields of `array._Cell`. */
-enum { C_NODE, C_DOUBTFUL, C_DOUBTED, C_FIELDS };
-static const char *const CELL_FIELDS[C_FIELDS] = {"node", "doubtful", "doubted"};
+enum { C_NODE, C_DOUBTFUL, C_DOUBTED, C_DOUBT_SOURCE, C_FIELDS };
+static const char *const CELL_FIELDS[C_FIELDS] = {"node", "doubtful", "doubted", "doubt_source"};
 /* The fields of `array._Step`. */
 enum { S_OPERATION, S_NAME, S_TAIL, S_KWARGS, S_SHAPE, S_DTYPE, S_ORIGIN, S_PLAIN, S_FIELDS };
 static const char *const STEP_FIELDS[S_FIELDS] = {"operation", "name", "tail", "kwargs", "shape", "dtype", "origin", "plain"};
@@ -227,6 +227,10 @@ static PyObject *never_deferred;     /* `array.NEVER_DEFERRED`: functions with n
 static PyObject *at_once_result;     /* `array._made_lazy`: what makes the result of a call made at once lazy */
 static PyObject *out_names;          /* ("out",): the keyword names of a call that names its output and nothing else */
 static PyObject *out_places;         /* `array._out_places`: where each callable takes `out` by position, or None */
+static PyObject *bare_input;         /* `array._BARE_INPUT`: sentinel node name for bare ndarray arguments */
+static PyObject *snapshot_node_fn;   /* `array._snapshot_node`: copies mutable bare-input / Broadcast nodes */
+static PyObject *is_read_only_fn;    /* `array._is_read_only`: checks whether a non-dense leaf node is read-only */
+static PyObject *broadcast_to_fn;    /* `np.broadcast_to`: marks read-only broadcast steps in `_steps` */
 /* `dtype.kind` of the element types the layer defers, from `rules.DEFERRED_KINDS`, ended by a zero. */
 #define MOST_KINDS 16
 static char deferred_kinds[MOST_KINDS];
@@ -374,6 +378,7 @@ new_cell(PyObject *node)
     SLOT(cell, cell_at[C_NODE]) = Py_NewRef(node);
     SLOT(cell, cell_at[C_DOUBTFUL]) = Py_NewRef(Py_None);
     SLOT(cell, cell_at[C_DOUBTED]) = Py_NewRef(Py_False);
+    SLOT(cell, cell_at[C_DOUBT_SOURCE]) = Py_NewRef(Py_None);
     PyObject_GC_Track(cell);
     return cell;
 }
@@ -927,6 +932,8 @@ new_step(PyObject *operation, PyObject *name, PyObject *tail, PyObject *kwargs, 
 
 /* The node a lazy array stands for now: `LazyArray._node`. For an array of its own that is its cell's node, read
  * here. For a view it is the property, which may make the view's nodes again. Returns a new reference. */
+static int is_dense_rep(PyObject *node);
+
 static PyObject *
 node_of(PyObject *lazy)
 {
@@ -944,10 +951,37 @@ node_of(PyObject *lazy)
         PyObject *seen = SLOT(lazy, lazy_at[L_SEEN]);
         if (node != NULL && seen != NULL && PyTuple_CheckExact(seen) && PyTuple_GET_SIZE(seen) == 2
             && PyTuple_GET_ITEM(seen, 0) == node) {
-            return Py_NewRef(PyTuple_GET_ITEM(seen, 1));
+            PyObject *view_node = PyTuple_GET_ITEM(seen, 1);
+            if (!is_dense_rep(node) || is_dense_rep(view_node)) {
+                return Py_NewRef(view_node);
+            }
         }
     }
     return PyObject_GetAttr(lazy, s_node);
+}
+
+/* Passive check for whether a `LazyArray` currently stands for a non-dense node without calling `node_of`
+ * (which would promote a bare `ndarray` from `at_once_below` into a `_Cell`). */
+static int
+is_lazy_non_dense(PyObject *lazy)
+{
+    PyObject *held = SLOT(lazy, lazy_at[L_HELD]);
+    if (held == NULL || Py_TYPE(held) != Cell) {
+        return 0;
+    }
+    PyObject *node = SLOT(held, cell_at[C_NODE]);
+    if (node != NULL && Py_TYPE(node) == Node && !is_dense_rep(node)) {
+        return 1;
+    }
+    PyObject *seen = SLOT(lazy, lazy_at[L_SEEN]);
+    if (seen != NULL && PyTuple_CheckExact(seen) && PyTuple_GET_SIZE(seen) == 2
+        && PyTuple_GET_ITEM(seen, 0) == node) {
+        PyObject *view_node = PyTuple_GET_ITEM(seen, 1);
+        if (view_node != NULL && Py_TYPE(view_node) == Node && !is_dense_rep(view_node)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Whether a value is one a lazy array can hold: an array or a NumPy scalar, or anything else with a `dtype`. */
@@ -1712,28 +1746,52 @@ value_node(PyObject *value, PyObject *name, PyObject *shape, PyObject *dtype, Py
     return node;
 }
 
-/* Copy any small plain `ndarray` inside an object that is about to be stored on a pending node, while
- * `arrays_bare` is on: a bare small array handed to the program may be written into in place before the pending
- * node computes, so the node keeps a snapshot of its values at the line it was written. Returns a new reference,
- * or NULL on allocation failure. When nothing needs copying, returns a new reference to `obj` unchanged. */
+/* Copy mutable Python lists (always), plain `ndarray`s (when `arrays_bare` is on, regardless of size),
+ * and (when `include_nodes`) bare-input or symbolic `Broadcast` leaf nodes entering a pending node.
+ * Returns a new reference, or NULL on allocation failure. */
 static PyObject *
-snapshot_bare_object(PyObject *obj)
+snapshot_bare_object(PyObject *obj, int include_nodes)
 {
-    if (!arrays_bare || small_limit == 0 || obj == NULL) {
-        return Py_XNewRef(obj);
+    if (obj == NULL) {
+        return NULL;
     }
     if (Py_TYPE(obj) == Ndarray) {
-        if (PyArray_SIZE((PyArrayObject *)obj) < small_limit) {
+        if (arrays_bare && small_limit != 0) {
             return PyArray_NewCopy((PyArrayObject *)obj, NPY_KEEPORDER);
         }
         return Py_NewRef(obj);
+    }
+    if (Py_TYPE(obj) == Node) {
+        if (include_nodes && SLOT(obj, node_at[N_OPERATION]) == Py_None && SLOT(obj, node_at[N_FAILURE]) == Py_None) {
+            int is_bare = arrays_bare && small_limit != 0 && SLOT(obj, node_at[N_NAME]) == bare_input;
+            if (is_bare || !is_dense_rep(obj)) {
+                return PyObject_CallOneArg(snapshot_node_fn, obj);
+            }
+        }
+        return Py_NewRef(obj);
+    }
+    if (PyList_CheckExact(obj)) {
+        Py_ssize_t count = PyList_GET_SIZE(obj);
+        PyObject *copy = PyList_New(count);
+        if (copy == NULL) {
+            return NULL;
+        }
+        for (Py_ssize_t place = 0; place < count; place++) {
+            PyObject *kept = snapshot_bare_object(PyList_GET_ITEM(obj, place), include_nodes);
+            if (kept == NULL) {
+                Py_DECREF(copy);
+                return NULL;
+            }
+            PyList_SET_ITEM(copy, place, kept);
+        }
+        return copy;
     }
     if (PyTuple_CheckExact(obj)) {
         Py_ssize_t count = PyTuple_GET_SIZE(obj);
         PyObject *copy = NULL;
         for (Py_ssize_t place = 0; place < count; place++) {
             PyObject *item = PyTuple_GET_ITEM(obj, place);
-            PyObject *kept = snapshot_bare_object(item);
+            PyObject *kept = snapshot_bare_object(item, include_nodes);
             if (kept == NULL) {
                 Py_XDECREF(copy);
                 return NULL;
@@ -1756,39 +1814,11 @@ snapshot_bare_object(PyObject *obj)
         }
         return copy != NULL ? copy : Py_NewRef(obj);
     }
-    if (PyList_CheckExact(obj)) {
-        Py_ssize_t count = PyList_GET_SIZE(obj);
-        PyObject *copy = NULL;
-        for (Py_ssize_t place = 0; place < count; place++) {
-            PyObject *item = PyList_GET_ITEM(obj, place);
-            PyObject *kept = snapshot_bare_object(item);
-            if (kept == NULL) {
-                Py_XDECREF(copy);
-                return NULL;
-            }
-            if (kept != item && copy == NULL) {
-                copy = PyList_New(count);
-                if (copy == NULL) {
-                    Py_DECREF(kept);
-                    return NULL;
-                }
-                for (Py_ssize_t before = 0; before < place; before++) {
-                    PyList_SET_ITEM(copy, before, Py_NewRef(PyList_GET_ITEM(obj, before)));
-                }
-            }
-            if (copy != NULL) {
-                PyList_SET_ITEM(copy, place, kept);
-            } else {
-                Py_DECREF(kept);
-            }
-        }
-        return copy != NULL ? copy : Py_NewRef(obj);
-    }
     if (PyDict_CheckExact(obj) && PyDict_GET_SIZE(obj) != 0) {
         PyObject *copy = NULL, *key, *value;
         Py_ssize_t position = 0;
         while (PyDict_Next(obj, &position, &key, &value)) {
-            PyObject *kept = snapshot_bare_object(value);
+            PyObject *kept = snapshot_bare_object(value, include_nodes);
             if (kept == NULL) {
                 Py_XDECREF(copy);
                 return NULL;
@@ -1841,11 +1871,41 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
         }
         node = NULL; /* Not an array: written as a node after all, which makes the call again when it is computed. */
     }
-    kept_args = snapshot_bare_object(args);
-    if (kept_args == NULL) {
-        goto fail;
+    if (kind == write_kind && PyTuple_CheckExact(args) && PyTuple_GET_SIZE(args) >= 1) {
+        /* For writes, `args[0]` is the cell's old contents and must not be snapshotted. */
+        Py_ssize_t argc = PyTuple_GET_SIZE(args);
+        PyObject *copy = NULL;
+        for (Py_ssize_t place = 1; place < argc; place++) {
+            PyObject *item = PyTuple_GET_ITEM(args, place);
+            PyObject *kept = snapshot_bare_object(item, 1);
+            if (kept == NULL) {
+                Py_XDECREF(copy);
+                goto fail;
+            }
+            if (kept != item && copy == NULL) {
+                copy = PyTuple_New(argc);
+                if (copy == NULL) {
+                    Py_DECREF(kept);
+                    goto fail;
+                }
+                for (Py_ssize_t before = 0; before < place; before++) {
+                    PyTuple_SET_ITEM(copy, before, Py_NewRef(PyTuple_GET_ITEM(args, before)));
+                }
+            }
+            if (copy != NULL) {
+                PyTuple_SET_ITEM(copy, place, kept);
+            } else {
+                Py_DECREF(kept);
+            }
+        }
+        kept_args = copy != NULL ? copy : Py_NewRef(args);
+    } else {
+        kept_args = snapshot_bare_object(args, kind != view_kind);
+        if (kept_args == NULL) {
+            goto fail;
+        }
     }
-    kept_kwargs = snapshot_bare_object(kwargs);
+    kept_kwargs = snapshot_bare_object(kwargs, kind != view_kind);
     if (kept_kwargs == NULL) {
         goto fail;
     }
@@ -3072,16 +3132,25 @@ try_defer_args(PyObject *operation, PyObject *name, PyObject *const *items, Py_s
     }
     PyObject *shape = PyTuple_GET_ITEM(signature, 0), *dtype = PyTuple_GET_ITEM(signature, 1);
     PyObject *kind = PyTuple_GET_ITEM(signature, 2), *spec = PyTuple_GET_ITEM(signature, 3);
+    int is_view = (kind == view_kind) ? 1 : (kind == elementwise_kind ? 0 : PyObject_RichCompareBool(kind, view_kind, Py_EQ));
+    if (is_view < 0) {
+        Py_DECREF(signature);
+        goto fail;
+    }
+    if (is_view == 1 && operation != getitem && count > 0 && Py_TYPE(items[0]) == Lazy) {
+        PyObject *first_arg = PyTuple_GET_ITEM(unwrapped, 0);
+        if (Py_TYPE(first_arg) == Node && !is_dense_rep(first_arg)) {
+            Py_DECREF(signature);
+            goto done;
+        }
+    }
     node = deferred(operation, name, unwrapped, kwargs, shape, dtype, kind, strict ? Py_True : Py_False, NULL, spec, frame);
     if (node == NULL) {
         Py_DECREF(signature);
         goto fail;
     }
-    int is_view = (kind == view_kind) ? 1 : (kind == elementwise_kind ? 0 : PyObject_RichCompareBool(kind, view_kind, Py_EQ));
     PyObject *base = count > 0 && Py_TYPE(items[0]) == Lazy ? items[0] : NULL;
-    if (is_view < 0) {
-        result = NULL;
-    } else if (!is_view || base == NULL || (operation == getitem && PyTuple_GET_SIZE(shape) == 0)) {
+    if (!is_view || base == NULL || (operation == getitem && PyTuple_GET_SIZE(shape) == 0)) {
         /* A new array. An index that leaves no dimension gives a number, which is a copy, not a view. */
         result = lazy_for(node);
     } else {
@@ -3090,13 +3159,25 @@ try_defer_args(PyObject *operation, PyObject *name, PyObject *const *items, Py_s
             result = NULL;
         } else if (sure) {
             /* A view that always shares its argument's memory: the argument's cell, and one more step. */
-            PyObject *tail = PyTuple_GetSlice(unwrapped, 1, count);
-            PyObject *step = tail ? new_step(operation, name, tail, kwargs, shape, dtype, SLOT(node, node_at[N_ORIGIN]),
-                                             PyDict_GET_SIZE(kwargs) == 0 && is_plain_step(unwrapped)) : NULL;
+            int pending_node = (SLOT(node, node_at[N_OPERATION]) != Py_None);
+            PyObject *tail = NULL, *step_kwargs = NULL;
+            if (pending_node) {
+                tail = PyTuple_GetSlice(SLOT(node, node_at[N_ARGS]), 1, count);
+                step_kwargs = Py_NewRef(SLOT(node, node_at[N_KWARGS]));
+            } else {
+                PyObject *raw_tail = PyTuple_GetSlice(unwrapped, 1, count);
+                tail = raw_tail ? snapshot_bare_object(raw_tail, 0) : NULL;
+                Py_XDECREF(raw_tail);
+                step_kwargs = snapshot_bare_object(kwargs, 0);
+            }
+            PyObject *step = (tail && step_kwargs) ? new_step(operation, name, tail, step_kwargs, shape, dtype,
+                                                              SLOT(node, node_at[N_ORIGIN]),
+                                                              PyDict_GET_SIZE(step_kwargs) == 0 && is_plain_step(unwrapped)) : NULL;
             PyObject *steps = step ? PyTuple_Pack(1, step) : NULL;
             PyObject *all = steps ? PySequence_Concat(SLOT(base, lazy_at[L_STEPS]), steps) : NULL;
             result = all ? new_view(node, cell_of(base), all) : NULL;
             Py_XDECREF(tail);
+            Py_XDECREF(step_kwargs);
             Py_XDECREF(step);
             Py_XDECREF(steps);
             Py_XDECREF(all);
@@ -3497,7 +3578,11 @@ select_item(PyObject *target, PyObject *index, PyFrameObject *frame)
             PyTuple_SET_ITEM(args, 1 + taken++, Py_NewRef(PyTuple_GET_ITEM(with_nodes, place)));
         }
     }
-    SLOT(run, select_at[X_TEMPLATE]) = Py_NewRef(template);
+    PyObject *kept_template = snapshot_bare_object(template, 0);
+    if (kept_template == NULL) {
+        goto fail;
+    }
+    SLOT(run, select_at[X_TEMPLATE]) = kept_template;
     SLOT(run, select_at[X_WHOLE]) = Py_NewRef(whole ? Py_True : Py_False);
     PyObject *shape = PyTuple_GET_ITEM(signature, 0);
     node = deferred(run, s_getitem, args, kwargs, shape, PyTuple_GET_ITEM(signature, 1), PyTuple_GET_ITEM(signature, 2),
@@ -3584,6 +3669,56 @@ writable_as(PyObject *target, int waits)
     if (is_admissible(held) != 1) {
         PyErr_Clear();
         return NULL;
+    }
+    if (has_value(held)) {
+        PyObject *memory = SLOT(held, node_at[N_VALUE]);
+        if (Py_TYPE(memory) == Ndarray && !PyArray_ISWRITEABLE((PyArrayObject *)memory)) {
+            return NULL;
+        }
+    } else if (!is_dense_rep(held) && SLOT(held, node_at[N_OPERATION]) == Py_None) {
+        PyObject *ro = PyObject_CallOneArg(is_read_only_fn, held);
+        if (ro == NULL) {
+            PyErr_Clear();
+            return NULL;
+        }
+        int is_ro = PyObject_IsTrue(ro);
+        Py_DECREF(ro);
+        if (is_ro != 0) {
+            if (is_ro < 0) {
+                PyErr_Clear();
+            }
+            return NULL;
+        }
+    }
+    PyObject *steps = SLOT(target, lazy_at[L_STEPS]);
+    if (steps != NULL && PyTuple_CheckExact(steps) && PyTuple_GET_SIZE(steps) > 0) {
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(steps); i++) {
+            PyObject *step = PyTuple_GET_ITEM(steps, i);
+            if (SLOT(step, step_at[S_OPERATION]) == broadcast_to_fn) {
+                return NULL;
+            }
+        }
+        PyObject *seen = SLOT(target, lazy_at[L_SEEN]);
+        if (seen != NULL && PyTuple_CheckExact(seen) && PyTuple_GET_SIZE(seen) == 2
+            && PyTuple_GET_ITEM(seen, 0) == held) {
+            PyObject *view_node = PyTuple_GET_ITEM(seen, 1);
+            if (view_node != NULL && Py_TYPE(view_node) == Node && !is_dense_rep(view_node)
+                && SLOT(view_node, node_at[N_OPERATION]) == Py_None) {
+                PyObject *ro = PyObject_CallOneArg(is_read_only_fn, view_node);
+                if (ro == NULL) {
+                    PyErr_Clear();
+                    return NULL;
+                }
+                int is_ro = PyObject_IsTrue(ro);
+                Py_DECREF(ro);
+                if (is_ro != 0) {
+                    if (is_ro < 0) {
+                        PyErr_Clear();
+                    }
+                    return NULL;
+                }
+            }
+        }
     }
     if (waits && views_alone && has_value(held)) {
         PyObject *memory = SLOT(held, node_at[N_VALUE]);
@@ -4046,7 +4181,7 @@ set_item(PyObject *target, PyObject *index, PyObject *value, PyFrameObject *fram
     if (assign == NULL) {
         goto fail;
     }
-    PyObject *kept_index = snapshot_bare_object(index);
+    PyObject *kept_index = snapshot_bare_object(index, 0);
     if (kept_index == NULL) {
         goto fail;
     }
@@ -4178,7 +4313,11 @@ set_through(PyObject *target, PyObject *index, PyObject *value, PyFrameObject *f
             PyTuple_SET_ITEM(reads, 1 + taken++, Py_NewRef(PyTuple_GET_ITEM(with_nodes, place)));
         }
     }
-    SLOT(assign, through_at[X_TEMPLATE]) = Py_NewRef(template);
+    PyObject *kept_template = snapshot_bare_object(template, 0);
+    if (kept_template == NULL) {
+        goto fail;
+    }
+    SLOT(assign, through_at[X_TEMPLATE]) = kept_template;
     SLOT(assign, through_at[X_WHOLE]) = Py_NewRef(whole ? Py_True : Py_False);
     int done_write = defer_write(target, s_setitem, assign, reads, frame, NULL);
     if (done_write < 0) {
@@ -7043,7 +7182,8 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
                             }
                             return made;
                         }
-                        if (!has_array) {
+                        if (!has_array && PyArray_CHKFLAGS((PyArrayObject *)made, NPY_ARRAY_OWNDATA)
+                            && PyArray_BASE((PyArrayObject *)made) == NULL) {
                             return lazy_of_value(made, SLOT(args[0], callable_at[F_SOURCE]), empty_string, Py_False);
                         }
                     } else if (made == Py_None || PyObject_TypeCheck(made, Generic)
@@ -7348,7 +7488,9 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (Py_TYPE(made) == &PyDoubleArrType_Type || Py_TYPE(made) == &PyBoolArrType_Type) {
             return made; /* A NumPy scalar leaves as it is, which is what the Python function below would say. */
         }
-        if (owned && Py_TYPE(made) == Ndarray) {
+        if (owned && Py_TYPE(made) == Ndarray
+            && PyArray_CHKFLAGS((PyArrayObject *)made, NPY_ARRAY_OWNDATA)
+            && PyArray_BASE((PyArrayObject *)made) == NULL) {
             /* An array made of no array, as `np.zeros(n)` is: a lazy array that has its values, whose memory
              * nothing outside the layer knows. `array.wrap(made, source, strict, owned=True)`. */
             return lazy_of_value(made, SLOT(args[0], callable_at[F_SOURCE]), empty_string, SLOT(args[0], callable_at[F_STRICT]));
@@ -7540,6 +7682,9 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (named || (road->kind == SWAPAXES && given != 2) || (road->kind == RAVEL && given != 0)) {
             goto python;
         }
+        if (Py_TYPE(args[0]) == Lazy && is_lazy_non_dense(args[0])) {
+            goto python;
+        }
         if (road->kind == TRANSPOSE && given == 0) {
             result = view_now(args[0], road->operation, road->name, frame);
             if (result != Miss) {
@@ -7709,6 +7854,9 @@ road_get(PyObject *self, PyObject *instance, PyObject *owner)
         PyObject *result = Miss;
         PyFrameObject *frame = PyEval_GetFrame();
         if (enabled && frame != NULL && Py_TYPE(instance) == Lazy) {
+            if (is_lazy_non_dense(instance)) {
+                return PyObject_CallOneArg(road->fallback, instance);
+            }
             result = view_now(instance, road->operation, road->name, frame);
             if (result != Miss) {
                 return result;
@@ -11142,7 +11290,11 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
         || take(given, "out_places", &PyDict_Type, &out_places)
         || take(given, "fusable_ops", &PySet_Type, &fusable_ops_set)
         || take(given, "maybe_flush", NULL, &python_maybe_flush)
-        || take(given, "run_armed_flush", NULL, &python_run_armed_flush)) {
+        || take(given, "run_armed_flush", NULL, &python_run_armed_flush)
+        || take(given, "bare_input", &PyUnicode_Type, &bare_input)
+        || take(given, "snapshot_node", NULL, &snapshot_node_fn)
+        || take(given, "is_read_only", NULL, &is_read_only_fn)
+        || take(given, "broadcast_to", NULL, &broadcast_to_fn)) {
         return NULL;
     }
     PyObject *generic = PyDict_GetItemString(given, "generic"), *kinds = PyDict_GetItemString(given, "deferred_kinds");

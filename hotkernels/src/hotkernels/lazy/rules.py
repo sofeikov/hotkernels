@@ -71,6 +71,11 @@ REDUCTIONS = frozenset({np.sum, np.mean, np.max, np.min, np.amax, np.amin, np.pr
 # answer with a Python `int`, which the rest of an expression promotes by other rules than it does an
 # `intp`, so the element type worked out for what follows could be wrong: there that call is made at once.
 COUNT_IS_A_NUMPY_SCALAR = isinstance(np.count_nonzero(np.zeros(1)), np.generic)
+# On NumPy 2.3 and earlier, `np.round(a, decimals)` on an integer array with `decimals >= 0`
+# returns a view sharing `a`'s memory; NumPy 2.4+ returns a copy.
+_INT_ROUND_PROBE = np.zeros(1, dtype=np.int64)
+ROUND_INT_SHARES_MEMORY = np.shares_memory(np.round(_INT_ROUND_PROBE), _INT_ROUND_PROBE)
+del _INT_ROUND_PROBE
 # Reductions that answer with a position. They take one axis or none, never several.
 # `np.nanargmax` and `np.nanargmin` raise for a slice that is all NaN, which depends on
 # the values: that error comes when the graph is computed, with a note naming the line.
@@ -916,7 +921,11 @@ def _is_plain_rounding(args: tuple, kwargs: dict) -> bool:
     if len(args) == 2 and kwargs:
         return False
     decimals = args[1] if len(args) == 2 else kwargs.get("decimals", 0)
-    return isinstance(decimals, (int, np.integer))
+    if not isinstance(decimals, (int, np.integer)):
+        return False
+    if ROUND_INT_SHARES_MEMORY and args[0].dtype.kind in "iu" and int(decimals) >= 0:
+        return False
+    return True
 
 
 def _is_plain_ordering(args: tuple, kwargs: dict) -> bool:

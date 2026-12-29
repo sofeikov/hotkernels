@@ -752,9 +752,9 @@ class _WholeCall:
     NumPy does.
     """
 
-    __slots__ = ("ufunc", "reads_old")
+    __slots__ = ("ufunc", "reads_old", "shape", "dtype")
 
-    def __init__(self, ufunc: np.ufunc, reads_old: bool) -> None:
+    def __init__(self, ufunc: np.ufunc, reads_old: bool, shape: tuple[int, ...], dtype: np.dtype) -> None:
         """Remember the call.
 
         Args:
@@ -762,21 +762,26 @@ class _WholeCall:
             reads_old: True for an in-place operator, whose first operand is what the array held. False for a
                 ufunc with `out=`, which reads only its own operands; the node keeps the old contents as its
                 first operand all the same, since their memory is where the result may go.
+            shape: Concrete output shape, used to allocate when `old` was fused away and is None.
+            dtype: Output element type, used alongside `shape` when `old` is None.
         """
         self.ufunc = ufunc
         self.reads_old = reads_old
+        self.shape = shape
+        self.dtype = dtype
 
-    def __call__(self, old: np.ndarray, *values: Any) -> np.ndarray:
+    def __call__(self, old: Any, *values: Any) -> np.ndarray:
         """Make the call into new memory.
 
         Args:
-            old: The array's contents before the write.
+            old: The array's contents before the write, or None when an earlier unread `out=` write
+                was absorbed into another fused group.
             *values: The operands after it.
 
         Returns:
             The array's contents after the write, laid out as a copy of `old` would be.
         """
-        new = np.empty_like(old)
+        new = np.empty_like(old) if type(old) is np.ndarray else np.empty(self.shape, dtype=self.dtype)
         return self.ufunc(old, *values, out=new) if self.reads_old else self.ufunc(*values, out=new)
 
     def in_place(self, old: np.ndarray, *values: Any) -> np.ndarray:
@@ -817,7 +822,7 @@ def rewrite_write(node: Node) -> bool:
     if any(_leaf_kind(arg, node.shape, node.dtype) is None for arg in call[1]):
         return False
     reads_old = type(node.operation.perform) is not array._Into
-    node.operation = _WholeCall(call[0], reads_old)
+    node.operation = _WholeCall(call[0], reads_old, node.shape, node.dtype)
     return True
 
 
@@ -3032,6 +3037,22 @@ class _Group:
                 and any(old is member for member in self.members)):
             # What the array held is an operation this program makes itself (`e = a - b; e /= s`): there is no
             # memory of the array's yet, and the write's value is new memory, as the operation's would have been.
+            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard)
+            if type(raised) is tuple:
+                _, order, index = raised
+                self._replay_tail(node, out, order, index, quiet)
+                if used_lent:
+                    lent.value = None
+                return _REPLAYED, out
+            if used_lent and raised != _fused.DECLINED and not (raised & self.watched):
+                lent.value = None
+                STATS.lent += 1
+                self.detail = DETAIL_LENT
+            return raised, out
+        if (self.result != Result.STORE and type(write.operation) is _WholeCall and not write.operation.reads_old
+                and type(old) is Node and old.failure is None and (old.operation is not None or old.value is None)):
+            # An earlier `out=` write whose old contents were absorbed into another group's `plan.inner`
+            # (or never materialized): compute directly into fresh/lent memory without dereferencing `old.value`.
             raised, out, used_lent = self._into_new(operands, self.shape, lent, guard)
             if type(raised) is tuple:
                 _, order, index = raised

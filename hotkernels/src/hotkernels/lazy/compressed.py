@@ -256,13 +256,13 @@ class Constant:
     materialized with `np.full`.
     """
 
-    __slots__ = ("fill_value", "shape", "dtype", "size")
+    __slots__ = ("fill_value", "shape", "dtype", "size", "read_only")
 
     # Physical representation tag matching `RepKind.SYMBOLIC`.
     rep: int = int(RepKind.SYMBOLIC)
 
     def __init__(self, fill_value: Any, shape: tuple[int, ...], dtype: np.dtype,
-                 size: int | None = None) -> None:
+                 size: int | None = None, read_only: bool = False) -> None:
         """Create a constant symbolic array descriptor.
 
         Args:
@@ -270,6 +270,8 @@ class Constant:
             shape: Concrete non-negative logical shape tuple.
             dtype: Logical NumPy element type.
             size: Optional cached product of `shape`.
+            read_only: True for views such as `np.broadcast_to` whose materialized
+                array must be non-writeable.
         """
         resolved_dtype = np.dtype(dtype)
         resolved_shape = tuple(int(dim) for dim in shape)
@@ -277,6 +279,7 @@ class Constant:
         self.shape = resolved_shape
         self.dtype = resolved_dtype
         self.size = int(size) if size is not None else _shape_size(resolved_shape)
+        self.read_only = bool(read_only)
 
     @property
     def physical_nbytes(self) -> int:
@@ -284,12 +287,16 @@ class Constant:
         return 0
 
     def materialize(self) -> np.ndarray:
-        """Allocate and fill an owned, writable, C-contiguous dense `ndarray`.
+        """Allocate and fill an owned, C-contiguous dense `ndarray`.
 
         Returns:
-            Dense array of shape `self.shape` and dtype `self.dtype`.
+            Dense array of shape `self.shape` and dtype `self.dtype`, marked
+            read-only when `self.read_only` is True.
         """
-        return np.full(self.shape, self.fill_value, dtype=self.dtype)
+        arr = np.full(self.shape, self.fill_value, dtype=self.dtype)
+        if self.read_only:
+            arr.flags.writeable = False
+        return arr
 
     def with_shape(self, shape: tuple[int, ...]) -> "Constant":
         """Return a new `Constant` descriptor with the same fill value and a new shape.
@@ -300,7 +307,7 @@ class Constant:
         Returns:
             A new `Constant` descriptor (`physical_nbytes == 0`).
         """
-        return Constant(self.fill_value, shape, self.dtype, self.size)
+        return Constant(self.fill_value, shape, self.dtype, self.size, read_only=self.read_only)
 
     def __repr__(self) -> str:
         """Return a short diagnostic summary without allocating."""
