@@ -16,8 +16,8 @@ package = 'hotkernels'
 source = 'src' / package
 
 py.install_sources(
-  [source / '__init__.py', source / '__main__.py', source / '_threads.py', source / 'environment.py',
-   source / 'hooks.py', source / 'usage.py', source / 'report.py', source / 'replay.py'],
+  [source / '__init__.py', source / '__main__.py', source / '_runtime.py', source / '_threads.py',
+   source / 'environment.py', source / 'hooks.py', source / 'usage.py', source / 'report.py', source / 'replay.py'],
   subdir: package,
 )
 py.install_sources([source / 'templates' / 'usage.txt.j2', source / 'templates' / 'report.txt.j2'],

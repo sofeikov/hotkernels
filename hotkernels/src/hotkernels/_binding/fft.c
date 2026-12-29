@@ -2808,9 +2808,10 @@ static bool cut_cols_have_large_c64(const void *in_base, size_t outer,
     return false;
 }
 
-static bool probe_fft2_honors_out(PyObject *object, const npy_intp *in_shape, int in_type,
-                                  const npy_intp *out_shape, int out_type) {
+static int probe_fft2_honors_out(PyObject *object, const npy_intp *in_shape, int in_type,
+                                 const npy_intp *out_shape, int out_type, bool *out_honors) {
     bool honors = false;
+    int status = 0;
     PyObject *arr = PyArray_ZEROS(2, in_shape, in_type, 0);
     PyObject *out = PyArray_ZEROS(2, out_shape, out_type, 0);
     PyObject *kwname = PyUnicode_FromString("out");
@@ -2821,25 +2822,45 @@ static bool probe_fft2_honors_out(PyObject *object, const npy_intp *in_shape, in
         if (res != NULL) {
             honors = (res == out);
             Py_DECREF(res);
+        } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+            status = -1;
         }
+    } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+        status = -1;
     }
     Py_XDECREF(kwnames);
     Py_XDECREF(kwname);
     Py_XDECREF(out);
     Py_XDECREF(arr);
-    PyErr_Clear();
-    return honors;
+    if (status == 0) {
+        PyErr_Clear();
+        *out_honors = honors;
+    }
+    return status;
 }
 
-void hk_prepare_fft_ifft2(PyObject *object) {
+static bool fft_ifft2_prepared = false;
+static bool fft_irfft2_prepared = false;
+
+int hk_prepare_fft_ifft2(PyObject *object) {
+    if (fft_ifft2_prepared) return 0;
     const npy_intp shape[2] = {3, 3};
-    ifft2_honors_out = probe_fft2_honors_out(object, shape, NPY_CDOUBLE, shape, NPY_CDOUBLE);
+    bool honors = false;
+    if (probe_fft2_honors_out(object, shape, NPY_CDOUBLE, shape, NPY_CDOUBLE, &honors) != 0) return -1;
+    ifft2_honors_out = honors;
+    fft_ifft2_prepared = true;
+    return 0;
 }
 
-void hk_prepare_fft_irfft2(PyObject *object) {
+int hk_prepare_fft_irfft2(PyObject *object) {
+    if (fft_irfft2_prepared) return 0;
     const npy_intp in_shape[2] = {3, 2};
     const npy_intp out_shape[2] = {3, 2};
-    irfft2_honors_out = probe_fft2_honors_out(object, in_shape, NPY_CDOUBLE, out_shape, NPY_DOUBLE);
+    bool honors = false;
+    if (probe_fft2_honors_out(object, in_shape, NPY_CDOUBLE, out_shape, NPY_DOUBLE, &honors) != 0) return -1;
+    irfft2_honors_out = honors;
+    fft_irfft2_prepared = true;
+    return 0;
 }
 
 static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool is_inverse) {

@@ -652,42 +652,61 @@ static bool elide_caller_ok(void **fp0) {
     return false;
 }
 
-static void elide_reset(void) {
+static bool elide_calibrated = false;
+static bool elide_verified = false;
+static vectorcallfunc elide_calibrated_original = NULL;
+
+// Stop runtime temporary reuse without discarding verified calibration tables,
+// so repeated `uninstall()` / `install()` cycles do not recalibrate.
+static void elide_disable(void) {
     elide_stage = ELIDE_OFF;
     elide_calibrator = 0;
     for (int a = 0; a < ELIDE_PROBE_ARRAYS; a++) elide_probe_arrays[a] = NULL;
     elide_hits = 0;
+}
+
+static void elide_reset(void) {
+    elide_disable();
     elide_eval_caller_pc = NULL;
     elide_n_direct = 0;
     elide_n_groups = 0;
     elide_n_ops = 0;
+    elide_calibrated = false;
+    elide_verified = false;
+    elide_calibrated_original = NULL;
 }
 
 // Calibrate and self-verify temporary elision once when `ufunc.call` is
 // installed. On any unexpected build (omitted libpython FPs, unrecognized
-// frame layout, failed negative test), leaves the stage at ELIDE_OFF.
-static void elide_calibrate(PyObject *numpy) {
+// frame layout, failed negative test), leaves the stage at ELIDE_OFF and
+// caches that outcome. Returns 0 when calibration completed, or -1 with the
+// Python exception still set (for example KeyboardInterrupt or a time limit)
+// so signals are never swallowed and calibration is not cached as failed.
+static int elide_calibrate(PyObject *numpy) {
+    if (elide_calibrated && elide_calibrated_original == lane_original) {
+        elide_stage = elide_verified ? ELIDE_ON : ELIDE_OFF;
+        return 0;
+    }
     elide_reset();
     Dl_info np_info;
     if (dladdr((const void *)lane_original, &np_info)) {
         elide_numpy_fbase = np_info.dli_fbase;
     } else {
-        return;
+        elide_calibrated = true;
+        elide_verified = false;
+        elide_calibrated_original = lane_original;
+        return 0;
     }
     elide_eval_saddr = dlsym(RTLD_DEFAULT, "_PyEval_EvalFrameDefault");
     elide_eval_code_saddr = dlsym(RTLD_DEFAULT, "PyEval_EvalCode");
     elide_pynum_add_saddr = dlsym(RTLD_DEFAULT, "PyNumber_Add");
 
     PyObject *ns = PyDict_New();
-    if (ns == NULL) {
-        PyErr_Clear();
-        return;
-    }
+    if (ns == NULL) return -1;
     if (PyDict_SetItemString(ns, "__builtins__", PyEval_GetBuiltins()) < 0 ||
         PyDict_SetItemString(ns, "np", numpy) < 0) {
-        PyErr_Clear();
         Py_DECREF(ns);
-        return;
+        return -1;
     }
 
     // The probe's arrays, made before the probe so that its calls can be told
@@ -699,9 +718,9 @@ static void elide_calibrate(PyObject *numpy) {
     static const char *const array_names[ELIDE_PROBE_ARRAYS] = {"_a", "_b", "_m"};
     PyObject *made = PyRun_String(arrays_code, Py_file_input, ns, ns);
     if (made == NULL) {
-        PyErr_Clear();
         Py_DECREF(ns);
-        return;
+        elide_reset();
+        return -1;
     }
     Py_DECREF(made);
     for (int a = 0; a < ELIDE_PROBE_ARRAYS; a++) elide_probe_arrays[a] = PyDict_GetItemString(ns, array_names[a]);
@@ -739,17 +758,19 @@ static void elide_calibrate(PyObject *numpy) {
     PyObject *res = PyRun_String(probe_code, Py_file_input, ns, ns);
     elide_stage = ELIDE_OFF;
     if (res == NULL) {
-        PyErr_Clear();
         Py_DECREF(ns);
         elide_reset();
-        return;
+        return -1;
     }
     Py_DECREF(res);
 
     if (elide_n_direct == 0 && elide_n_ops == 0) {
         Py_DECREF(ns);
         elide_reset();
-        return;
+        elide_calibrated = true;
+        elide_verified = false;
+        elide_calibrated_original = lane_original;
+        return 0;
     }
 
     // Enable and verify both positive elision and negative safety (object
@@ -775,42 +796,71 @@ static void elide_calibrate(PyObject *numpy) {
         "_ok = bool(_local_check() and np.array_equal(_obj[0], _orig) and (_res[0] is not _obj[0]) and np.array_equal(_r, np.ones(16)))\n";
 
     PyObject *vres = PyRun_String(verify_code, Py_file_input, ns, ns);
-    bool verified = false;
-    if (vres != NULL) {
-        Py_DECREF(vres);
-        PyObject *ok = PyDict_GetItemString(ns, "_ok");
-        PyObject *x = PyDict_GetItemString(ns, "_x");
-        PyObject *y = PyDict_GetItemString(ns, "_y");
-        if (ok == Py_True && elide_hits >= 3 && x != NULL && y != NULL) {
-            // Negative C-caller test: `PyNumber_Add(t, one)` from C with
-            // `Py_REFCNT(t) == 1` must NOT reuse `t`.
-            PyObject *t = PyNumber_Add(x, y);
-            PyObject *one = PyFloat_FromDouble(1.0);
-            if (t != NULL && one != NULL && Py_REFCNT(t) == 1) {
-                PyObject *u = PyNumber_Add(t, one);
-                if (u != NULL) {
-                    verified = (u != t);
-                    Py_DECREF(u);
-                }
-            }
-            Py_XDECREF(t);
-            Py_XDECREF(one);
-        }
+    if (vres == NULL) {
+        Py_DECREF(ns);
+        elide_reset();
+        return -1;
     }
-    PyErr_Clear();
+    Py_DECREF(vres);
+    bool verified = false;
+    PyObject *ok = PyDict_GetItemString(ns, "_ok");
+    PyObject *x = PyDict_GetItemString(ns, "_x");
+    PyObject *y = PyDict_GetItemString(ns, "_y");
+    if (ok == Py_True && elide_hits >= 3 && x != NULL && y != NULL) {
+        // Negative C-caller test: `PyNumber_Add(t, one)` from C with
+        // `Py_REFCNT(t) == 1` must NOT reuse `t`.
+        PyObject *t = PyNumber_Add(x, y);
+        if (t == NULL) {
+            Py_DECREF(ns);
+            elide_reset();
+            return -1;
+        }
+        PyObject *one = PyFloat_FromDouble(1.0);
+        if (one == NULL) {
+            Py_DECREF(t);
+            Py_DECREF(ns);
+            elide_reset();
+            return -1;
+        }
+        if (Py_REFCNT(t) == 1) {
+            PyObject *u = PyNumber_Add(t, one);
+            if (u == NULL) {
+                Py_DECREF(one);
+                Py_DECREF(t);
+                Py_DECREF(ns);
+                elide_reset();
+                return -1;
+            }
+            verified = (u != t);
+            Py_DECREF(u);
+        }
+        Py_DECREF(t);
+        Py_DECREF(one);
+    }
     Py_DECREF(ns);
     if (!verified) {
         elide_reset();
-        return;
+        elide_calibrated = true;
+        elide_verified = false;
+        elide_calibrated_original = lane_original;
+        return 0;
     }
     for (int a = 0; a < ELIDE_PROBE_ARRAYS; a++) elide_probe_arrays[a] = NULL;
     elide_calibrator = 0;
+    elide_calibrated = true;
+    elide_verified = true;
+    elide_calibrated_original = lane_original;
     elide_stage = ELIDE_ON;
+    return 0;
 }
 
 #else
+static void elide_disable(void) {}
 static void elide_reset(void) {}
-static void elide_calibrate(PyObject *numpy) { (void)numpy; }
+static int elide_calibrate(PyObject *numpy) {
+    (void)numpy;
+    return 0;
+}
 #endif
 
 // ---------------------------------------------------------------- operands
@@ -1076,12 +1126,14 @@ static void note_legacy_loop(PyUFuncObject *ufunc, PyObject *dtypes, lane_entry 
 }
 
 // Ask NumPy for its loop for one combination and fill the entry. Leaves the
-// entry LANE_READY or LANE_DECLINED, never with an exception set.
-static void lane_resolve(PyObject *ufunc, int nin, const int *kinds, lane_entry *entry) {
+// entry LANE_READY or LANE_DECLINED and returns 0, or leaves an unexpected
+// exception set, resets the entry to LANE_FREE, and returns -1.
+static int lane_resolve(PyObject *ufunc, int nin, const int *kinds, lane_entry *entry) {
     entry->ufunc = ufunc;
     entry->kind0 = kinds[0];
     entry->kind1 = nin == 2 ? kinds[1] : KIND_NONE;
     entry->state = LANE_RESOLVING;
+    int status = 0;
     PyObject *types = PyTuple_New(nin + 1);
     PyObject *strides = PyTuple_New(nin + 1);
     PyObject *resolved = NULL, *filled = NULL, *keywords = NULL;
@@ -1127,14 +1179,20 @@ static void lane_resolve(PyObject *ufunc, int nin, const int *kinds, lane_entry 
     entry->state = LANE_READY;
     goto done;
 declined:
-    PyErr_Clear();
-    entry->state = LANE_DECLINED;
+    if (PyErr_Occurred() && !hk_is_decline_error()) {
+        entry->state = LANE_FREE;
+        status = -1;
+    } else {
+        PyErr_Clear();
+        entry->state = LANE_DECLINED;
+    }
 done:
     Py_XDECREF(types);
     Py_XDECREF(strides);
     Py_XDECREF(resolved);
     Py_XDECREF(filled);
     Py_XDECREF(keywords);
+    return status;
 }
 
 // ---------------------------------------------------------------- the lane
@@ -1297,7 +1355,9 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
         ufunc->functions[entry->legacy_index] != entry->legacy_function) {
         lane_release(entry);
     }
-    if (entry->state == LANE_FREE) lane_resolve(callable, nin, kinds, entry);
+    if (entry->state == LANE_FREE) {
+        if (lane_resolve(callable, nin, kinds, entry) != 0) return NULL;
+    }
     if (entry->state != LANE_READY) goto pass;
 
     PyArrayObject *out = NULL;
@@ -1459,6 +1519,8 @@ static int check_interface(PyObject *add) {
     return 0;
 }
 
+static int ufunc_remove(int index);
+
 // Point every ufunc of the `numpy` module at the lane. See hk_hook.apply.
 static int ufunc_apply(int index) {
     (void)index;
@@ -1495,7 +1557,11 @@ static int ufunc_apply(int index) {
         ((PyUFuncObject *)PyList_GET_ITEM(list, i))->vectorcall = call_lane;
     }
     hooked = list;
-    elide_calibrate(numpy);
+    if (elide_calibrate(numpy) != 0) {
+        ufunc_remove(index);
+        Py_DECREF(numpy);
+        return -1;
+    }
     Py_DECREF(numpy);
     return 0;
 failed:
@@ -1520,7 +1586,7 @@ static int ufunc_remove(int index) {
     }
     Py_CLEAR(hooked);
     memset(positional_deprecated, 0, sizeof positional_deprecated);
-    elide_reset();
+    elide_disable();
     lane_clear();
     return restored;
 }

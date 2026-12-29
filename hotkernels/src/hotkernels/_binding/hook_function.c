@@ -39,8 +39,9 @@ typedef struct {
     // The binding's call function.
     vectorcallfunc wrapper;
     // Reads what the wrapper needs to know about this NumPy's function when
-    // the hook is applied, or NULL. Takes the function object; raises nothing.
-    void (*prepare)(PyObject *object);
+    // the hook is applied, or NULL. Returns 0 on success, or -1 with an
+    // unexpected exception (such as KeyboardInterrupt or a time limit) set.
+    int (*prepare)(PyObject *object);
     // The function object, kept alive while the hook is applied.
     PyObject *object;
     // NumPy's own call function, kept while the hook is applied.
@@ -1793,17 +1794,29 @@ static PyObject *call_clip(HK_VECTORCALL_PARAMETERS) {
 // keyword-only parameters of the Python function behind the function object,
 // which NumPy keeps as its `_implementation`. If that cannot be read, the
 // keywords are left to NumPy.
-static void prepare_clip(PyObject *object) {
-    clip_takes_min_max = false;
+static bool clip_prepared = false;
+
+static int prepare_clip(PyObject *object) {
+    if (clip_prepared) return 0;
+    bool takes = false;
+    int status = 0;
     PyObject *implementation = PyObject_GetAttrString(object, "_implementation");
+    if (implementation == NULL && PyErr_Occurred() && !hk_is_decline_error()) return -1;
     PyObject *defaults = implementation ? PyObject_GetAttrString(implementation, "__kwdefaults__") : NULL;
-    if (defaults != NULL && PyDict_Check(defaults)) {
-        clip_takes_min_max = PyDict_GetItemString(defaults, "min") != NULL &&
-                             PyDict_GetItemString(defaults, "max") != NULL;
+    if (defaults == NULL && PyErr_Occurred() && !hk_is_decline_error()) {
+        status = -1;
+    } else if (defaults != NULL && PyDict_Check(defaults)) {
+        takes = PyDict_GetItemString(defaults, "min") != NULL &&
+                PyDict_GetItemString(defaults, "max") != NULL;
     }
     Py_XDECREF(defaults);
     Py_XDECREF(implementation);
-    PyErr_Clear();
+    if (status == 0) {
+        PyErr_Clear();
+        clip_takes_min_max = takes;
+        clip_prepared = true;
+    }
+    return status;
 }
 
 // ------------------------------------------------------------------- where
@@ -4084,8 +4097,14 @@ static bool quantile_gamma_uses_floor = false;
 // `virtual_indexes - np.floor(virtual_indexes)`. On `np.array([-0.0])` with
 // `q=0.0`, that flips the result of both `np.quantile` and `np.percentile`
 // from -0.0 (NumPy <= 2.5) to +0.0 (NumPy >= 2.6).
-static void probe_quantile_gamma_uses_floor(PyObject *object) {
-    quantile_gamma_uses_floor = false;
+static bool quantile_gamma_prepared = false;
+static bool quantile_prepared = false;
+static bool percentile_prepared = false;
+
+static int probe_quantile_gamma_uses_floor(PyObject *object) {
+    if (quantile_gamma_prepared) return 0;
+    bool uses_floor = false;
+    int status = 0;
     const npy_intp n = 1;
     PyObject *arr = PyArray_SimpleNew(1, &n, NPY_DOUBLE);
     PyObject *q = PyFloat_FromDouble(0.0);
@@ -4096,19 +4115,30 @@ static void probe_quantile_gamma_uses_floor(PyObject *object) {
         PyObject *res = PyObject_Vectorcall(object, args, 2, NULL);
         if (res != NULL) {
             if (Py_IS_TYPE(res, &PyDoubleArrType_Type)) {
-                quantile_gamma_uses_floor = !signbit(PyArrayScalar_VAL(res, Double));
+                uses_floor = !signbit(PyArrayScalar_VAL(res, Double));
             }
             Py_DECREF(res);
+        } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+            status = -1;
         }
+    } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+        status = -1;
     }
     Py_XDECREF(q);
     Py_XDECREF(arr);
-    PyErr_Clear();
+    if (status == 0) {
+        PyErr_Clear();
+        quantile_gamma_uses_floor = uses_floor;
+        quantile_gamma_prepared = true;
+    }
+    return status;
 }
 
-static void prepare_quantile(PyObject *object) {
-    probe_quantile_gamma_uses_floor(object);
-    quantile_f32_casts_scalar_q = false;
+static int prepare_quantile(PyObject *object) {
+    if (quantile_prepared) return 0;
+    if (probe_quantile_gamma_uses_floor(object) != 0) return -1;
+    bool casts = false;
+    int status = 0;
     const npy_intp n = 2;
     PyObject *arr = PyArray_SimpleNew(1, &n, NPY_FLOAT);
     PyObject *q = PyArrayScalar_New(Float64);
@@ -4120,18 +4150,29 @@ static void prepare_quantile(PyObject *object) {
         PyObject *args[2] = {arr, q};
         PyObject *res = PyObject_Vectorcall(object, args, 2, NULL);
         if (res != NULL) {
-            quantile_f32_casts_scalar_q = Py_IS_TYPE(res, &PyFloat32ArrType_Type);
+            casts = Py_IS_TYPE(res, &PyFloat32ArrType_Type);
             Py_DECREF(res);
+        } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+            status = -1;
         }
+    } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+        status = -1;
     }
     Py_XDECREF(q);
     Py_XDECREF(arr);
-    PyErr_Clear();
+    if (status == 0) {
+        PyErr_Clear();
+        quantile_f32_casts_scalar_q = casts;
+        quantile_prepared = true;
+    }
+    return status;
 }
 
-static void prepare_percentile(PyObject *object) {
-    probe_quantile_gamma_uses_floor(object);
-    percentile_f32_casts_weak_q = false;
+static int prepare_percentile(PyObject *object) {
+    if (percentile_prepared) return 0;
+    if (probe_quantile_gamma_uses_floor(object) != 0) return -1;
+    bool casts = false;
+    int status = 0;
     const npy_intp n = 49;
     PyObject *arr = PyArray_SimpleNew(1, &n, NPY_FLOAT);
     PyObject *q = PyFloat_FromDouble(30.0);
@@ -4140,15 +4181,26 @@ static void prepare_percentile(PyObject *object) {
         for (npy_intp i = 0; i < n; i++) p[i] = (float)i;
         PyObject *args[2] = {arr, q};
         PyObject *res = PyObject_Vectorcall(object, args, 2, NULL);
-        if (res != NULL && Py_IS_TYPE(res, &PyFloat32ArrType_Type)) {
-            const float expected_cast = 48.0f * (30.0f / 100.0f);
-            percentile_f32_casts_weak_q = PyArrayScalar_VAL(res, Float32) == expected_cast;
+        if (res != NULL) {
+            if (Py_IS_TYPE(res, &PyFloat32ArrType_Type)) {
+                const float expected_cast = 48.0f * (30.0f / 100.0f);
+                casts = PyArrayScalar_VAL(res, Float32) == expected_cast;
+            }
+            Py_DECREF(res);
+        } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+            status = -1;
         }
-        Py_XDECREF(res);
+    } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+        status = -1;
     }
     Py_XDECREF(q);
     Py_XDECREF(arr);
-    PyErr_Clear();
+    if (status == 0) {
+        PyErr_Clear();
+        percentile_f32_casts_weak_q = casts;
+        percentile_prepared = true;
+    }
+    return status;
 }
 
 static bool quantile_read(PyObject *given, bool percent, bool input_f32, quantile_q *q) {
@@ -5530,13 +5582,24 @@ static PyObject *call_sort(HK_VECTORCALL_PARAMETERS) {
 
 // Read numpy._NoValue for the hooks of np.nanmean, np.nanvar, np.nanstd, np.sum,
 // np.mean, np.var, and np.std. Takes the function object, which it does not need.
-static void prepare_nan_function(PyObject *object) {
+static int prepare_nan_function(PyObject *object) {
     (void)object;
-    if (numpy_no_value != NULL) return;
+    if (numpy_no_value != NULL) return 0;
     PyObject *numpy = PyImport_ImportModule("numpy");
-    numpy_no_value = numpy != NULL ? PyObject_GetAttrString(numpy, "_NoValue") : NULL;
-    Py_XDECREF(numpy);
-    PyErr_Clear();
+    if (numpy == NULL) {
+        if (PyErr_Occurred() && !hk_is_decline_error()) return -1;
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject *no_value = PyObject_GetAttrString(numpy, "_NoValue");
+    Py_DECREF(numpy);
+    if (no_value == NULL) {
+        if (PyErr_Occurred() && !hk_is_decline_error()) return -1;
+        PyErr_Clear();
+        return 0;
+    }
+    numpy_no_value = no_value;
+    return 0;
 }
 
 // True when a keyword was not given or was given as numpy._NoValue.
@@ -5994,21 +6057,33 @@ static PyObject *call_ix(HK_VECTORCALL_PARAMETERS) {
 // 2.3 and later). Checked once at install time by prepare_take_along_axis.
 static bool take_along_axis_has_default_axis;
 
-static void prepare_take_along_axis(PyObject *object) {
-    take_along_axis_has_default_axis = false;
+static bool take_along_axis_prepared = false;
+
+static int prepare_take_along_axis(PyObject *object) {
+    if (take_along_axis_prepared) return 0;
+    bool has_default = false;
+    int status = 0;
     PyObject *implementation = PyObject_GetAttrString(object, "_implementation");
+    if (implementation == NULL && PyErr_Occurred() && !hk_is_decline_error()) return -1;
     PyObject *defaults = implementation ? PyObject_GetAttrString(implementation, "__defaults__") : NULL;
-    if (defaults != NULL && PyTuple_Check(defaults) && PyTuple_GET_SIZE(defaults) == 1) {
+    if (defaults == NULL && PyErr_Occurred() && !hk_is_decline_error()) {
+        status = -1;
+    } else if (defaults != NULL && PyTuple_Check(defaults) && PyTuple_GET_SIZE(defaults) == 1) {
         PyObject *def = PyTuple_GET_ITEM(defaults, 0);
         if (PyLong_CheckExact(def)) {
             int overflow = 0;
             const long value = PyLong_AsLongAndOverflow(def, &overflow);
-            if (overflow == 0 && value == -1) take_along_axis_has_default_axis = true;
+            if (overflow == 0 && value == -1) has_default = true;
         }
     }
     Py_XDECREF(defaults);
     Py_XDECREF(implementation);
-    PyErr_Clear();
+    if (status == 0) {
+        PyErr_Clear();
+        take_along_axis_has_default_axis = has_default;
+        take_along_axis_prepared = true;
+    }
+    return status;
 }
 
 // Gather loop for np.take_along_axis, specialized by element width and index
@@ -6317,7 +6392,10 @@ static int function_apply(int index) {
         Py_DECREF(object);
         return -1;
     }
-    if (functions[index].prepare != NULL) functions[index].prepare(object);
+    if (functions[index].prepare != NULL && functions[index].prepare(object) != 0) {
+        Py_DECREF(object);
+        return -1;
+    }
     functions[index].object = object;
     functions[index].original = *pointer;
     *pointer = functions[index].wrapper;
