@@ -28,6 +28,7 @@ LAYER = Path(__file__).resolve().parent
 # Canonical C sources inside the hotkernels package.
 C_DIR = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_replay"
 FUSED_DIR = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_fused"
+POOL_DIR = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_pool"
 # C source and header files and Python extension module name.
 SOURCES = (
     C_DIR / "_replay.c",
@@ -37,10 +38,17 @@ SOURCES = (
     C_DIR / "_replay_exec.c",
     FUSED_DIR / "_bitmask.c",
 )
-HEADERS = (C_DIR / "_replay_internal.h", FUSED_DIR / "_bitmask.h")
+HEADERS = (
+    C_DIR / "_replay_internal.h",
+    FUSED_DIR / "_bitmask.h",
+    FUSED_DIR / "_fused_internal.h",
+    POOL_DIR / "hk_pool.h",
+)
 MODULE = "_replay"
 # Compiler flags: optimised, PIC, shared library, strict FP rounding (no FMA contraction), warnings on.
 FLAGS = ("-O2", "-fPIC", "-shared", "-ffp-contract=off", "-Wall")
+# POSIX pthread flag for worker pool headers.
+POSIX_FLAGS = ("-pthread",)
 # On macOS, extension symbols resolve against the hosting Python process at load time.
 MACOS_FLAGS = ("-undefined", "dynamic_lookup")
 
@@ -75,9 +83,19 @@ def build(force: bool = False) -> Path:
         return built
     if shutil.which(CC) is None:
         raise NoCompiler(f"{CC} is not installed")
-    flags = [*FLAGS, *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
+    flags = [
+        *FLAGS,
+        *(POSIX_FLAGS if platform.system() != "Windows" else ()),
+        *(MACOS_FLAGS if platform.system() == "Darwin" else ()),
+    ]
     inc = sysconfig.get_paths()["include"]
-    includes = [f"-I{inc}", f"-I{os.path.join(inc, 'internal')}", f"-I{numpy.get_include()}", f"-I{FUSED_DIR}"]
+    includes = [
+        f"-I{inc}",
+        f"-I{os.path.join(inc, 'internal')}",
+        f"-I{numpy.get_include()}",
+        f"-I{FUSED_DIR}",
+        f"-I{POOL_DIR}",
+    ]
     staged = built.with_name(f".{built.name}.{os.getpid()}.tmp")
     command = [CC, *flags, *includes, *(str(s) for s in SOURCES), "-o", str(staged)]
     try:

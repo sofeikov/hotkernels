@@ -1,0 +1,29 @@
+Temporal blocking benchmark ({{ rounds }} alternating rounds, Python {{ python }}, NumPy {{ numpy_version }}, {{ machine }} / {{ system }})
+
+{{ "%-24s %9s %9s %9s %9s %9s %8s %8s %8s %7s %7s %5s"|format("workload", "NumPy ms", "Base t=1", "Base t=4", "Temp t=1", "Temp t=4", "vs NumPy", "vs B(t1)", "vs B(t4)", "tiled", "warm ms", "exact") }}
+{% for row in rows %}
+{% set np_ms = row.timings[numpy_way] / ns_per_ms %}
+{% set b1_ms = row.timings[base_t1] / ns_per_ms %}
+{% set b4_ms = row.timings[base_t4] / ns_per_ms %}
+{% set t1_ms = row.timings[temp_t1] / ns_per_ms %}
+{% set t4_ms = row.timings[temp_t4] / ns_per_ms %}
+{{ "%-24s %9.2f %9.2f %9.2f %9.2f %9.2f %7.2fx %7.2fx %7.2fx %7d %7.2f %5s"|format(row.name, np_ms, b1_ms, b4_ms, t1_ms, t4_ms, np_ms / t4_ms, b1_ms / t1_ms, b4_ms / t4_ms, row.temporal_loops_tiled, row.temp_warmup_ns / ns_per_ms, "yes" if row.bit_exact else "no") }}
+{% endfor %}
+{% if control_rows %}
+
+Non-stencil / excluded controls & cold-path guard:
+{{ "%-24s %9s %9s %9s %9s %9s %8s %8s %8s %7s %7s %5s"|format("control", "NumPy ms", "Base t=1", "Base t=4", "Temp t=1", "Temp t=4", "vs NumPy", "vs B(t1)", "vs B(t4)", "tiled", "warm ms", "exact") }}
+{% for row in control_rows %}
+{% set np_ms = row.timings[numpy_way] / ns_per_ms %}
+{% set b1_ms = row.timings[base_t1] / ns_per_ms %}
+{% set b4_ms = row.timings[base_t4] / ns_per_ms %}
+{% set t1_ms = row.timings[temp_t1] / ns_per_ms %}
+{% set t4_ms = row.timings[temp_t4] / ns_per_ms %}
+{{ "%-24s %9.2f %9.2f %9.2f %9.2f %9.2f %7.2fx %7.2fx %7.2fx %7d %7.2f %5s"|format(row.name, np_ms, b1_ms, b4_ms, t1_ms, t4_ms, np_ms / t4_ms, b1_ms / t1_ms, b4_ms / t4_ms, row.temporal_loops_tiled, row.temp_warmup_ns / ns_per_ms, "yes" if row.bit_exact else "no") }}
+{% endfor %}
+{% endif %}
+
+`NumPy` runs plain NumPy with nothing installed. `Base` disables temporal blocking; `Temp` enables it.
+`vs NumPy` = NumPy / Temp(t=4); `vs B(t1)` = Base(t=1) / Temp(t=1); `vs B(t4)` = Base(t=4) / Temp(t=4).
+`tiled` is `temporal_loops_tiled` reported by `replay.stats()`; `warm ms` is the temporal-blocked warm-up trace+compile time.
+`exact` confirms every timed mode matched plain NumPy bit for bit (`.tobytes()`).

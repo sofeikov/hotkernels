@@ -74,8 +74,16 @@ from .lazy.replay_ir import (  # noqa: F401 - the loop passes read `_BufInfo` an
 from .lazy.replay_opt import _annotate_ops, _optimize_tape, _plan_scratch_arena
 from .lazy.replay_surroundings import Surroundings
 from .lazy.replay_tracer import _TracedInt, _TracedRange, _Tracer, _TripCount
+from .lazy.temporal_blocking import (
+    TEMPORAL_STENCIL_TRANSFORM,
+    is_temporal_blocking_enabled,
+    set_temporal_blocking,
+)
 
 log = logging.getLogger(__name__)
+
+# Total number of loops lowered to `OP_TEMPORAL_STENCIL` since the last `clear()`.
+_TEMPORAL_LOOPS_TILED = 0
 
 
 class _ReturnTemplate:
@@ -556,6 +564,18 @@ def _trace_and_compile(
                 surroundings.check()
                 spec["silent_flags"] = surroundings.silent_flags
                 registered = bool(_replay.register_tape(code, spec))
+                if registered:
+                    temporal_count = sum(
+                        1 for op in spec["ops"] if op["opcode"] == _replay.OP_TEMPORAL_STENCIL
+                    )
+                    if temporal_count > 0:
+                        global _TEMPORAL_LOOPS_TILED
+                        _TEMPORAL_LOOPS_TILED += temporal_count
+                        transforms = _LOOP_TRANSFORMS.get(code)
+                        if transforms is None:
+                            _LOOP_TRANSFORMS[code] = [TEMPORAL_STENCIL_TRANSFORM] * temporal_count
+                        else:
+                            transforms.extend([TEMPORAL_STENCIL_TRANSFORM] * temporal_count)
         except (_TraceAbort, Exception) as exc:  # noqa: BLE001 - whatever went wrong, the ordinary call decides
             interruption = surroundings.foreign_error(exc)
             # The text only: a handler that keeps its records would keep the exception, and with it the arguments.
@@ -669,7 +689,6 @@ def _settle_trip_counts(tracer: _Tracer) -> None:
             if int(op.get("count_dyn_idx", -1)) in fixed:
                 op["count_dyn_idx"] = -1
 
-
 def _roots_written_whole(ops: list[dict[str, Any]]) -> set[int]:
     """Find the arrays that every call writes from end to end.
 
@@ -758,7 +777,7 @@ def _compile(
         _LOOP_CLASSES[code] = [cls.kind for cls in classes]
         _LOOP_CLASSIFICATIONS[code] = tuple(classes)
         _LOOP_TRANSFORMS[code] = list(applied)
-    else:
+    elif code not in _LOOP_CLASSES:
         _LOOP_CLASSES.pop(code, None)
         _LOOP_CLASSIFICATIONS.pop(code, None)
         _LOOP_TRANSFORMS.pop(code, None)
@@ -770,7 +789,25 @@ def _compile(
     _annotate_ops(opt_ops, tracer.bufs)
     _finalize_loop_ops(opt_ops)
 
-    # Promote rotated or oversized loop scratch buffers to per-call BUF_LARGE_SCRATCH.
+    # Temporal-blocked 2D stencils operate on fixed grid bounds independent of the trip count,
+    # so trip counts used solely by `OP_TEMPORAL_STENCIL` do not need the traced `max_val` cap.
+    ts_dyn = {
+        int(op.get("temporal_stencil", {}).get("count_dyn_idx", -1))
+        for op in opt_ops
+        if op["opcode"] == _replay.OP_TEMPORAL_STENCIL
+    } - {-1}
+    if ts_dyn:
+        loop_dyn = {
+            int(op.get("count_dyn_idx", -1))
+            for op in opt_ops
+            if op["opcode"] in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END)
+        } - {-1}
+        unbounded_dyn = ts_dyn - loop_dyn
+        for inp in tracer.inputs:
+            if inp.get("kind") == _replay.IN_DYN_INT and inp.get("dyn_offset") in unbounded_dyn:
+                inp["max_val"] = None
+
+    # Promote rotated, temporal-stencil, or oversized loop scratch buffers to per-call BUF_LARGE_SCRATCH.
     # Never promote BUF_BITMASK (it is 8x smaller and always lives in scratch_arena).
     if has_loops:
         rotated_bufs: set[int] = set()
@@ -778,6 +815,16 @@ def _compile(
             if op["opcode"] == _replay.OP_ROTATE:
                 rotated_bufs.update(op.get("from_bufs", ()))
                 rotated_bufs.update(op.get("to_bufs", ()))
+            elif op["opcode"] == _replay.OP_TEMPORAL_STENCIL:
+                ts = op.get("temporal_stencil", {})
+                for st in ts.get("states", ()):
+                    for key in ("buf_id", "ping_buf_id"):
+                        bid = st.get(key, -1)
+                        if isinstance(bid, int) and bid >= 0:
+                            rotated_bufs.add(bid)
+                rpb = ts.get("rotate_ping_buf", -1)
+                if isinstance(rpb, int) and rpb >= 0:
+                    rotated_bufs.add(rpb)
         for bid, b in enumerate(tracer.bufs):
             if b.kind == _replay.BUF_SCRATCH:
                 nelems = 1
@@ -886,6 +933,8 @@ def disable() -> None:
 
 def clear() -> None:
     """Clear all compiled tapes and reset replay counters."""
+    global _TEMPORAL_LOOPS_TILED
+    _TEMPORAL_LOOPS_TILED = 0
     replay_admission.clear_cache()
     _LOOP_CLASSES.clear()
     _LOOP_CLASSIFICATIONS.clear()
@@ -952,5 +1001,8 @@ def stats() -> dict[str, int]:
             "code_cache_hits": 0,
             "code_cache_entries": 0,
             "globals_rebinds": 0,
+            "temporal_loops_tiled": _TEMPORAL_LOOPS_TILED,
         }
-    return dict(_replay.stats())
+    out = dict(_replay.stats())
+    out["temporal_loops_tiled"] = _TEMPORAL_LOOPS_TILED
+    return out
