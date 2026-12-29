@@ -1338,6 +1338,9 @@ PyObject *hk_try_fft_fft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
 PyObject *hk_try_fft_ifft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
 PyObject *hk_try_fft_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
 PyObject *hk_try_fft_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
+void hk_fft_clear_caches(void);
+void hk_prepare_fft_ifft2(PyObject *object);
+void hk_prepare_fft_irfft2(PyObject *object);
 
 // The hooks of each kind, each array ended by an entry with a NULL name.
 extern hk_hook hk_slot_hooks[];

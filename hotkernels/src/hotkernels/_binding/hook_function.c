@@ -6287,9 +6287,9 @@ static hk_function functions[F_COUNT] = {
     [F_FFT_RFFT] = {"rfft", call_fft_rfft, NULL, NULL, NULL, "numpy.fft"},
     [F_FFT_IRFFT] = {"irfft", call_fft_irfft, NULL, NULL, NULL, "numpy.fft"},
     [F_FFT_FFT2] = {"fft2", call_fft_fft2, NULL, NULL, NULL, "numpy.fft"},
-    [F_FFT_IFFT2] = {"ifft2", call_fft_ifft2, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_IFFT2] = {"ifft2", call_fft_ifft2, hk_prepare_fft_ifft2, NULL, NULL, "numpy.fft"},
     [F_FFT_RFFT2] = {"rfft2", call_fft_rfft2, NULL, NULL, NULL, "numpy.fft"},
-    [F_FFT_IRFFT2] = {"irfft2", call_fft_irfft2, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_IRFFT2] = {"irfft2", call_fft_irfft2, hk_prepare_fft_irfft2, NULL, NULL, "numpy.fft"},
 };
 
 // Return the address of the call pointer inside a callable object, or NULL

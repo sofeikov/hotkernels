@@ -11,8 +11,8 @@
 //   along non-last axes (`(outer, rows, inner)` with `inner >= 2`, power-of-two
 //   `1 <= rows <= HK_FFT_COLS_MAX_ROWS`, `complex128` and `float64`), plus
 //   non-last-axis `rfft` / `irfft` (`HK_FFT_RFFT_MIN_N <= rows <=
-//   HK_FFT_COLS_MAX_ROWS`, pair-of-columns packing for even `inner` and
-//   even/odd row packing for odd `inner`).
+//   HK_FFT_COLS_MAX_ROWS`, using even/odd row packing for all `inner >= 2` so
+//   each column transforms independently with no cross-channel rounding leak).
 // - `fft_smooth_inexact_c128`: single-transform 2-3-5 smooth composite
 //   `complex128` and `float64` `fft` / `ifft` (`1 <= n <= HK_FFT_MAX_N`) and
 //   even smooth `rfft` / `irfft` (`HK_FFT_RFFT_MIN_N <= n <= HK_FFT_MAX_N`).
@@ -21,15 +21,21 @@
 // - Direct 2D `fft2` / `ifft2` / `rfft2` / `irfft2`: chains row 1D FFTs and
 //   `fft_cols_inexact_c128` below the transpose threshold, and uses
 //   padded-stride cache-blocked transposes + 1D row FFTs above it (and for
-//   smooth `s[0]` and `complex64` / `float32`).
+//   smooth `s[0]` and `complex64` / `float32`). When `s=` crops rows or
+//   columns, the cut region is scanned for non-finite/huge values and declined
+//   to NumPy so warnings match. On NumPy versions whose `ifft2`/`irfft2`
+//   ignore `out=`, calls passing `out=` decline to NumPy.
 // - Supports `n=` / `s=` truncation and zero-padding for positive lengths.
 //
-// Twiddle tables are computed once lazily and published lock-free. Large scratch
-// buffers live in a thread-local buffer offset away from 4K page boundaries to
-// prevent L1D cache-set aliasing against NumPy's mmap-aligned output arrays on
-// x86-64.
+// Power-of-two twiddle tables are computed once lazily and published lock-free.
+// Smooth 2-3-5 twiddle tables live in a byte-bounded, refcounted LRU cache
+// cleared on `uninstall()` / `set_inexact(False)`. Large scratch buffers live
+// in a thread-local buffer freed on thread exit via `pthread_key_t`, offset
+// away from 4K page boundaries to prevent L1D cache-set aliasing against
+// NumPy's mmap-aligned output arrays on x86-64.
 #include "binding.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 
 #ifndef M_PI
@@ -65,15 +71,21 @@ _Static_assert(HK_FFT_MAX_N == ((size_t)1 << HK_FFT_MAX_LOG2),
 #define HK_FFT2_TRANSPOSE_MIN_COLS 512
 // Row/column tile width for cache-blocked 2D transposes.
 #define HK_FFT2_TILE_B 16
-// Open-addressed hash cache slots for smooth 2-3-5 twiddle tables.
-#define HK_FFT_SMOOTH_CACHE_SLOTS 512
-#define HK_FFT_SMOOTH_PROBE_STEPS 16
+// Byte and entry caps for the refcounted LRU smooth 2-3-5 twiddle cache.
+// 16 MiB holds any single smooth length up to HK_FFT_MAX_N (including both
+// c2c(half) and rfft(n) at once, <= 12 MiB) while bounding multi-length sweeps.
+#define HK_FFT_SMOOTH_CACHE_MAX_BYTES ((size_t)16u * 1024u * 1024u)
+#define HK_FFT_SMOOTH_CACHE_MAX_ENTRIES 64u
 
-typedef struct {
-    _Atomic size_t n;
-    _Atomic(double _Complex *) c2c;
-    _Atomic(double *) rfft;
-} hk_smooth_slot;
+typedef struct hk_smooth_entry {
+    size_t n;
+    bool is_rfft;
+    size_t bytes;
+    void *data;
+    _Atomic size_t refs;
+    struct hk_smooth_entry *prev;
+    struct hk_smooth_entry *next;
+} hk_smooth_entry;
 
 // Power-of-two caches indexed by log2(n) (c128 and c64).
 static _Atomic(double _Complex *) c128_c2c_twiddles[HK_FFT_MAX_LOG2 + 1];
@@ -81,13 +93,55 @@ static _Atomic(double *) c128_rfft_twiddles[HK_FFT_MAX_LOG2 + 1];
 static _Atomic(float _Complex *) c64_c2c_twiddles[HK_FFT_MAX_LOG2 + 1];
 static _Atomic(float *) c64_rfft_twiddles[HK_FFT_MAX_LOG2 + 1];
 
-// Smooth 2-3-5 twiddle cache.
-static hk_smooth_slot smooth_cache[HK_FFT_SMOOTH_CACHE_SLOTS];
+// Refcounted byte-bounded LRU cache for smooth 2-3-5 twiddle tables.
+static pthread_mutex_t smooth_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t smooth_atfork_once = PTHREAD_ONCE_INIT;
+static hk_smooth_entry *smooth_head = NULL;
+static hk_smooth_entry *smooth_tail = NULL;
+static size_t smooth_total_bytes = 0;
+static size_t smooth_count = 0;
+
+// Recorded at hook apply time so NumPy 2.3/2.4 (whose ifft2/irfft2 ignore
+// `out=`) stay on NumPy when `out=` is passed.
+static bool ifft2_honors_out = false;
+static bool irfft2_honors_out = false;
 
 // Thread-local reusable byte scratch (with 64B alignment + 4K offset skew).
+// Kept in TLS as well as in the pthread key so the hot path avoids pthread
+// overhead and LeakSanitizer sees the main thread's buffer as a live root,
+// while the pthread key destructor frees worker threads' buffers on exit.
+static pthread_key_t fft_scratch_key;
+static pthread_once_t fft_scratch_once = PTHREAD_ONCE_INIT;
+static bool fft_scratch_key_ok = false;
 static _Thread_local void *tls_scratch_raw = NULL;
 static _Thread_local void *tls_scratch_ptr = NULL;
 static _Thread_local size_t tls_scratch_bytes = 0;
+
+static void free_fft_scratch(void *raw) {
+    free(raw);
+    if (tls_scratch_raw == raw) {
+        tls_scratch_raw = NULL;
+        tls_scratch_ptr = NULL;
+        tls_scratch_bytes = 0;
+    }
+}
+
+static void init_fft_scratch_key(void) {
+    fft_scratch_key_ok = (pthread_key_create(&fft_scratch_key, free_fft_scratch) == 0);
+}
+
+static void free_current_thread_scratch(void) {
+    if (tls_scratch_raw != NULL) {
+        void *raw = tls_scratch_raw;
+        tls_scratch_raw = NULL;
+        tls_scratch_ptr = NULL;
+        tls_scratch_bytes = 0;
+        if (fft_scratch_key_ok) {
+            (void)pthread_setspecific(fft_scratch_key, NULL);
+        }
+        free(raw);
+    }
+}
 
 static inline unsigned hk_log2_pow2(size_t n) {
     unsigned p = 0;
@@ -144,9 +198,16 @@ static inline bool hk_fft_add_ok(size_t a, size_t b, size_t *out) {
 // set aliasing with page-aligned mmap outputs on x86-64.
 static void *get_tls_scratch_bytes(size_t min_bytes) {
     if (min_bytes <= tls_scratch_bytes && tls_scratch_ptr != NULL) return tls_scratch_ptr;
+    if (min_bytes > SIZE_MAX - 1088u) return NULL;
+    pthread_once(&fft_scratch_once, init_fft_scratch_key);
+    if (!fft_scratch_key_ok) return NULL;
     const size_t alloc_bytes = min_bytes + 1088u;
     void *raw = malloc(alloc_bytes);
     if (raw == NULL) return NULL;
+    if (pthread_setspecific(fft_scratch_key, raw) != 0) {
+        free(raw);
+        return NULL;
+    }
     free(tls_scratch_raw);
     tls_scratch_raw = raw;
     uintptr_t p = ((uintptr_t)raw + 63u) & ~(uintptr_t)63u;
@@ -317,24 +378,56 @@ static const float *get_c64_pow2_rfft_twiddles(size_t n) {
     return built;
 }
 
-// Find or claim a slot in `smooth_cache` for positive `n`. Returns NULL if all
-// probe slots are occupied by other lengths (callers fall back to transient malloc).
-static hk_smooth_slot *find_or_claim_smooth_slot(size_t n) {
-    const size_t h = (n * 2654435761u) & (HK_FFT_SMOOTH_CACHE_SLOTS - 1);
-    for (size_t step = 0; step < HK_FFT_SMOOTH_PROBE_STEPS; step++) {
-        hk_smooth_slot *slot = &smooth_cache[(h + step) & (HK_FFT_SMOOTH_CACHE_SLOTS - 1)];
-        size_t cur = atomic_load_explicit(&slot->n, memory_order_acquire);
-        if (cur == n) return slot;
-        if (cur == 0) {
-            size_t expected = 0;
-            if (atomic_compare_exchange_strong_explicit(
-                    &slot->n, &expected, n, memory_order_acq_rel, memory_order_acquire) ||
-                expected == n) {
-                return slot;
-            }
-        }
+// ---- Smooth 2-3-5 refcounted LRU twiddle cache ---------------------------
+
+static void smooth_atfork_prepare(void) {
+    pthread_mutex_lock(&smooth_lock);
+}
+
+static void smooth_atfork_parent(void) {
+    pthread_mutex_unlock(&smooth_lock);
+}
+
+static void smooth_atfork_child(void) {
+    pthread_mutex_init(&smooth_lock, NULL);
+}
+
+static void smooth_register_atfork(void) {
+    pthread_atfork(smooth_atfork_prepare, smooth_atfork_parent, smooth_atfork_child);
+}
+
+static void smooth_unlink(hk_smooth_entry *e) {
+    if (e->prev != NULL) {
+        e->prev->next = e->next;
+    } else {
+        smooth_head = e->next;
     }
-    return NULL;
+    if (e->next != NULL) {
+        e->next->prev = e->prev;
+    } else {
+        smooth_tail = e->prev;
+    }
+    e->prev = NULL;
+    e->next = NULL;
+}
+
+static void smooth_push_front(hk_smooth_entry *e) {
+    e->prev = NULL;
+    e->next = smooth_head;
+    if (smooth_head != NULL) {
+        smooth_head->prev = e;
+    } else {
+        smooth_tail = e;
+    }
+    smooth_head = e;
+}
+
+static void smooth_release(hk_smooth_entry *e) {
+    if (e == NULL) return;
+    if (atomic_fetch_sub_explicit(&e->refs, 1, memory_order_acq_rel) == 1) {
+        free(e->data);
+        free(e);
+    }
 }
 
 // Factorize 2-3-5 smooth `n` in exact `fft_smooth_inexact_c128` order:
@@ -391,59 +484,8 @@ static double _Complex *build_smooth_c2c_twiddles(size_t n) {
     return (double _Complex *)raw;
 }
 
-static const double _Complex *get_smooth_c2c_twiddles(size_t n, bool *owned) {
-    hk_smooth_slot *slot = find_or_claim_smooth_slot(n);
-    if (slot != NULL) {
-        double _Complex *cached = atomic_load_explicit(&slot->c2c, memory_order_acquire);
-        if (cached != NULL) {
-            *owned = false;
-            return cached;
-        }
-        double _Complex *built = build_smooth_c2c_twiddles(n);
-        if (built == NULL) return NULL;
-        double _Complex *expected = NULL;
-        if (!atomic_compare_exchange_strong_explicit(
-                &slot->c2c, &expected, built, memory_order_release, memory_order_acquire)) {
-            free(built);
-            *owned = false;
-            return expected;
-        }
-        *owned = false;
-        return built;
-    }
-    double _Complex *built = build_smooth_c2c_twiddles(n);
-    *owned = (built != NULL);
-    return built;
-}
-
-// Return W_N^k = (cos(2*pi*k/N), -sin(2*pi*k/N)) for k = 0 .. ((N/2 + 1) >> 1) - 1.
-static const double *get_smooth_rfft_twiddles(size_t n, bool *owned) {
+static double *build_smooth_rfft_twiddles(size_t n) {
     const size_t pair_end = ((n >> 1) + 1u) >> 1;
-    hk_smooth_slot *slot = find_or_claim_smooth_slot(n);
-    if (slot != NULL) {
-        double *cached = atomic_load_explicit(&slot->rfft, memory_order_acquire);
-        if (cached != NULL) {
-            *owned = false;
-            return cached;
-        }
-        double *built = (double *)malloc(2 * pair_end * sizeof(double));
-        if (built == NULL) return NULL;
-        const double step = -2.0 * M_PI / (double)n;
-        for (size_t k = 0; k < pair_end; k++) {
-            const double angle = step * (double)k;
-            built[2 * k] = cos(angle);
-            built[2 * k + 1] = sin(angle);
-        }
-        double *expected = NULL;
-        if (!atomic_compare_exchange_strong_explicit(
-                &slot->rfft, &expected, built, memory_order_release, memory_order_acquire)) {
-            free(built);
-            *owned = false;
-            return expected;
-        }
-        *owned = false;
-        return built;
-    }
     double *built = (double *)malloc(2 * pair_end * sizeof(double));
     if (built == NULL) return NULL;
     const double step = -2.0 * M_PI / (double)n;
@@ -452,8 +494,117 @@ static const double *get_smooth_rfft_twiddles(size_t n, bool *owned) {
         built[2 * k] = cos(angle);
         built[2 * k + 1] = sin(angle);
     }
-    *owned = true;
     return built;
+}
+
+static hk_smooth_entry *acquire_smooth_entry(size_t n, bool is_rfft) {
+    pthread_once(&smooth_atfork_once, smooth_register_atfork);
+
+    pthread_mutex_lock(&smooth_lock);
+    for (hk_smooth_entry *cur = smooth_head; cur != NULL; cur = cur->next) {
+        if (cur->n == n && cur->is_rfft == is_rfft) {
+            if (cur != smooth_head) {
+                smooth_unlink(cur);
+                smooth_push_front(cur);
+            }
+            atomic_fetch_add_explicit(&cur->refs, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&smooth_lock);
+            return cur;
+        }
+    }
+    pthread_mutex_unlock(&smooth_lock);
+
+    const size_t pair_end = ((n >> 1) + 1u) >> 1;
+    const size_t bytes = is_rfft ? (2 * pair_end * sizeof(double)) : (2 * n * sizeof(double));
+    void *data = is_rfft ? (void *)build_smooth_rfft_twiddles(n) : (void *)build_smooth_c2c_twiddles(n);
+    if (data == NULL) return NULL;
+    hk_smooth_entry *entry = (hk_smooth_entry *)malloc(sizeof(hk_smooth_entry));
+    if (entry == NULL) {
+        free(data);
+        return NULL;
+    }
+    entry->n = n;
+    entry->is_rfft = is_rfft;
+    entry->bytes = bytes;
+    entry->data = data;
+    atomic_init(&entry->refs, 1);
+    entry->prev = NULL;
+    entry->next = NULL;
+
+    if (bytes > HK_FFT_SMOOTH_CACHE_MAX_BYTES) {
+        return entry;
+    }
+
+    hk_smooth_entry *evicted = NULL;
+    pthread_mutex_lock(&smooth_lock);
+    for (hk_smooth_entry *cur = smooth_head; cur != NULL; cur = cur->next) {
+        if (cur->n == n && cur->is_rfft == is_rfft) {
+            if (cur != smooth_head) {
+                smooth_unlink(cur);
+                smooth_push_front(cur);
+            }
+            atomic_fetch_add_explicit(&cur->refs, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&smooth_lock);
+            free(entry->data);
+            free(entry);
+            return cur;
+        }
+    }
+    while (smooth_tail != NULL &&
+           (smooth_total_bytes + bytes > HK_FFT_SMOOTH_CACHE_MAX_BYTES ||
+            smooth_count >= HK_FFT_SMOOTH_CACHE_MAX_ENTRIES)) {
+        hk_smooth_entry *victim = smooth_tail;
+        smooth_unlink(victim);
+        smooth_total_bytes -= victim->bytes;
+        smooth_count--;
+        victim->next = evicted;
+        evicted = victim;
+    }
+    atomic_init(&entry->refs, 2);
+    smooth_push_front(entry);
+    smooth_total_bytes += bytes;
+    smooth_count++;
+    pthread_mutex_unlock(&smooth_lock);
+
+    while (evicted != NULL) {
+        hk_smooth_entry *next = evicted->next;
+        smooth_release(evicted);
+        evicted = next;
+    }
+    return entry;
+}
+
+static const double _Complex *get_smooth_c2c_twiddles(size_t n, hk_smooth_entry **handle_out) {
+    hk_smooth_entry *entry = acquire_smooth_entry(n, false);
+    *handle_out = entry;
+    return entry != NULL ? (const double _Complex *)entry->data : NULL;
+}
+
+// Return W_N^k = (cos(2*pi*k/N), -sin(2*pi*k/N)) for k = 0 .. ((N/2 + 1) >> 1) - 1.
+static const double *get_smooth_rfft_twiddles(size_t n, hk_smooth_entry **handle_out) {
+    hk_smooth_entry *entry = acquire_smooth_entry(n, true);
+    *handle_out = entry;
+    return entry != NULL ? (const double *)entry->data : NULL;
+}
+
+void hk_fft_clear_caches(void) {
+    pthread_once(&smooth_atfork_once, smooth_register_atfork);
+    pthread_mutex_lock(&smooth_lock);
+    hk_smooth_entry *evicted = smooth_head;
+    smooth_head = NULL;
+    smooth_tail = NULL;
+    smooth_total_bytes = 0;
+    smooth_count = 0;
+    pthread_mutex_unlock(&smooth_lock);
+
+    while (evicted != NULL) {
+        hk_smooth_entry *next = evicted->next;
+        evicted->prev = NULL;
+        evicted->next = NULL;
+        smooth_release(evicted);
+        evicted = next;
+    }
+    free_current_thread_scratch();
 }
 
 // ---- Argument and buffer helpers ------------------------------------------
@@ -854,134 +1005,12 @@ static bool irfft_pack_f32(const float *inf, float *packf, const float *rtw, siz
 
 // ---- Non-last-axis rfft / irfft pack and unpack helpers -------------------
 
-// Unpack complex spectrum W[n, M] (from pair-of-columns packing of M pairs of
-// real columns) into half-spectrum out[half + 1, 2 * M].
-HK_TARGET_KERNEL_LEVEL
-static void rfft_cols_pair_unpack_f64(const double *wd, hk_any_f64 *outd,
-                                      size_t n, size_t m_pairs, double scale) {
-    const size_t half = n >> 1;
-    const size_t out_row_d = 4 * m_pairs;
-    const size_t w_row_d = 2 * m_pairs;
-    const double hscale = 0.5 * scale;
-
-    // k = 0 (DC)
-    hk_any_f64 *o0 = outd;
-    const double *w0 = wd;
-    for (size_t m = 0; m < m_pairs; m++) {
-        o0[4 * m]     = w0[2 * m] * scale;
-        o0[4 * m + 1] = 0.0;
-        o0[4 * m + 2] = w0[2 * m + 1] * scale;
-        o0[4 * m + 3] = 0.0;
-    }
-
-    // k = half (Nyquist)
-    hk_any_f64 *oh = outd + half * out_row_d;
-    const double *wh = wd + half * w_row_d;
-    for (size_t m = 0; m < m_pairs; m++) {
-        oh[4 * m]     = wh[2 * m] * scale;
-        oh[4 * m + 1] = 0.0;
-        oh[4 * m + 2] = wh[2 * m + 1] * scale;
-        oh[4 * m + 3] = 0.0;
-    }
-
-    // 1 <= k < half
-    for (size_t k = 1; k < half; k++) {
-        const size_t mk = n - k;
-        const double *wk = wd + k * w_row_d;
-        const double *wmk = wd + mk * w_row_d;
-        hk_any_f64 *ok = outd + k * out_row_d;
-        for (size_t m = 0; m < m_pairs; m++) {
-            const double wr1 = wk[2 * m];
-            const double wi1 = wk[2 * m + 1];
-            const double wr2 = wmk[2 * m];
-            const double wi2 = wmk[2 * m + 1];
-            ok[4 * m]     = (wr1 + wr2) * hscale;
-            ok[4 * m + 1] = (wi1 - wi2) * hscale;
-            ok[4 * m + 2] = (wi1 + wi2) * hscale;
-            ok[4 * m + 3] = (wr2 - wr1) * hscale;
-        }
-    }
-}
-
-// Pack M pairs of Hermitian half-spectra in[in_bins, 2 * M] into W[n, M].
-// Checks all input components (including ignored DC/Nyquist imaginary parts)
-// against the stricter 0x6FE exponent threshold before combining them.
-HK_TARGET_KERNEL_LEVEL
-static bool irfft_cols_pair_pack_f64(const hk_any_f64 *ind, double *wd,
-                                     size_t in_bins, size_t n, size_t m_pairs) {
-    const size_t half = n >> 1;
-    const size_t in_row_d = 4 * m_pairs;
-    const size_t w_row_d = 2 * m_pairs;
-
-    // k = 0 (DC)
-    double *w0 = wd;
-    for (size_t m = 0; m < m_pairs; m++) {
-        const double xr = ind[4 * m];
-        const double xi = ind[4 * m + 1];
-        const double yr = ind[4 * m + 2];
-        const double yi = ind[4 * m + 3];
-        if (hk_fft_pack_exp_too_large_f64(xr) || hk_fft_pack_exp_too_large_f64(xi) ||
-            hk_fft_pack_exp_too_large_f64(yr) || hk_fft_pack_exp_too_large_f64(yi)) {
-            return false;
-        }
-        w0[2 * m]     = xr;
-        w0[2 * m + 1] = yr;
-    }
-
-    // k = half (Nyquist)
-    double *wh = wd + half * w_row_d;
-    if (half < in_bins) {
-        const hk_any_f64 *ih = ind + half * in_row_d;
-        for (size_t m = 0; m < m_pairs; m++) {
-            const double xr = ih[4 * m];
-            const double xi = ih[4 * m + 1];
-            const double yr = ih[4 * m + 2];
-            const double yi = ih[4 * m + 3];
-            if (hk_fft_pack_exp_too_large_f64(xr) || hk_fft_pack_exp_too_large_f64(xi) ||
-                hk_fft_pack_exp_too_large_f64(yr) || hk_fft_pack_exp_too_large_f64(yi)) {
-                return false;
-            }
-            wh[2 * m]     = xr;
-            wh[2 * m + 1] = yr;
-        }
-    } else {
-        memset(wh, 0, w_row_d * sizeof(double));
-    }
-
-    // 1 <= k < half
-    for (size_t k = 1; k < half; k++) {
-        const size_t mk = n - k;
-        double *wk = wd + k * w_row_d;
-        double *wmk = wd + mk * w_row_d;
-        if (k < in_bins) {
-            const hk_any_f64 *ik = ind + k * in_row_d;
-            for (size_t m = 0; m < m_pairs; m++) {
-                const double xr = ik[4 * m];
-                const double xi = ik[4 * m + 1];
-                const double yr = ik[4 * m + 2];
-                const double yi = ik[4 * m + 3];
-                if (hk_fft_pack_exp_too_large_f64(xr) || hk_fft_pack_exp_too_large_f64(xi) ||
-                    hk_fft_pack_exp_too_large_f64(yr) || hk_fft_pack_exp_too_large_f64(yi)) {
-                    return false;
-                }
-                wk[2 * m]      = xr - yi;
-                wk[2 * m + 1]  = xi + yr;
-                wmk[2 * m]     = xr + yi;
-                wmk[2 * m + 1] = yr - xi;
-            }
-        } else {
-            memset(wk, 0, w_row_d * sizeof(double));
-            memset(wmk, 0, w_row_d * sizeof(double));
-        }
-    }
-    return true;
-}
-
-// Even/odd row pack for odd-column `rfft(..., axis!=last)`:
+// Even/odd row pack for non-last-axis `rfft(..., axis!=last)` (all inner >= 2,
+// keeping each column independent so rounding errors cannot leak across channels):
 // z[r, c] = (a[2*r, c], a[2*r+1, c]) with zero padding when 2*r+i >= in_rows.
 HK_TARGET_KERNEL_LEVEL
-static void rfft_cols_odd_pack_f64(const hk_any_f64 *ind, double *zd,
-                                   size_t in_rows, size_t n, size_t cols) {
+static void rfft_cols_pack_f64(const hk_any_f64 *ind, double *zd,
+                               size_t in_rows, size_t n, size_t cols) {
     const size_t half = n >> 1;
     const size_t full_pairs = (in_rows < n ? in_rows : n) >> 1;
     for (size_t r = 0; r < full_pairs; r++) {
@@ -1010,8 +1039,8 @@ static void rfft_cols_odd_pack_f64(const hk_any_f64 *ind, double *zd,
 
 // In-place cross-column Sorensen unpack on out[half + 1, cols] for even `half`.
 HK_TARGET_KERNEL_LEVEL
-static void rfft_cols_odd_unpack_f64(hk_any_f64 *outd, const double *rtw,
-                                     size_t half, size_t cols, double scale) {
+static void rfft_cols_unpack_f64(hk_any_f64 *outd, const double *rtw,
+                                 size_t half, size_t cols, double scale) {
     const size_t row_d = 2 * cols;
     const double hscale = 0.5 * scale;
 
@@ -1061,11 +1090,13 @@ static void rfft_cols_odd_unpack_f64(hk_any_f64 *outd, const double *rtw,
     }
 }
 
-// Cross-column Hermitian pack for odd-column `irfft(..., axis!=last)`.
-// Checks all input components against the stricter 0x6FE exponent threshold.
+// Cross-column Hermitian pack for non-last-axis `irfft(..., axis!=last)` (all
+// inner >= 2, keeping each column independent). Checks all input components
+// (including ignored DC/Nyquist imaginary parts) against the stricter 0x6FE
+// exponent threshold before combining them.
 HK_TARGET_KERNEL_LEVEL
-static bool irfft_cols_odd_pack_f64(const hk_any_f64 *ind, double *zd, const double *rtw,
-                                    size_t in_bins, size_t half, size_t cols) {
+static bool irfft_cols_pack_f64(const hk_any_f64 *ind, double *zd, const double *rtw,
+                                size_t in_bins, size_t half, size_t cols) {
     const size_t row_d = 2 * cols;
 
     // k = 0 and k = half
@@ -1150,8 +1181,8 @@ static bool irfft_cols_odd_pack_f64(const hk_any_f64 *ind, double *zd, const dou
 }
 
 HK_TARGET_KERNEL_LEVEL
-static void irfft_cols_odd_unpack_f64(const double *tmpd, hk_any_f64 *outd,
-                                      size_t half, size_t cols) {
+static void irfft_cols_unpack_f64(const double *tmpd, hk_any_f64 *outd,
+                                  size_t half, size_t cols) {
     for (size_t r = 0; r < half; r++) {
         const double *src = tmpd + r * (2 * cols);
         hk_any_f64 *d0 = outd + (2 * r) * cols;
@@ -1440,7 +1471,6 @@ typedef struct {
     bool is_inverse;
     bool rfft_fast;
     bool need_copy;
-    bool even_cols;
     _Atomic size_t status;
 } fft_batch_ctx;
 
@@ -1545,37 +1575,18 @@ static void fft_batch_par_job(int tid, int n_threads, void *opaque) {
         if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
         double _Complex *scratch = work;
         double _Complex *aux_buf = work + c->kern_scratch_elems;
-        double _Complex *in_buf = (c->even_cols && c->need_copy) ? (aux_buf + c->extra_elems) : NULL;
         const size_t in_slice_d = c->in_dim * c->inner;
         for (size_t o = o0; o < o1 && local_status == 0; o++) {
             if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
             const double *slice_raw = (const double *)c->in_base + o * in_slice_d;
             double _Complex *slice_out = (double _Complex *)c->out_base + o * c->out_slice_elems;
-            if (c->even_cols) {
-                const double _Complex *z_in;
-                if (c->need_copy) {
-                    const size_t copy_elems = c->in_dim * c->k_cols;
-                    memcpy(in_buf, slice_raw, copy_elems * sizeof(double _Complex));
-                    memset(in_buf + copy_elems, 0, (c->extra_elems - copy_elems) * sizeof(double _Complex));
-                    z_in = in_buf;
-                } else {
-                    z_in = (const double _Complex *)slice_raw;
-                }
-                local_status = hk_fn_fft_cols_inexact_c128(z_in, (const double _Complex *)c->tw, aux_buf,
-                                                     scratch, c->n, c->k_cols, -1, 1.0);
-                if (local_status == 0) {
-                    rfft_cols_pair_unpack_f64((const double *)aux_buf, (hk_any_f64 *)slice_out,
-                                              c->n, c->k_cols, c->scale);
-                }
-            } else {
-                rfft_cols_odd_pack_f64((const hk_any_f64 *)slice_raw, (double *)aux_buf,
-                                       c->in_dim, c->n, c->inner);
-                local_status = hk_fn_fft_cols_inexact_c128(aux_buf, (const double _Complex *)c->tw, slice_out,
-                                                     scratch, c->half, c->inner, -1, 1.0);
-                if (local_status == 0) {
-                    rfft_cols_odd_unpack_f64((hk_any_f64 *)slice_out, (const double *)c->rtw,
-                                             c->half, c->inner, c->scale);
-                }
+            rfft_cols_pack_f64((const hk_any_f64 *)slice_raw, (double *)aux_buf,
+                               c->in_dim, c->n, c->inner);
+            local_status = hk_fn_fft_cols_inexact_c128(aux_buf, (const double _Complex *)c->tw, slice_out,
+                                                       scratch, c->half, c->inner, -1, 1.0);
+            if (local_status == 0) {
+                rfft_cols_unpack_f64((hk_any_f64 *)slice_out, (const double *)c->rtw,
+                                     c->half, c->inner, c->scale);
             }
         }
         break;
@@ -1640,35 +1651,24 @@ static void fft_batch_par_job(int tid, int n_threads, void *opaque) {
         if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
         double _Complex *scratch = work;
         double _Complex *pack_buf = work + c->kern_scratch_elems;
-        double _Complex *tmp_buf = c->even_cols ? NULL : (pack_buf + c->extra_elems);
+        double _Complex *tmp_buf = pack_buf + c->extra_elems;
         const size_t in_slice_elems = c->in_bins * c->inner;
         const size_t out_slice_d = c->n * c->inner;
         for (size_t o = o0; o < o1 && local_status == 0; o++) {
             if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
             const double _Complex *slice_in = (const double _Complex *)c->in_base + o * in_slice_elems;
             double *slice_out = (double *)c->out_base + o * out_slice_d;
-            if (c->even_cols) {
-                if (!irfft_cols_pair_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
-                                              c->in_bins, c->n, c->k_cols)) {
-                    local_status = HK_KERNEL_DECLINED;
-                    break;
-                }
-                local_status = hk_fn_fft_cols_inexact_c128(pack_buf, (const double _Complex *)c->tw,
-                                                     (double _Complex *)slice_out,
-                                                     scratch, c->n, c->k_cols, 1, c->scale);
-            } else {
-                if (!irfft_cols_odd_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
-                                             (const double *)c->rtw, c->in_bins, c->half, c->inner)) {
-                    local_status = HK_KERNEL_DECLINED;
-                    break;
-                }
-                local_status = hk_fn_fft_cols_inexact_c128(pack_buf, (const double _Complex *)c->tw,
-                                                     tmp_buf, scratch,
-                                                     c->half, c->inner, 1, c->scale * 2.0);
-                if (local_status == 0) {
-                    irfft_cols_odd_unpack_f64((const double *)tmp_buf, (hk_any_f64 *)slice_out,
-                                              c->half, c->inner);
-                }
+            if (!irfft_cols_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
+                                     (const double *)c->rtw, c->in_bins, c->half, c->inner)) {
+                local_status = HK_KERNEL_DECLINED;
+                break;
+            }
+            local_status = hk_fn_fft_cols_inexact_c128(pack_buf, (const double _Complex *)c->tw,
+                                                       tmp_buf, scratch,
+                                                       c->half, c->inner, 1, c->scale * 2.0);
+            if (local_status == 0) {
+                irfft_cols_unpack_f64((const double *)tmp_buf, (hk_any_f64 *)slice_out,
+                                      c->half, c->inner);
             }
         }
         break;
@@ -1924,12 +1924,12 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
         counter = is_inverse ? HK_IFFT_SMOOTH_INEXACT_C128 : HK_FFT_SMOOTH_INEXACT_C128;
         const bool rfft_fast = is_real_in && in_dim >= n && n >= HK_FFT_RFFT_MIN_N && (n & 1u) == 0;
         const size_t k_n = rfft_fast ? (n >> 1) : n;
-        bool own_tw = false, own_rtw = false;
-        const double _Complex *tw = get_smooth_c2c_twiddles(k_n, &own_tw);
-        const double *rtw = rfft_fast ? get_smooth_rfft_twiddles(n, &own_rtw) : NULL;
+        hk_smooth_entry *tw_handle = NULL, *rtw_handle = NULL;
+        const double _Complex *tw = get_smooth_c2c_twiddles(k_n, &tw_handle);
+        const double *rtw = rfft_fast ? get_smooth_rfft_twiddles(n, &rtw_handle) : NULL;
         if (tw == NULL || (rfft_fast && rtw == NULL)) {
-            if (own_tw) free((void *)tw);
-            if (own_rtw) free((void *)rtw);
+            smooth_release(tw_handle);
+            smooth_release(rtw_handle);
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
@@ -1951,8 +1951,8 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
         } else {
             double _Complex *work = alloc_work_c128(k_n + copy_elems, stack_buf);
             if (work == NULL) {
-                if (own_tw) free((void *)tw);
-                if (own_rtw) free((void *)rtw);
+                smooth_release(tw_handle);
+                smooth_release(rtw_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -1982,8 +1982,8 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
             }
             if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (own_tw) free((void *)tw);
-        if (own_rtw) free((void *)rtw);
+        smooth_release(tw_handle);
+        smooth_release(rtw_handle);
     } else {
         counter = is_inverse ? HK_IFFT_INEXACT_C128 : HK_FFT_INEXACT_C128;
         const bool rfft_fast = is_real_in && in_dim >= n && n >= HK_FFT_RFFT_MIN_N;
@@ -2124,29 +2124,19 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
 
     if (use_cols) {
         counter = HK_RFFT_COLS_INEXACT_F64;
-        const bool even_cols = (inner & 1u) == 0;
-        const size_t k_n = even_cols ? n : half;
-        const size_t k_cols = even_cols ? (inner >> 1) : inner;
-        const double _Complex *tw = get_c128_pow2_twiddles(k_n);
-        const double *rtw = even_cols ? NULL : get_c128_pow2_rfft_twiddles(n);
-        if (tw == NULL || (!even_cols && rtw == NULL)) {
+        const double _Complex *tw = get_c128_pow2_twiddles(half);
+        const double *rtw = get_c128_pow2_rfft_twiddles(n);
+        if (tw == NULL || rtw == NULL) {
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
-        const size_t cap_cols = k_cols < HK_FFT_COLS_SCRATCH_CAP ? k_cols : HK_FFT_COLS_SCRATCH_CAP;
+        const size_t cap_cols = inner < HK_FFT_COLS_SCRATCH_CAP ? inner : HK_FFT_COLS_SCRATCH_CAP;
         size_t kern_scratch_elems = 0, extra_elems = 0, work_elems = 0;
-        const bool need_buf = !even_cols || (in_dim < n);
-        if (!hk_fft_mul_ok(k_n, cap_cols, &kern_scratch_elems) ||
-            !hk_fft_mul_ok(k_n, k_cols, &extra_elems) ||
+        if (!hk_fft_mul_ok(half, cap_cols, &kern_scratch_elems) ||
+            !hk_fft_mul_ok(half, inner, &extra_elems) ||
             !hk_fft_add_ok(kern_scratch_elems, extra_elems, &work_elems)) {
             Py_DECREF(out);
             HK_DECLINE(NULL);
-        }
-        if (even_cols && need_buf) {
-            if (!hk_fft_add_ok(work_elems, extra_elems, &work_elems)) {
-                Py_DECREF(out);
-                HK_DECLINE(NULL);
-            }
         }
         const double *in_base = (const double *)PyArray_DATA(a);
         const size_t in_slice_d = in_dim * inner;
@@ -2157,9 +2147,9 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
             fft_batch_ctx ctx = {
                 .kind = FFT_JOB_RFFT_COLS, .in_base = in_base, .out_base = out_base, .tw = tw, .rtw = rtw,
                 .outer = outer, .inner = inner, .in_dim = in_dim, .n = n, .half = half,
-                .k_n = k_n, .k_cols = k_cols, .out_slice_elems = out_slice_elems,
+                .k_n = half, .k_cols = inner, .out_slice_elems = out_slice_elems,
                 .kern_scratch_elems = kern_scratch_elems, .extra_elems = extra_elems, .work_elems = work_elems,
-                .scale = scale, .even_cols = even_cols, .need_copy = (in_dim < n),
+                .scale = scale,
             };
             status = run_fft_batch_par(batch_nt, &ctx);
         } else {
@@ -2170,33 +2160,15 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
             }
             double _Complex *scratch = work;
             double _Complex *aux_buf = work + kern_scratch_elems;
-            double _Complex *in_buf = (even_cols && need_buf) ? (aux_buf + extra_elems) : NULL;
             PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
             for (size_t o = 0; o < outer && status == 0; o++) {
                 const double *slice_raw = in_base + o * in_slice_d;
                 double _Complex *slice_out = out_base + o * out_slice_elems;
-                if (even_cols) {
-                    const double _Complex *z_in;
-                    if (in_dim < n) {
-                        const size_t copy_elems = in_dim * k_cols;
-                        memcpy(in_buf, slice_raw, copy_elems * sizeof(double _Complex));
-                        memset(in_buf + copy_elems, 0, (extra_elems - copy_elems) * sizeof(double _Complex));
-                        z_in = in_buf;
-                    } else {
-                        z_in = (const double _Complex *)slice_raw;
-                    }
-                    status = hk_fn_fft_cols_inexact_c128(z_in, tw, aux_buf, scratch, n, k_cols, -1, 1.0);
-                    if (status == 0) {
-                        rfft_cols_pair_unpack_f64((const double *)aux_buf, (hk_any_f64 *)slice_out,
-                                                  n, k_cols, scale);
-                    }
-                } else {
-                    rfft_cols_odd_pack_f64((const hk_any_f64 *)slice_raw, (double *)aux_buf,
-                                           in_dim, n, inner);
-                    status = hk_fn_fft_cols_inexact_c128(aux_buf, tw, slice_out, scratch, half, inner, -1, 1.0);
-                    if (status == 0) {
-                        rfft_cols_odd_unpack_f64((hk_any_f64 *)slice_out, rtw, half, inner, scale);
-                    }
+                rfft_cols_pack_f64((const hk_any_f64 *)slice_raw, (double *)aux_buf,
+                                   in_dim, n, inner);
+                status = hk_fn_fft_cols_inexact_c128(aux_buf, tw, slice_out, scratch, half, inner, -1, 1.0);
+                if (status == 0) {
+                    rfft_cols_unpack_f64((hk_any_f64 *)slice_out, rtw, half, inner, scale);
                 }
             }
             if (saved != NULL) PyEval_RestoreThread(saved);
@@ -2250,12 +2222,12 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
         }
     } else if (use_smooth) {
         counter = HK_RFFT_SMOOTH_INEXACT_F64;
-        bool own_tw = false, own_rtw = false;
-        const double _Complex *tw_half = get_smooth_c2c_twiddles(half, &own_tw);
-        const double *rtw = get_smooth_rfft_twiddles(n, &own_rtw);
+        hk_smooth_entry *tw_handle = NULL, *rtw_handle = NULL;
+        const double _Complex *tw_half = get_smooth_c2c_twiddles(half, &tw_handle);
+        const double *rtw = get_smooth_rfft_twiddles(n, &rtw_handle);
         if (tw_half == NULL || rtw == NULL) {
-            if (own_tw) free((void *)tw_half);
-            if (own_rtw) free((void *)rtw);
+            smooth_release(tw_handle);
+            smooth_release(rtw_handle);
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
@@ -2276,8 +2248,8 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
         } else {
             double _Complex *work = alloc_work_c128(half + pad_c128, stack_buf);
             if (work == NULL) {
-                if (own_tw) free((void *)tw_half);
-                if (own_rtw) free((void *)rtw);
+                smooth_release(tw_handle);
+                smooth_release(rtw_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -2300,8 +2272,8 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
             }
             if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (own_tw) free((void *)tw_half);
-        if (own_rtw) free((void *)rtw);
+        smooth_release(tw_handle);
+        smooth_release(rtw_handle);
     } else {
         counter = HK_RFFT_INEXACT_F64;
         const double _Complex *tw_half = get_c128_pow2_twiddles(half);
@@ -2433,28 +2405,20 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
     const int batch_nt = outer >= 2 ? hk_choose_threads(total_elems, outer, HK_PAR_MIN_FFT, HK_PAR_CHUNK_FFT) : 1;
     if (use_cols) {
         counter = HK_IRFFT_COLS_INEXACT_C128;
-        const bool even_cols = (inner & 1u) == 0;
-        const size_t k_n = even_cols ? n : half;
-        const size_t k_cols = even_cols ? (inner >> 1) : inner;
-        const double _Complex *tw = get_c128_pow2_twiddles(k_n);
-        const double *rtw = even_cols ? NULL : get_c128_pow2_rfft_twiddles(n);
-        if (tw == NULL || (!even_cols && rtw == NULL)) {
+        const double _Complex *tw = get_c128_pow2_twiddles(half);
+        const double *rtw = get_c128_pow2_rfft_twiddles(n);
+        if (tw == NULL || rtw == NULL) {
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
-        const size_t cap_cols = k_cols < HK_FFT_COLS_SCRATCH_CAP ? k_cols : HK_FFT_COLS_SCRATCH_CAP;
+        const size_t cap_cols = inner < HK_FFT_COLS_SCRATCH_CAP ? inner : HK_FFT_COLS_SCRATCH_CAP;
         size_t kern_scratch_elems = 0, pack_elems = 0, work_elems = 0;
-        if (!hk_fft_mul_ok(k_n, cap_cols, &kern_scratch_elems) ||
-            !hk_fft_mul_ok(k_n, k_cols, &pack_elems) ||
-            !hk_fft_add_ok(kern_scratch_elems, pack_elems, &work_elems)) {
+        if (!hk_fft_mul_ok(half, cap_cols, &kern_scratch_elems) ||
+            !hk_fft_mul_ok(half, inner, &pack_elems) ||
+            !hk_fft_add_ok(kern_scratch_elems, pack_elems, &work_elems) ||
+            !hk_fft_add_ok(work_elems, pack_elems, &work_elems)) {
             Py_DECREF(out);
             HK_DECLINE(NULL);
-        }
-        if (!even_cols) {
-            if (!hk_fft_add_ok(work_elems, pack_elems, &work_elems)) {
-                Py_DECREF(out);
-                HK_DECLINE(NULL);
-            }
         }
         const double _Complex *in_base = (const double _Complex *)PyArray_DATA(a);
         const size_t in_slice_elems = in_bins * inner;
@@ -2465,9 +2429,9 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
             fft_batch_ctx ctx = {
                 .kind = FFT_JOB_IRFFT_COLS, .in_base = in_base, .out_base = out_base, .tw = tw, .rtw = rtw,
                 .outer = outer, .inner = inner, .in_bins = in_bins, .n = n, .half = half,
-                .k_n = k_n, .k_cols = k_cols, .kern_scratch_elems = kern_scratch_elems,
+                .k_n = half, .k_cols = inner, .kern_scratch_elems = kern_scratch_elems,
                 .extra_elems = pack_elems, .work_elems = work_elems,
-                .scale = scale, .even_cols = even_cols,
+                .scale = scale,
             };
             status = run_fft_batch_par(batch_nt, &ctx);
         } else {
@@ -2478,31 +2442,21 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
             }
             double _Complex *scratch = work;
             double _Complex *pack_buf = work + kern_scratch_elems;
-            double _Complex *tmp_buf = even_cols ? NULL : (pack_buf + pack_elems);
+            double _Complex *tmp_buf = pack_buf + pack_elems;
             PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
             for (size_t o = 0; o < outer && status == 0; o++) {
                 const double _Complex *slice_in = in_base + o * in_slice_elems;
                 double *slice_out = out_base + o * out_slice_d;
-                if (even_cols) {
-                    if (!irfft_cols_pair_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
-                                                 in_bins, n, k_cols)) {
-                        status = HK_KERNEL_DECLINED;
-                        break;
-                    }
-                    status = hk_fn_fft_cols_inexact_c128(pack_buf, tw, (double _Complex *)slice_out,
-                                                   scratch, n, k_cols, 1, scale);
-                } else {
-                    if (!irfft_cols_odd_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
-                                                 rtw, in_bins, half, inner)) {
-                        status = HK_KERNEL_DECLINED;
-                        break;
-                    }
-                    status = hk_fn_fft_cols_inexact_c128(pack_buf, tw, tmp_buf, scratch,
-                                                   half, inner, 1, scale * 2.0);
-                    if (status == 0) {
-                        irfft_cols_odd_unpack_f64((const double *)tmp_buf, (hk_any_f64 *)slice_out,
-                                                  half, inner);
-                    }
+                if (!irfft_cols_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
+                                         rtw, in_bins, half, inner)) {
+                    status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                status = hk_fn_fft_cols_inexact_c128(pack_buf, tw, tmp_buf, scratch,
+                                                     half, inner, 1, scale * 2.0);
+                if (status == 0) {
+                    irfft_cols_unpack_f64((const double *)tmp_buf, (hk_any_f64 *)slice_out,
+                                          half, inner);
                 }
             }
             if (saved != NULL) PyEval_RestoreThread(saved);
@@ -2556,12 +2510,12 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
         }
     } else if (use_smooth) {
         counter = HK_IRFFT_SMOOTH_INEXACT_C128;
-        bool own_tw = false, own_rtw = false;
-        const double _Complex *tw_half = get_smooth_c2c_twiddles(half, &own_tw);
-        const double *rtw = get_smooth_rfft_twiddles(n, &own_rtw);
+        hk_smooth_entry *tw_handle = NULL, *rtw_handle = NULL;
+        const double _Complex *tw_half = get_smooth_c2c_twiddles(half, &tw_handle);
+        const double *rtw = get_smooth_rfft_twiddles(n, &rtw_handle);
         if (tw_half == NULL || rtw == NULL) {
-            if (own_tw) free((void *)tw_half);
-            if (own_rtw) free((void *)rtw);
+            smooth_release(tw_handle);
+            smooth_release(rtw_handle);
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
@@ -2578,8 +2532,8 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
         } else {
             double _Complex *work = alloc_work_c128(n + pad_elems, stack_buf);
             if (work == NULL) {
-                if (own_tw) free((void *)tw_half);
-                if (own_rtw) free((void *)rtw);
+                smooth_release(tw_handle);
+                smooth_release(rtw_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -2607,8 +2561,8 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
             }
             if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (own_tw) free((void *)tw_half);
-        if (own_rtw) free((void *)rtw);
+        smooth_release(tw_handle);
+        smooth_release(rtw_handle);
     } else {
         counter = HK_IRFFT_INEXACT_C128;
         const double _Complex *tw_half = get_c128_pow2_twiddles(half);
@@ -2768,6 +2722,126 @@ static void copy_pad_2d_c128(const hk_any_f64 *ind, size_t in_rows, size_t in_co
     }
 }
 
+// Scan rows dropped by 2D `s[0] < in_rows` (across columns `[0, min(in_cols, s1))`)
+// using integer exponent bits so non-finite or overflow-risk values decline to
+// NumPy without touching FP exception flags. Matches NumPy's order of processing
+// the full input along the first axis before cropping the second.
+static bool cut_rows_have_large_f64(const void *in_base, bool is_real_in,
+                                    size_t outer, size_t in_rows, size_t in_cols,
+                                    size_t s0, size_t s1) {
+    const size_t copy_cols = in_cols < s1 ? in_cols : s1;
+    const size_t row_elems = is_real_in ? in_cols : (2u * in_cols);
+    const size_t check_elems = is_real_in ? copy_cols : (2u * copy_cols);
+    const hk_any_f64 *base = (const hk_any_f64 *)in_base;
+    const size_t slice_elems = in_rows * row_elems;
+    for (size_t o = 0; o < outer; o++) {
+        const hk_any_f64 *slice = base + o * slice_elems;
+        for (size_t r = s0; r < in_rows; r++) {
+            const hk_any_f64 *row = slice + r * row_elems;
+            for (size_t i = 0; i < check_elems; i++) {
+                if (hk_fft_exp_too_large_f64(row[i])) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool cut_rows_have_large_f32(const void *in_base, bool is_real_in,
+                                    size_t outer, size_t in_rows, size_t in_cols,
+                                    size_t s0, size_t s1) {
+    const size_t copy_cols = in_cols < s1 ? in_cols : s1;
+    const size_t row_elems = is_real_in ? in_cols : (2u * in_cols);
+    const size_t check_elems = is_real_in ? copy_cols : (2u * copy_cols);
+    const hk_any_f32 *base = (const hk_any_f32 *)in_base;
+    const size_t slice_elems = in_rows * row_elems;
+    for (size_t o = 0; o < outer; o++) {
+        const hk_any_f32 *slice = base + o * slice_elems;
+        for (size_t r = s0; r < in_rows; r++) {
+            const hk_any_f32 *row = slice + r * row_elems;
+            for (size_t i = 0; i < check_elems; i++) {
+                if (hk_fft_exp_too_large_f32(row[i])) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Scan columns dropped by `irfft2` `s[1]` (`need_cols < in_cols`) across rows
+// `[0, min(in_rows, s0))` using integer exponent bits.
+static bool cut_cols_have_large_c128(const void *in_base, size_t outer,
+                                     size_t in_rows, size_t in_cols,
+                                     size_t s0, size_t need_cols) {
+    const size_t copy_rows = in_rows < s0 ? in_rows : s0;
+    const size_t row_elems = 2u * in_cols;
+    const size_t start_elem = 2u * need_cols;
+    const hk_any_f64 *base = (const hk_any_f64 *)in_base;
+    const size_t slice_elems = in_rows * row_elems;
+    for (size_t o = 0; o < outer; o++) {
+        const hk_any_f64 *slice = base + o * slice_elems;
+        for (size_t r = 0; r < copy_rows; r++) {
+            const hk_any_f64 *row = slice + r * row_elems;
+            for (size_t i = start_elem; i < row_elems; i++) {
+                if (hk_fft_exp_too_large_f64(row[i])) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool cut_cols_have_large_c64(const void *in_base, size_t outer,
+                                    size_t in_rows, size_t in_cols,
+                                    size_t s0, size_t need_cols) {
+    const size_t copy_rows = in_rows < s0 ? in_rows : s0;
+    const size_t row_elems = 2u * in_cols;
+    const size_t start_elem = 2u * need_cols;
+    const hk_any_f32 *base = (const hk_any_f32 *)in_base;
+    const size_t slice_elems = in_rows * row_elems;
+    for (size_t o = 0; o < outer; o++) {
+        const hk_any_f32 *slice = base + o * slice_elems;
+        for (size_t r = 0; r < copy_rows; r++) {
+            const hk_any_f32 *row = slice + r * row_elems;
+            for (size_t i = start_elem; i < row_elems; i++) {
+                if (hk_fft_exp_too_large_f32(row[i])) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool probe_fft2_honors_out(PyObject *object, const npy_intp *in_shape, int in_type,
+                                  const npy_intp *out_shape, int out_type) {
+    bool honors = false;
+    PyObject *arr = PyArray_ZEROS(2, in_shape, in_type, 0);
+    PyObject *out = PyArray_ZEROS(2, out_shape, out_type, 0);
+    PyObject *kwname = PyUnicode_FromString("out");
+    PyObject *kwnames = (kwname != NULL) ? PyTuple_Pack(1, kwname) : NULL;
+    if (arr != NULL && out != NULL && kwnames != NULL) {
+        PyObject *args[2] = {arr, out};
+        PyObject *res = PyObject_Vectorcall(object, args, 1, kwnames);
+        if (res != NULL) {
+            honors = (res == out);
+            Py_DECREF(res);
+        }
+    }
+    Py_XDECREF(kwnames);
+    Py_XDECREF(kwname);
+    Py_XDECREF(out);
+    Py_XDECREF(arr);
+    PyErr_Clear();
+    return honors;
+}
+
+void hk_prepare_fft_ifft2(PyObject *object) {
+    const npy_intp shape[2] = {3, 3};
+    ifft2_honors_out = probe_fft2_honors_out(object, shape, NPY_CDOUBLE, shape, NPY_CDOUBLE);
+}
+
+void hk_prepare_fft_irfft2(PyObject *object) {
+    const npy_intp in_shape[2] = {3, 2};
+    const npy_intp out_shape[2] = {3, 2};
+    irfft2_honors_out = probe_fft2_honors_out(object, in_shape, NPY_CDOUBLE, out_shape, NPY_DOUBLE);
+}
+
 static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool is_inverse) {
     if (!hk_inexact) HK_DECLINE(NULL);
 
@@ -2796,6 +2870,8 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
     // NumPy's `_raw_fftnd` passes `out` to the first 1D pass, so `s[0] != a.shape[-2]`
     // raises ValueError when `out` is given.
     if (bound[4] != NULL && bound[4] != Py_None && s0 != (size_t)dim0) HK_DECLINE(NULL);
+    // NumPy 2.3 and 2.4 ignore `out=` in `ifft2`; leave those calls to NumPy.
+    if (is_inverse && !ifft2_honors_out && bound[4] != NULL && bound[4] != Py_None) HK_DECLINE(NULL);
 
     const bool is_pow2_0 = (s0 & (s0 - 1)) == 0;
     const bool is_pow2_1 = (s1 & (s1 - 1)) == 0;
@@ -2823,6 +2899,19 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
         if (!hk_fft_mul_ok(outer, (size_t)PyArray_DIM(a, d), &outer)) HK_DECLINE(NULL);
     }
 
+    const size_t in_rows = (size_t)dim0;
+    const size_t in_cols = (size_t)dim1;
+    if (s0 < in_rows) {
+        const size_t cut_cols = in_cols < s1 ? in_cols : s1;
+        const size_t cut_elems = outer * (in_rows - s0) * cut_cols;
+        PyThreadState *saved = (cut_elems >= HK_FFT_GIL_MIN_ELEMENTS) ? PyEval_SaveThread() : NULL;
+        const bool cut_large = is_f32_family
+            ? cut_rows_have_large_f32(PyArray_DATA(a), is_real_in, outer, in_rows, in_cols, s0, s1)
+            : cut_rows_have_large_f64(PyArray_DATA(a), is_real_in, outer, in_rows, in_cols, s0, s1);
+        if (saved != NULL) PyEval_RestoreThread(saved);
+        if (cut_large) HK_DECLINE(NULL);
+    }
+
     const int out_type = is_f64_family ? NPY_CDOUBLE : NPY_CFLOAT;
     npy_intp out_shape[NPY_MAXDIMS];
     for (int d = 0; d < ndim; d++) out_shape[d] = PyArray_DIM(a, d);
@@ -2833,8 +2922,6 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
     PyArrayObject *out = prepare_output(bound[4], a, ndim, out_shape, out_type, &allocated);
     if (out == NULL) HK_DECLINE(NULL);
 
-    const size_t in_rows = (size_t)dim0;
-    const size_t in_cols = (size_t)dim1;
     const size_t copy_rows = in_rows < s0 ? in_rows : s0;
     size_t total_elems = 0;
     if (!hk_fft_mul_ok(outer, s0, &total_elems) || !hk_fft_mul_ok(total_elems, s1, &total_elems)) {
@@ -2947,21 +3034,21 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
                                    (s0 >= HK_FFT2_TRANSPOSE_MIN_ROWS && s1 >= HK_FFT2_TRANSPOSE_MIN_COLS);
         const bool rfft_fast_1 = is_real_in && in_cols >= s1 && s1 >= HK_FFT_RFFT_MIN_N && (s1 & 1u) == 0;
         const size_t k_n1 = rfft_fast_1 ? (s1 >> 1) : s1;
-        bool own_tw0 = false, own_tw1 = false, own_rtw1 = false;
+        hk_smooth_entry *tw0_handle = NULL, *tw1_handle = NULL, *rtw1_handle = NULL;
         const double _Complex *tw0 = is_pow2_0 ? get_c128_pow2_twiddles(s0)
-                                               : get_smooth_c2c_twiddles(s0, &own_tw0);
+                                               : get_smooth_c2c_twiddles(s0, &tw0_handle);
         const bool k_n1_pow2 = (k_n1 & (k_n1 - 1)) == 0;
         const double _Complex *tw1 = k_n1_pow2 ? get_c128_pow2_twiddles(k_n1)
-                                               : get_smooth_c2c_twiddles(k_n1, &own_tw1);
+                                               : get_smooth_c2c_twiddles(k_n1, &tw1_handle);
         const double *rtw1 = NULL;
         if (rfft_fast_1) {
             rtw1 = is_pow2_1 ? get_c128_pow2_rfft_twiddles(s1)
-                             : get_smooth_rfft_twiddles(s1, &own_rtw1);
+                             : get_smooth_rfft_twiddles(s1, &rtw1_handle);
         }
         if (tw0 == NULL || tw1 == NULL || (rfft_fast_1 && rtw1 == NULL)) {
-            if (own_tw0) free((void *)tw0);
-            if (own_tw1) free((void *)tw1);
-            if (own_rtw1) free((void *)rtw1);
+            smooth_release(tw0_handle);
+            smooth_release(tw1_handle);
+            smooth_release(rtw1_handle);
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
@@ -2969,9 +3056,9 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
         const bool need_row_copy = !rfft_fast_1 && (is_real_in || in_cols < s1);
         size_t row_work = 0;
         if (!hk_fft_add_ok(k_n1, need_row_copy ? s1 : 0u, &row_work)) {
-            if (own_tw0) free((void *)tw0);
-            if (own_tw1) free((void *)tw1);
-            if (own_rtw1) free((void *)rtw1);
+            smooth_release(tw0_handle);
+            smooth_release(tw1_handle);
+            smooth_release(rtw1_handle);
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
@@ -2990,17 +3077,17 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
                 !hk_fft_mul_ok(s0, cap_cols, &cols_scratch_elems) ||
                 !hk_fft_add_ok(tmp_elems, cols_scratch_elems, &work_elems) ||
                 !hk_fft_add_ok(work_elems, row_work, &work_elems)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
             double _Complex *work = alloc_work_c128(work_elems, stack_buf);
             if (work == NULL) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3051,9 +3138,9 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
                 !hk_fft_mul_ok(s1, ld, &tmp_elems) ||
                 !hk_fft_mul_ok(HK_FFT2_TILE_B, row_ld, &tile_r) ||
                 !hk_fft_mul_ok(HK_FFT2_TILE_B, ld, &tile_c)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3061,17 +3148,17 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
             scratch_elems = row_work > s0 ? row_work : s0;
             if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
                 !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
             double _Complex *work = alloc_work_c128(work_elems, stack_buf);
             if (work == NULL) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3131,9 +3218,9 @@ static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject 
             if (saved != NULL) PyEval_RestoreThread(saved);
         }
 
-        if (own_tw0) free((void *)tw0);
-        if (own_tw1) free((void *)tw1);
-        if (own_rtw1) free((void *)rtw1);
+        smooth_release(tw0_handle);
+        smooth_release(tw1_handle);
+        smooth_release(rtw1_handle);
     }
 
     if (status != 0) {
@@ -3201,6 +3288,19 @@ static PyObject *try_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
         if (!hk_fft_mul_ok(outer, (size_t)PyArray_DIM(a, d), &outer)) HK_DECLINE(NULL);
     }
 
+    const size_t in_rows = (size_t)dim0;
+    const size_t in_cols = (size_t)dim1;
+    if (s0 < in_rows) {
+        const size_t cut_cols = in_cols < s1 ? in_cols : s1;
+        const size_t cut_elems = outer * (in_rows - s0) * cut_cols;
+        PyThreadState *saved = (cut_elems >= HK_FFT_GIL_MIN_ELEMENTS) ? PyEval_SaveThread() : NULL;
+        const bool cut_large = is_f32
+            ? cut_rows_have_large_f32(PyArray_DATA(a), true, outer, in_rows, in_cols, s0, s1)
+            : cut_rows_have_large_f64(PyArray_DATA(a), true, outer, in_rows, in_cols, s0, s1);
+        if (saved != NULL) PyEval_RestoreThread(saved);
+        if (cut_large) HK_DECLINE(NULL);
+    }
+
     const int out_type = is_f64 ? NPY_CDOUBLE : NPY_CFLOAT;
     npy_intp out_shape[NPY_MAXDIMS];
     for (int d = 0; d < ndim; d++) out_shape[d] = PyArray_DIM(a, d);
@@ -3211,8 +3311,6 @@ static PyObject *try_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
     PyArrayObject *out = prepare_output(bound[4], a, ndim, out_shape, out_type, &allocated);
     if (out == NULL) HK_DECLINE(NULL);
 
-    const size_t in_rows = (size_t)dim0;
-    const size_t in_cols = (size_t)dim1;
     const size_t copy_rows = in_rows < s0 ? in_rows : s0;
     const bool need_pad_1 = (in_cols < s1);
     size_t total_elems = 0;
@@ -3311,26 +3409,26 @@ static PyObject *try_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
         counter = HK_RFFT2_INEXACT_F64;
         const bool use_transpose = !is_pow2_0 || s0 > HK_FFT_COLS_MAX_ROWS ||
                                    (s0 >= HK_FFT2_TRANSPOSE_MIN_ROWS && out_cols >= HK_FFT2_TRANSPOSE_MIN_COLS);
-        bool own_tw0 = false, own_tw1 = false, own_rtw1 = false;
+        hk_smooth_entry *tw0_handle = NULL, *tw1_handle = NULL, *rtw1_handle = NULL;
         const double _Complex *tw0 = is_pow2_0 ? get_c128_pow2_twiddles(s0)
-                                               : get_smooth_c2c_twiddles(s0, &own_tw0);
+                                               : get_smooth_c2c_twiddles(s0, &tw0_handle);
         const double _Complex *tw1 = is_pow2_1 ? get_c128_pow2_twiddles(half1)
-                                               : get_smooth_c2c_twiddles(half1, &own_tw1);
+                                               : get_smooth_c2c_twiddles(half1, &tw1_handle);
         const double *rtw1 = is_pow2_1 ? get_c128_pow2_rfft_twiddles(s1)
-                                       : get_smooth_rfft_twiddles(s1, &own_rtw1);
+                                       : get_smooth_rfft_twiddles(s1, &rtw1_handle);
         if (tw0 == NULL || tw1 == NULL || rtw1 == NULL) {
-            if (own_tw0) free((void *)tw0);
-            if (own_tw1) free((void *)tw1);
-            if (own_rtw1) free((void *)rtw1);
+            smooth_release(tw0_handle);
+            smooth_release(tw1_handle);
+            smooth_release(rtw1_handle);
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
 
         size_t row_work = 0;
         if (!hk_fft_add_ok(half1, need_pad_1 ? half1 : 0u, &row_work)) {
-            if (own_tw0) free((void *)tw0);
-            if (own_tw1) free((void *)tw1);
-            if (own_rtw1) free((void *)rtw1);
+            smooth_release(tw0_handle);
+            smooth_release(tw1_handle);
+            smooth_release(rtw1_handle);
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
@@ -3347,17 +3445,17 @@ static PyObject *try_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
                 !hk_fft_mul_ok(s0, cap_cols, &cols_scratch_elems) ||
                 !hk_fft_add_ok(tmp_elems, cols_scratch_elems, &work_elems) ||
                 !hk_fft_add_ok(work_elems, row_work, &work_elems)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
             double _Complex *work = alloc_work_c128(work_elems, stack_buf);
             if (work == NULL) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3402,9 +3500,9 @@ static PyObject *try_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
                 !hk_fft_mul_ok(out_cols, ld, &tmp_elems) ||
                 !hk_fft_mul_ok(HK_FFT2_TILE_B, row_ld, &tile_r) ||
                 !hk_fft_mul_ok(HK_FFT2_TILE_B, ld, &tile_c)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3412,17 +3510,17 @@ static PyObject *try_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
             scratch_elems = row_work > s0 ? row_work : s0;
             if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
                 !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
             double _Complex *work = alloc_work_c128(work_elems, stack_buf);
             if (work == NULL) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3475,9 +3573,9 @@ static PyObject *try_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
             if (saved != NULL) PyEval_RestoreThread(saved);
         }
 
-        if (own_tw0) free((void *)tw0);
-        if (own_tw1) free((void *)tw1);
-        if (own_rtw1) free((void *)rtw1);
+        smooth_release(tw0_handle);
+        smooth_release(tw1_handle);
+        smooth_release(rtw1_handle);
     }
 
     if (status != 0) {
@@ -3515,6 +3613,8 @@ static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *k
     if (s0 < 1 || s0 > HK_FFT_MAX_N || s1 < HK_FFT_RFFT_MIN_N || s1 > HK_FFT_MAX_N || (s1 & 1u) != 0) {
         HK_DECLINE(NULL);
     }
+    // NumPy 2.3 and 2.4 ignore `out=` in `irfft2`; leave those calls to NumPy.
+    if (!irfft2_honors_out && bound[4] != NULL && bound[4] != Py_None) HK_DECLINE(NULL);
 
     const size_t half1 = s1 >> 1;
     const size_t need_cols = half1 + 1;
@@ -3544,6 +3644,19 @@ static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *k
         if (!hk_fft_mul_ok(outer, (size_t)PyArray_DIM(a, d), &outer)) HK_DECLINE(NULL);
     }
 
+    const size_t in_rows = (size_t)dim0;
+    const size_t in_cols = (size_t)dim1;
+    if (need_cols < in_cols) {
+        const size_t cut_rows = in_rows < s0 ? in_rows : s0;
+        const size_t cut_elems = outer * cut_rows * (in_cols - need_cols);
+        PyThreadState *saved = (cut_elems >= HK_FFT_GIL_MIN_ELEMENTS) ? PyEval_SaveThread() : NULL;
+        const bool cut_large = is_c64
+            ? cut_cols_have_large_c64(PyArray_DATA(a), outer, in_rows, in_cols, s0, need_cols)
+            : cut_cols_have_large_c128(PyArray_DATA(a), outer, in_rows, in_cols, s0, need_cols);
+        if (saved != NULL) PyEval_RestoreThread(saved);
+        if (cut_large) HK_DECLINE(NULL);
+    }
+
     const int out_type = is_c128 ? NPY_DOUBLE : NPY_FLOAT;
     npy_intp out_shape[NPY_MAXDIMS];
     for (int d = 0; d < ndim; d++) out_shape[d] = PyArray_DIM(a, d);
@@ -3554,8 +3667,6 @@ static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *k
     PyArrayObject *out = prepare_output(bound[4], a, ndim, out_shape, out_type, &allocated);
     if (out == NULL) HK_DECLINE(NULL);
 
-    const size_t in_rows = (size_t)dim0;
-    const size_t in_cols = (size_t)dim1;
     const size_t copy_cols = in_cols < need_cols ? in_cols : need_cols;
     size_t total_elems = 0;
     if (!hk_fft_mul_ok(outer, s0, &total_elems) || !hk_fft_mul_ok(total_elems, need_cols, &total_elems)) {
@@ -3642,17 +3753,17 @@ static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *k
         counter = HK_IRFFT2_INEXACT_C128;
         const bool use_transpose = !is_pow2_0 || s0 > HK_FFT_COLS_MAX_ROWS ||
                                    (s0 >= HK_FFT2_TRANSPOSE_MIN_ROWS && need_cols >= HK_FFT2_TRANSPOSE_MIN_COLS);
-        bool own_tw0 = false, own_tw1 = false, own_rtw1 = false;
+        hk_smooth_entry *tw0_handle = NULL, *tw1_handle = NULL, *rtw1_handle = NULL;
         const double _Complex *tw0 = is_pow2_0 ? get_c128_pow2_twiddles(s0)
-                                               : get_smooth_c2c_twiddles(s0, &own_tw0);
+                                               : get_smooth_c2c_twiddles(s0, &tw0_handle);
         const double _Complex *tw1 = is_pow2_1 ? get_c128_pow2_twiddles(half1)
-                                               : get_smooth_c2c_twiddles(half1, &own_tw1);
+                                               : get_smooth_c2c_twiddles(half1, &tw1_handle);
         const double *rtw1 = is_pow2_1 ? get_c128_pow2_rfft_twiddles(s1)
-                                       : get_smooth_rfft_twiddles(s1, &own_rtw1);
+                                       : get_smooth_rfft_twiddles(s1, &rtw1_handle);
         if (tw0 == NULL || tw1 == NULL || rtw1 == NULL) {
-            if (own_tw0) free((void *)tw0);
-            if (own_tw1) free((void *)tw1);
-            if (own_rtw1) free((void *)rtw1);
+            smooth_release(tw0_handle);
+            smooth_release(tw1_handle);
+            smooth_release(rtw1_handle);
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
@@ -3670,26 +3781,26 @@ static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *k
                 !hk_fft_mul_ok(s0, cap_cols, &cols_scratch_elems) ||
                 !hk_fft_add_ok(tmp_elems, cols_scratch_elems, &work_elems) ||
                 !hk_fft_add_ok(work_elems, s1, &work_elems)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
             if (need_in_buf) {
                 if (!hk_fft_add_ok(work_elems, tmp_elems, &work_elems)) {
-                    if (own_tw0) free((void *)tw0);
-                    if (own_tw1) free((void *)tw1);
-                    if (own_rtw1) free((void *)rtw1);
+                    smooth_release(tw0_handle);
+                    smooth_release(tw1_handle);
+                    smooth_release(rtw1_handle);
                     Py_DECREF(out);
                     HK_DECLINE(NULL);
                 }
             }
             double _Complex *work = alloc_work_c128(work_elems, stack_buf);
             if (work == NULL) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3727,9 +3838,9 @@ static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *k
             if (!hk_fft_add_ok(s0, 4u, &col_ld) ||
                 !hk_fft_mul_ok(s0, need_cols, &tmp_elems) ||
                 !hk_fft_mul_ok(HK_FFT2_TILE_B, col_ld, &tile_elems)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3737,17 +3848,17 @@ static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *k
             if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
                 !hk_fft_add_ok(work_elems, tile_elems, &work_elems) ||
                 !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
             double _Complex *work = alloc_work_c128(work_elems, stack_buf);
             if (work == NULL) {
-                if (own_tw0) free((void *)tw0);
-                if (own_tw1) free((void *)tw1);
-                if (own_rtw1) free((void *)rtw1);
+                smooth_release(tw0_handle);
+                smooth_release(tw1_handle);
+                smooth_release(rtw1_handle);
                 Py_DECREF(out);
                 HK_DECLINE(NULL);
             }
@@ -3791,9 +3902,9 @@ static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *k
             if (saved != NULL) PyEval_RestoreThread(saved);
         }
 
-        if (own_tw0) free((void *)tw0);
-        if (own_tw1) free((void *)tw1);
-        if (own_rtw1) free((void *)rtw1);
+        smooth_release(tw0_handle);
+        smooth_release(tw1_handle);
+        smooth_release(rtw1_handle);
     }
 
     if (status != 0) {

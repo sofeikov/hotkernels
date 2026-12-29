@@ -287,6 +287,9 @@ static PyObject *binding_set_inexact(PyObject *module, PyObject *flag) {
     const int truth = PyObject_IsTrue(flag);
     if (truth < 0) return NULL;
     hk_inexact = truth != 0;
+    if (!hk_inexact) {
+        hk_fft_clear_caches();
+    }
     Py_RETURN_NONE;
 }
 
