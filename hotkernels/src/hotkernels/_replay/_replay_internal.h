@@ -60,6 +60,10 @@
 /* Constants                                                                 */
 /* ------------------------------------------------------------------------- */
 
+/* The flag of an array whose first write makes NumPy warn (one from np.broadcast_arrays). NumPy
+ * keeps the name in a private header: NPY_ARRAY_WARN_ON_WRITE in _core/src/multiarray/arrayobject.h. */
+#define REPLAY_ARRAY_WARN_ON_WRITE ((int)(1U << 31))
+
 #define MAX_TAPES 4
 #define MAX_ARGS 16
 #define MAX_DIMS 8
@@ -79,6 +83,9 @@
 #define FP_OVERFLOW  0x4U
 #define FP_UNDERFLOW 0x8U
 #define FP_ALL       0xFU
+/* Not a flag of the processor. In the mask of the running call: the program has set another size for NumPy's
+ * buffer. A reduction that converts its elements is divided by that size, and the engine knows the default. */
+#define FP_OTHER_BUFFER 0x10U
 
 /* Permanent sentinel stored in PyCodeObject extra slot for ineligible code. */
 #define REJECTED_SENTINEL ((void *)(uintptr_t)1)
@@ -211,16 +218,34 @@ enum {
     GG_EXACT_REF = 1,
     GG_WEAKREF = 2,
     GG_HELPER = 3,
+    GG_BOUND = 4,                /* any object but None, True, False and Ellipsis */
 };
 
 typedef struct {
     PyObject *key;               /* strong ref to str key */
-    int kind;                    /* GG_ABSENT / GG_EXACT_REF / GG_WEAKREF / GG_HELPER */
+    int kind;                    /* one of the GG_ constants */
     PyObject *obj;               /* strong ref to exact value or weakref, or NULL */
-    CodeKey *helper_key;         /* canonical code key for GG_HELPER */
-    PyObject *helper_defaults;   /* strong ref to tuple or NULL for GG_HELPER */
-    PyObject *helper_kwdefaults; /* strong ref to dict or NULL for GG_HELPER */
+    /* For GG_HELPER, what the function was when it was traced: */
+    CodeKey *helper_key;         /* canonical code key, or NULL if only `helper_code` can be compared */
+    PyObject *helper_code;       /* weak ref to the code object */
+    PyObject *helper_defaults;   /* strong ref to tuple or NULL */
+    PyObject *helper_kwdefaults; /* strong ref to a copy of the dict, or NULL */
+    /* For GG_HELPER, the function that passed the last full comparison. The code object is held
+     * weakly, since a function that calls itself would otherwise keep its own tape alive. */
+    PyFunctionObject *seen_func; /* borrowed; valid while the globals have the version of the tape */
+    PyObject *seen_code;         /* weak ref to its code object */
+    PyObject *seen_defaults;     /* strong ref to its defaults, or NULL */
+    WatchedDict *seen_kwdefaults;/* its keyword defaults, or NULL */
+    uint64_t seen_kwdefaults_ver;
 } GlobalGuard;
+
+/* The object behind a weak reference, or None when it is gone. A pointer comparison with it is safe
+ * against a new object at the old address. */
+static inline PyObject *
+weakref_target(PyObject *wr)
+{
+    return ((PyWeakReference *)wr)->wr_object;
+}
 
 static inline int
 weakref_matches_ptr(PyObject *wr, PyObject *target)
@@ -759,9 +784,34 @@ replay_cast_bytes(const void *src, int st, void *dst, int dt)
     (void)is_float;
 }
 
+/* 1 unless `src` is an integer that the integer type `typenum` cannot hold. */
+static inline int
+whole_number_fits(const ScalarVal *src, int typenum)
+{
+    int from = replay_normalize_typenum(src->typenum);
+    int to = replay_normalize_typenum(typenum);
+    if (from == to || !PyTypeNum_ISINTEGER(from) || !PyTypeNum_ISINTEGER(to)) {
+        return 1;
+    }
+    unsigned char narrow[8];
+    int64_t before = 0, after = 0;
+    if (!replay_cast_bytes(&src->u, from, narrow, to) || !replay_cast_bytes(&src->u, from, &before, NPY_INT64) ||
+        !replay_cast_bytes(narrow, to, &after, NPY_INT64)) {
+        return 0;
+    }
+    /* Both casts through int64 keep the low 64 bits. Between int64 and uint64 the sign tells the rest. */
+    return before == after && (before >= 0 || PyTypeNum_ISUNSIGNED(from) == PyTypeNum_ISUNSIGNED(to));
+}
+
+/* Convert a scalar to the type of an element or of a loop. Returns 0 when NumPy may raise an error or a
+ * warning instead: for a number that the type cannot hold. NumPy raises `OverflowError` for an integer that
+ * is stored in an array of a signed type and wraps it elsewhere, and the plain call does either. */
 static inline int
 scalar_to_bytes(const ScalarVal *src, int typenum, void *dst)
 {
+    if (src->typenum != typenum && !whole_number_fits(src, typenum)) {
+        return 0;
+    }
     return replay_cast_bytes(&src->u, src->typenum, dst, typenum);
 }
 
@@ -775,21 +825,96 @@ typedef struct {
     size_t nbytes;
     void *scratch_ptr;     /* 64-byte aligned, non-NULL iff kind == BUF_SCRATCH */
     size_t scratch_offset; /* byte offset within Tape.scratch_arena for BUF_SCRATCH */
+    int is_bound;          /* 1 if an input fills this BUF_INPUT buffer */
+    int custom_strides;    /* 1 if a returned array of this shape needs these strides rather than C order */
     int owns_scratch;      /* 1 if scratch_ptr is a standalone malloc, 0 if inside scratch_arena */
     void *base_ptr;        /* working pointer during tape_execute */
     int parent;            /* parent buffer id for BUF_VIEW, else -1 */
     npy_intp offset;       /* byte offset from parent pointer for BUF_VIEW */
     int mutated;           /* 1 if this BUF_INPUT root is transactionally shadowed */
+    int written_whole;     /* 1 if every call writes each element of this BUF_INPUT root */
     int shadow_strided;    /* 1 if mutated input root requires strided span shadow */
     npy_intp shadow_min_off; /* minimum byte offset relative to base pointer */
     size_t shadow_span;    /* total byte span [min_off, max_off + itemsize) */
     void *shadow_ptr;      /* transient shadow allocation during one tape_execute */
+    void *before_ptr;      /* the shadow's first contents, kept inside its allocation, or NULL when not needed */
     void *orig_ptr;        /* caller's data pointer saved for commit during one execution */
+    int is_dynamic;        /* 1 if the address of this BUF_VIEW (or of a view it is taken from) depends on dyn_ints */
+    int out_of_bounds;     /* 1 while the dyn_ints put this BUF_VIEW partly outside its root buffer */
+    int root;              /* buffer at the end of the parent chain (the buffer itself if it is no view) */
+    npy_intp root_offset_lo; /* smallest and largest byte offset from the root's data pointer that keep */
+    npy_intp root_offset_hi; /* every element of this BUF_VIEW inside the root */
     int dyn_nterms;        /* dynamic offset terms for a loop-dependent BUF_VIEW */
     int dyn_slots[MAX_DIM_TERMS];
     npy_intp dyn_coeffs[MAX_DIM_TERMS];
     int len_dyn_idx;       /* dyn_ints slot holding active length for 1D contiguous dynamic buffers, else -1 */
 } BufSpec;
+
+/* Lowest and highest byte offset, relative to the data pointer, that the elements of `b` cover:
+ * the bytes are [*lo, *hi). Both are 0 for a buffer without elements. */
+static inline void
+buf_byte_extent(const BufSpec *b, npy_intp *lo, npy_intp *hi)
+{
+    *lo = 0;
+    *hi = 0;
+    if (b->nelems <= 0) {
+        return;
+    }
+    for (int d = 0; d < b->ndim; d++) {
+        npy_intp extent = (b->dims[d] - 1) * b->strides[d];
+        if (extent < 0) {
+            *lo += extent;
+        } else {
+            *hi += extent;
+        }
+    }
+    *hi += (npy_intp)dtype_itemsize(b->typenum);
+}
+
+/* Run an elementwise loop of NumPy over one run of elements, with the steps NumPy gives it. For a single
+ * element whose result goes over an operand, as in `x[:1] *= y[:1]`, NumPy uses its iterator, whose steps are
+ * zero then, and some loops take another path for those, which can round differently.
+ *   args   the operands, then the result
+ *   nin    how many operands there are, at most 3 */
+static inline void
+replay_run_loop(PyUFuncGenericFunction fn, char **args, int nin, npy_intp n, const npy_intp *steps, void *data)
+{
+    static const npy_intp no_steps[4] = {0, 0, 0, 0};
+    if (n == 1) {
+        for (int i = 0; i < nin; i++) {
+            if (args[i] == args[nin]) {
+                steps = no_steps;
+            }
+        }
+    }
+    fn(args, &n, steps, data);
+}
+
+/* 1 if the strides of `b` are those of a contiguous array with its axes in some order. */
+static inline int
+buf_is_dense(const BufSpec *b)
+{
+    if (b->nelems <= 1) {
+        return 1;
+    }
+    npy_intp expected = (npy_intp)dtype_itemsize(b->typenum);
+    unsigned int placed = 0;
+    for (int step = 0; step < b->ndim; step++) {
+        int found = -1;
+        for (int d = 0; d < b->ndim; d++) {
+            if (!(placed & (1U << d)) && (b->dims[d] == 1 || b->strides[d] == expected)) {
+                found = d;
+                break;
+            }
+        }
+        if (found < 0) {
+            return 0;
+        }
+        placed |= 1U << found;
+        expected *= b->dims[found];
+    }
+    return 1;
+}
 
 static inline int
 buf_is_c_contiguous(const BufSpec *b)
@@ -834,27 +959,31 @@ typedef struct {
     int ndim;
     npy_intp dims[MAX_DIMS];
     npy_intp strides[MAX_DIMS];
-    PyObject *key;         /* strong ref to str key for dict/global lookup */
+    PyObject *key;         /* strong ref to str key for dict/global lookup; for IN_DICT_FAST the tuple of all keys */
     /* For IN_DICT_FAST: fast pointer+version check avoids dict lookups. */
     WatchedDict *dict_wd;
     uint64_t dict_ver;
     PyObject *cached_dict; /* borrowed; valid iff dict_wd->alive */
     int dict_fast_idx;     /* index into InputSpec of associated IN_DICT_FAST, or -1 */
     PyArrayObject *cached_arr; /* borrowed when fast dict matches */
-    PyArrayObject *cur_arr;    /* borrowed pointer for the current call only (for RET_INPUT_ARRAY/RET_VIEW) */
-    PyObject *cur_obj;         /* borrowed original input object for RET_INPUT_ARRAY (may be LazyArray) */
+    int required_flags;        /* NPY_ARRAY_* flags the array must have: aligned, and writeable if the tape writes it */
+    int forbidden_flags;       /* NPY_ARRAY_* flags the array must not have */
+    PyArrayObject *cur_arr;    /* array read by the current call; kept alive by cur_obj or cached_owned */
+    PyObject *cur_obj;         /* strong ref during one call: the input object itself (may be a LazyArray) */
     /* For IN_INT_LIST: */
     int list_len;
     int dyn_offset;
     npy_intp *dyn_bounds;  /* array of length list_len; 0 means unchecked */
     /* For IN_SCALAR_INT / IN_SCALAR_FLOAT / IN_SCALAR_BOOL / IN_SCALAR_COMPLEX / IN_NP_SCALAR: */
-    int64_t expected_int;
+    int64_t expected_int;  /* exact value, or the smallest accepted value of an IN_DYN_INT */
+    int64_t max_int;       /* largest accepted value of an IN_DYN_INT (INT64_MAX: no limit) */
     uint64_t expected_float_bits;
     uint64_t expected_imag_bits;
     int expected_bool;
     PyObject *expected_scalar_type;
     unsigned char expected_scalar_bytes[16];
     int expected_scalar_size;
+    PyObject *same_object;     /* strong ref to a NaN argument: `x in (y,)` tests identity before equality */
     /* For IN_MODULE: weakref or strong ref to the exact module/namespace object. */
     PyObject *expected_module;
     int expected_module_is_weakref;
@@ -864,8 +993,14 @@ typedef struct {
     PyObject *lazy_cell_type;
     PyObject *lazy_graph_mod;
     PyObject *cached_lazy_obj; /* borrowed when watched dict matches */
-    PyObject *cached_owned;
+    PyObject *cached_owned;    /* strong ref during one call to the array a lazy input holds */
 } InputSpec;
+
+/* `subop` of OP_MATMUL and OP_OUTER_ADD_K1. */
+enum {
+    MATMUL_PLUS_ZERO = 0,      /* a product starts from +0, as the `@` operator does */
+    MATMUL_KEEP_ZERO_SIGN = 1, /* the product of one column and one row is a * b, which can be -0 */
+};
 
 enum {
     OP_MATMUL = 0,
@@ -978,7 +1113,6 @@ enum {
     FAST_RED_MEAN_ALL_F64 = 13,
     FAST_RED_SUM_AXIS0_F64 = 14,
     FAST_RED_SUM_AXIS1_F64 = 15,
-    FAST_RED_MAX_AXIS1_F64 = 16,
     FAST_RED_LAST = 17,
     FAST_COPY_MEMCPY = 18,
     FAST_COPY_STRIDED = 19,
@@ -1079,6 +1213,13 @@ typedef int (*fused_exec_compiled_fn)(
     unsigned int *out_flags
 );
 
+/* Kinds of a scalar operand of a fused program. */
+enum {
+    FUSED_SCALAR_CONST = 0,
+    FUSED_SCALAR_SLOT = 1,
+    FUSED_SCALAR_ARRAY = 2,
+};
+
 typedef struct {
     PyObject *prog_cap;            /* strong ref to `_fused.compile_program` capsule */
     void *cp_ptr;                  /* extracted `compiled_program *` */
@@ -1086,7 +1227,7 @@ typedef struct {
     int n_arrays;
     int *array_bufs;               /* buf_ids for array operands */
     int n_scalars;
-    int *scalar_kinds;             /* 0 = const, 1 = scalar_slot, 2 = buf_0d */
+    int *scalar_kinds;             /* FUSED_SCALAR_* */
     int *scalar_slots;             /* scalar slot or buf_id when kind != 0 */
     double *scalar_consts;         /* constant float value when kind == 0 */
     int out_buf;
@@ -1098,6 +1239,7 @@ typedef struct {
     int subop;             /* bcast mode / reduce kind / argmin kind / set,scatter,mask mode */
     int fast_kind;         /* FAST_* specialization selected at tape-parse time */
     int out_buf;           /* destination buf_id (or scalar_id for scalar ops) */
+    int writes_buf;        /* 1 if out_buf is a buf_id, 0 if it is a scalar or dyn_ints slot or unused */
     int in_bufs[MAX_FUSED_VECS];
     int in_scalar0;        /* >= 0 to read scalars[idx], -1 to use c0 */
     int in_scalar1;        /* >= 0 to read scalars[idx], -1 to use c1 */
@@ -1131,6 +1273,8 @@ typedef struct {
     int rotate_idx;        /* index into Tape.rotates for OP_ROTATE, else -1 */
     int bm_op2;            /* second comparison op for OP_BM_CMP_RANGE */
     int bm_combine;        /* combine op (BM_OP_AND/OR/XOR) for OP_BM_CMP_RANGE */
+    int raises_no_flag;    /* 1 if NumPy never reports a floating-point flag of this operation */
+    int runs_matter;       /* 1 if the result can depend on how the elements are divided into calls of the loop */
 } TapeOp;
 
 enum {
@@ -1150,7 +1294,7 @@ enum {
 typedef struct {
     int kind;
     int slot;              /* buf_id or scalar_id */
-    int base_slot;         /* root buffer id for RET_VIEW */
+    int base_slot;         /* root buffer id for RET_VIEW; for RET_ARRAY, >= 0 if the array is a view of a column */
     int typenum;           /* NumPy type number for RET_NP_SCALAR */
     PyObject *const_obj;   /* strong ref for RET_CONST */
     int n_children;
@@ -1158,19 +1302,37 @@ typedef struct {
     PyObject **keys;       /* strong refs for RET_DICT */
 } RetNode;
 
+/* One name of the builtins or of the numpy module that the function uses, compared by identity when
+ * the dictionary has changed. */
+typedef struct {
+    PyObject *key;         /* strong ref to the name */
+    PyObject *obj;         /* strong ref to the expected object, or NULL if the name must be absent */
+} NameGuard;
+
 typedef struct Tape {
-    int refs;
+    int refs;                  /* code entries, code cache entries and running calls that hold the tape */
+    struct Tape *next_unfreed; /* link in the list of tapes waiting to be freed */
     int cacheable;
-    int in_use;
+    int in_use;                /* 1 from the first guard to the end of the call: buffers and slots belong to that call */
+    unsigned int err_mask;     /* FP_* categories the running call does not ignore, set by the guards */
     int n_args;
     WatchedDict *globals_wd;
     uint64_t globals_ver;
     PyObject *expected_globals; /* borrowed; valid iff globals_wd->alive */
     int n_global_guards;
+    int n_helper_guards;        /* the guards of kind GG_HELPER, which are the first ones */
     GlobalGuard *global_guards;
     WatchedDict *builtins_wd;
     uint64_t builtins_ver;
     PyObject *expected_builtins;
+    int has_builtin_guards;    /* 0: any change of the builtins dictionary ends the tape */
+    int n_builtin_guards;
+    NameGuard *builtin_guards;
+    WatchedDict *numpy_wd;     /* the numpy module's dictionary, or NULL if the function reads nothing from it */
+    uint64_t numpy_ver;
+    int n_numpy_guards;
+    NameGuard *numpy_guards;
+    unsigned int silent_flags; /* FP_ flags that the trace raised while its caller ignored them */
 
     int n_inputs;
     InputSpec *inputs;
@@ -1187,6 +1349,10 @@ typedef struct Tape {
 
     int n_dyn_ints;
     npy_intp *dyn_ints;
+    unsigned char *dyn_moves_views; /* per dyn_ints slot: 1 if the address of some view depends on it */
+    int n_dyn_views;
+    int *dyn_views;            /* buffer ids with is_dynamic, parents first */
+    int n_out_of_bounds;       /* views with out_of_bounds set */
 
     int n_ops;
     TapeOp *ops;
@@ -1235,7 +1401,7 @@ typedef struct {
 /* ------------------------------------------------------------------------- */
 
 extern int replay_replay_enabled;
-extern int replay_in_trace;
+extern PyThreadState *replay_tracing_tstate; /* thread state that runs the trace callback, or NULL */
 extern uint64_t replay_generation;
 extern Py_ssize_t replay_code_extra_index;
 extern PyObject *replay_trace_callback;
@@ -1390,15 +1556,10 @@ frame_can_pop_fast(PyThreadState *tstate, struct _PyInterpreterFrame *frame)
     return (PyObject **)frame > &chunk->data[0] && (PyObject **)frame < tstate->datastack_top;
 }
 
+/* Say whether a tool of `sys.monitoring` watches this code object, or one nested in it, by itself. */
 static inline int
-monitoring_is_active(PyThreadState *tstate, PyCodeObject *code)
+code_is_monitored(PyCodeObject *code)
 {
-    const uint8_t *global_tools = tstate->interp->monitors.tools;
-    for (size_t i = 0; i < sizeof(tstate->interp->monitors.tools); i++) {
-        if (global_tools[i] != 0) {
-            return 1;
-        }
-    }
     _PyCoMonitoringData *mon = code->_co_monitoring;
     if (mon != NULL) {
         const uint8_t *local_tools = mon->local_monitors.tools;
@@ -1408,7 +1569,26 @@ monitoring_is_active(PyThreadState *tstate, PyCodeObject *code)
             }
         }
     }
+    PyObject *consts = code->co_consts;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(consts); i++) {
+        PyObject *item = PyTuple_GET_ITEM(consts, i);
+        if (PyCode_Check(item) && code_is_monitored((PyCodeObject *)item)) {
+            return 1;
+        }
+    }
     return 0;
+}
+
+static inline int
+monitoring_is_active(PyThreadState *tstate, PyCodeObject *code)
+{
+    const uint8_t *global_tools = tstate->interp->monitors.tools;
+    for (size_t i = 0; i < sizeof(tstate->interp->monitors.tools); i++) {
+        if (global_tools[i] != 0) {
+            return 1;
+        }
+    }
+    return code_is_monitored(code);
 }
 
 static inline int
@@ -1456,6 +1636,24 @@ frame_clear_and_pop_fast(PyThreadState *tstate, struct _PyInterpreterFrame *fram
     tstate->datastack_top = (PyObject **)frame;
 }
 
+/* Say whether the interpreter would run a signal handler, or raise an exception that another thread has
+ * sent, at a backward jump. */
+static inline int
+interpreter_has_event(PyThreadState *tstate)
+{
+#if PY_VERSION_HEX >= 0x030D0000
+    uintptr_t bits = _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker);
+    return (bits & (_PY_SIGNALS_PENDING_BIT | _PY_ASYNC_EXCEPTION_BIT)) != 0;
+#else
+    PyInterpreterState *interp = tstate->interp;
+    if (!_Py_atomic_load_relaxed(&interp->ceval.eval_breaker)) {
+        return 0;
+    }
+    return tstate->async_exc != NULL ||
+           (_Py_atomic_load_relaxed(&_PyRuntime.ceval.signals_pending) && _Py_ThreadCanHandleSignals(interp));
+#endif
+}
+
 #else /* !REPLAY_SUPPORTED */
 
 struct _PyInterpreterFrame;
@@ -1494,6 +1692,10 @@ void replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out
                             int t0, int t1, int tout);
 int replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type);
 void replay_copy_strided_same_layout(const void *src_base, void *dst_base, const BufSpec *b);
+int replay_exec_with_iterator(const BufSpec *const *in, const void *const *scalar, const int *types, int nin,
+                              BufSpec *out, PyUFuncGenericFunction fn, void *data);
+int replay_same_memory_order(const BufSpec *a, const BufSpec *b);
+void replay_copy_changed(const BufSpec *b, const void *before, const void *after, void *dst);
 void replay_exec_copy_view(const BufSpec *src, BufSpec *dst);
 void replay_exec_copy_strided(const BufSpec *src, BufSpec *dst);
 void replay_exec_where(const BufSpec *cond, const BufSpec *x, const BufSpec *y, BufSpec *out,
@@ -1505,7 +1707,7 @@ void replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSp
                              int t0, int t1, int t2, int tout);
 void replay_exec_fill_view(BufSpec *dst, const void *scalar_bytes, int itemsize);
 void replay_exec_mask_set_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes, int itemsize);
-void replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
+int replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
                                    PyUFuncGenericFunction fn, void *data, int dst_type);
 int replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int axis);
 int replay_exec_gather_2d(const BufSpec *src, const BufSpec *row_idx, const BufSpec *col_idx, BufSpec *out);
@@ -1538,7 +1740,6 @@ int replay_exec_reduce_dyn_all(const Tape *t, const TapeOp *op, const BufSpec *i
                                ScalarVal *out_scalar);
 void replay_exec_matmul_gen(BufSpec *a, BufSpec *b, BufSpec *c, PyUFuncGenericFunction fn, void *data);
 int replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_intp rowlen);
-int replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum);
 int replay_argmin_all_c_order(const BufSpec *in, int subop, int typenum, npy_intp *out_idx);
 int replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out,
                            int subop, int flags, int axis_mask, int in_typenum, int acc_typenum,
@@ -1548,9 +1749,9 @@ void replay_mask_zero_le_restrict(double * restrict dst, const double * restrict
                                   npy_intp n, double thr, double rep);
 void replay_clip_inplace_vec(double * restrict dst, npy_intp n, double lo, double hi);
 void replay_outer_product_k1(const double * restrict a, const double * restrict b,
-                             double * restrict c, npy_intp M, npy_intp N);
+                             double * restrict c, npy_intp M, npy_intp N, double zero);
 void replay_outer_add_k1(const double * restrict a, const double * restrict b,
-                         double * restrict acc, npy_intp M, npy_intp N);
+                         double * restrict acc, npy_intp M, npy_intp N, double zero);
 void replay_sum_axis0_vec(const double * restrict a, double * restrict out, npy_intp M, npy_intp N);
 void replay_bcast_row_r_add(const double *a, const double * restrict b, double *out, npy_intp M, npy_intp N);
 void replay_bcast_col_r_sub(const double *a, const double * restrict b, double *out, npy_intp M, npy_intp N);
@@ -1563,11 +1764,17 @@ void replay_dispatch_fused_elem_f32(void *fn, int n_vecs, int n_scalars,
                                     float *out, size_t n, float s0, float s1);
 double replay_dispatch_fused_reduce(void *fn, int n_vecs, int n_scalars,
                                     const double *v0, const double *v1, size_t n, double s0);
-int replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs);
+int replay_exec_fused_scalar_loop(Tape *t, const FlapProgram *p, void **ptrs);
 int replay_find_ufunc_dd_loop(PyUFuncObject *u, int nin);
 int replay_find_ufunc_typed_loop(PyUFuncObject *u, const int *in_types, int out_type, int nin);
 
 /* _replay_exec.c */
+/* Results of replay_tape_check_guards. */
+enum {
+    GUARDS_FAILED = 0,         /* the call does not match the tape */
+    GUARDS_PASSED = 1,         /* the tape is reserved for this call; replay_tape_execute must follow */
+    GUARDS_BUSY = 2,           /* another call is running the tape */
+};
 int replay_tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins);
 int replay_tape_execute(Tape *t, PyObject **out_result);
 
@@ -1582,6 +1789,10 @@ int replay_dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject
 void replay_tape_free(Tape *t);
 void replay_tape_incref(Tape *t);
 void replay_tape_decref(Tape *t);
+void replay_tape_frees_hold(void);
+void replay_tape_frees_release(void);
+int replay_name_guards_match(const NameGuard *guards, int n, PyObject *dict);
+int replay_builtin_guards_match(const Tape *t, PyObject *builtins);
 int replay_tape_is_dead(const Tape *t);
 void replay_code_entry_clear_tapes(CodeEntry *e);
 void replay_code_entry_free(void *ptr);
@@ -1595,7 +1806,9 @@ void replay_code_key_free(CodeKey *k);
 int replay_code_key_equal(const CodeKey *a, const CodeKey *b);
 int replay_is_immutable_primitive(PyObject *obj, int depth);
 int replay_primitive_equal(PyObject *a, PyObject *b, int depth);
-int replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals);
+int replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals, PyObject *f_builtins);
+int replay_helper_note_seen(GlobalGuard *g, PyObject *cur);
+int replay_helper_is_as_seen(GlobalGuard *g, PyObject *f_globals, PyObject *f_builtins);
 size_t replay_cache_size(void);
 void replay_cache_insert(PyCodeObject *code, Tape *t);
 int replay_cache_attach(PyCodeObject *code, CodeEntry *entry);

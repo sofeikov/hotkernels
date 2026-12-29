@@ -418,7 +418,8 @@ def test_classifier_loop_bench_coverage() -> None:
         replay.clear()
         replay.enable()
         try:
-            with warnings.catch_warnings():
+            # A call that warns is not recorded, and one of the cases divides by zero.
+            with warnings.catch_warnings(), np.errstate(all="ignore"):
                 warnings.simplefilter("ignore")
                 for _ in range(3):
                     args = loop_bench.clone_inputs(inputs, np)

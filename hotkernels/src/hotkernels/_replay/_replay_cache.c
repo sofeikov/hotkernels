@@ -139,26 +139,6 @@ kb_str_tuple(KeyBuf *kb, PyObject *tup)
     }
 }
 
-typedef struct {
-    uint8_t *data;
-    size_t len;
-} FrozenSlice;
-
-static int
-cmp_frozen_slice(const void *pa, const void *pb)
-{
-    const FrozenSlice *a = (const FrozenSlice *)pa;
-    const FrozenSlice *b = (const FrozenSlice *)pb;
-    size_t m = a->len < b->len ? a->len : b->len;
-    int c = m > 0 ? memcmp(a->data, b->data, m) : 0;
-    if (c != 0) {
-        return c;
-    }
-    if (a->len < b->len) return -1;
-    if (a->len > b->len) return 1;
-    return 0;
-}
-
 static void kb_code(KeyBuf *kb, PyCodeObject *code, int depth);
 
 static void
@@ -203,6 +183,10 @@ kb_const(KeyBuf *kb, PyObject *obj, int depth)
     if (PyFloat_CheckExact(obj)) {
         double dv = PyFloat_AS_DOUBLE(obj);
         uint64_t bits = 0;
+        if (dv != dv) {
+            kb->err = 1; /* `x in (nan,)` depends on which NaN object it is */
+            return;
+        }
         memcpy(&bits, &dv, sizeof(bits));
         kb_u8(kb, 'F');
         kb_write(kb, &bits, sizeof(bits));
@@ -211,6 +195,10 @@ kb_const(KeyBuf *kb, PyObject *obj, int depth)
     if (PyComplex_CheckExact(obj)) {
         Py_complex zv = ((PyComplexObject *)obj)->cval;
         uint64_t bits[2] = {0, 0};
+        if (zv.real != zv.real || zv.imag != zv.imag) {
+            kb->err = 1;
+            return;
+        }
         memcpy(&bits[0], &zv.real, sizeof(bits[0]));
         memcpy(&bits[1], &zv.imag, sizeof(bits[1]));
         kb_u8(kb, 'C');
@@ -251,56 +239,24 @@ kb_const(KeyBuf *kb, PyObject *obj, int depth)
         if (n == 0) {
             return;
         }
-        FrozenSlice *slices = (FrozenSlice *)calloc((size_t)n, sizeof(FrozenSlice));
-        if (slices == NULL) {
-            kb->err = 1;
-            return;
-        }
+        /* In the order of iteration, which depends on how the set was made: `for k in {16, 8, 0}` and
+         * `for k in {0, 8, 16}` are two programs, though their sets are equal. */
         PyObject *iter = PyObject_GetIter(obj);
         if (iter == NULL) {
             PyErr_Clear();
-            free(slices);
             kb->err = 1;
             return;
         }
-        Py_ssize_t count = 0;
         PyObject *item;
-        while ((item = PyIter_Next(iter)) != NULL) {
-            if (count >= n) {
-                Py_DECREF(item);
-                kb->err = 1;
-                break;
-            }
-            KeyBuf sub;
-            kb_init(&sub);
-            kb_const(&sub, item, depth + 1);
+        while (!kb->err && (item = PyIter_Next(iter)) != NULL) {
+            kb_const(kb, item, depth + 1);
             Py_DECREF(item);
-            if (sub.err) {
-                kb_free(&sub);
-                kb->err = 1;
-                break;
-            }
-            slices[count].data = sub.data;
-            slices[count].len = sub.len;
-            count++;
         }
         if (PyErr_Occurred()) {
             PyErr_Clear();
             kb->err = 1;
         }
         Py_DECREF(iter);
-        if (!kb->err && count == n) {
-            qsort(slices, (size_t)count, sizeof(FrozenSlice), cmp_frozen_slice);
-            for (Py_ssize_t i = 0; i < count && !kb->err; i++) {
-                kb_bytes(kb, slices[i].data, slices[i].len);
-            }
-        } else {
-            kb->err = 1;
-        }
-        for (Py_ssize_t i = 0; i < count; i++) {
-            free(slices[i].data);
-        }
-        free(slices);
         return;
     }
     if (PyCode_Check(obj)) {
@@ -469,6 +425,8 @@ replay_is_immutable_primitive(PyObject *obj, int depth)
     return 0;
 }
 
+/* 1 if no program can tell the two values apart. A NaN equals only itself, the same object, since
+ * `in` and the comparison of containers test identity before equality. */
 int
 replay_primitive_equal(PyObject *a, PyObject *b, int depth)
 {
@@ -495,7 +453,7 @@ replay_primitive_equal(PyObject *a, PyObject *b, int depth)
         uint64_t ba = 0, bb = 0;
         memcpy(&ba, &da, sizeof(ba));
         memcpy(&bb, &db, sizeof(bb));
-        return ba == bb;
+        return ba == bb && da == da;
     }
     if (PyComplex_CheckExact(a)) {
         Py_complex za = ((PyComplexObject *)a)->cval;
@@ -505,7 +463,7 @@ replay_primitive_equal(PyObject *a, PyObject *b, int depth)
         memcpy(&ba[1], &za.imag, sizeof(ba[1]));
         memcpy(&bb[0], &zb.real, sizeof(bb[0]));
         memcpy(&bb[1], &zb.imag, sizeof(bb[1]));
-        return ba[0] == bb[0] && ba[1] == bb[1];
+        return ba[0] == bb[0] && ba[1] == bb[1] && za.real == za.real && za.imag == za.imag;
     }
     if (PyUnicode_CheckExact(a)) {
         if (PyUnicode_GET_LENGTH(a) != PyUnicode_GET_LENGTH(b)) {
@@ -540,17 +498,17 @@ replay_primitive_equal(PyObject *a, PyObject *b, int depth)
     return 0;
 }
 
+/* 1 if the function `cur` does what the traced one did. The traced call could only call it, so its
+ * identity and its attributes do not matter. */
 int
-replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals)
+replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals, PyObject *f_builtins)
 {
-    if (g == NULL || g->helper_key == NULL || cur == NULL || !PyFunction_Check(cur)) {
+    if (g == NULL || cur == NULL || !PyFunction_Check(cur)) {
         return 0;
     }
-    if (PyFunction_GetClosure(cur) != NULL || PyFunction_GetGlobals(cur) != f_globals) {
-        return 0;
-    }
-    PyObject *fd = ((PyFunctionObject *)cur)->func_dict;
-    if (fd != NULL && (!PyDict_Check(fd) || PyDict_GET_SIZE(fd) != 0)) {
+    if (PyFunction_GetClosure(cur) != NULL || PyFunction_GetGlobals(cur) != f_globals ||
+        ((PyFunctionObject *)cur)->func_builtins != f_builtins ||
+        code_is_monitored((PyCodeObject *)PyFunction_GetCode(cur))) {
         return 0;
     }
     PyObject *defs = PyFunction_GetDefaults(cur);
@@ -583,6 +541,12 @@ replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_
         }
     }
     PyCodeObject *cur_code = (PyCodeObject *)PyFunction_GetCode(cur);
+    if (weakref_target(g->helper_code) == (PyObject *)cur_code) {
+        return 1;
+    }
+    if (g->helper_key == NULL) {
+        return 0;
+    }
     CodeKey *cur_key = replay_code_key_build(cur_code);
     if (cur_key == NULL) {
         return 0;
@@ -590,6 +554,53 @@ replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_
     int same = replay_code_key_equal(cur_key, g->helper_key);
     replay_code_key_free(cur_key);
     return same;
+}
+
+/* Remember the function that passed `replay_helper_snapshot_matches`. 0 if that is impossible. */
+int
+replay_helper_note_seen(GlobalGuard *g, PyObject *cur)
+{
+    PyFunctionObject *fn = (PyFunctionObject *)cur;
+    PyObject *code = PyWeakref_NewRef(fn->func_code, NULL);
+    if (code == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    WatchedDict *kwdefaults = NULL;
+    if (fn->func_kwdefaults != NULL) {
+        kwdefaults = replay_watch_dict_acquire(fn->func_kwdefaults);
+        if (kwdefaults == NULL) {
+            Py_DECREF(code);
+            return 0;
+        }
+    }
+    replay_watched_dict_decref(g->seen_kwdefaults);
+    g->seen_func = fn;
+    g->seen_kwdefaults = kwdefaults;
+    g->seen_kwdefaults_ver = kwdefaults != NULL ? kwdefaults->ver : 0;
+    Py_XSETREF(g->seen_code, code);
+    Py_XSETREF(g->seen_defaults, Py_XNewRef(fn->func_defaults));
+    return 1;
+}
+
+/* 1 if the helper still does what it did. Assigning its code or its defaults, or changing its keyword
+ * defaults, leaves the globals dictionary as it was, so each call asks this. Four comparisons when
+ * nothing changed. The caller has checked the version of the globals. */
+int
+replay_helper_is_as_seen(GlobalGuard *g, PyObject *f_globals, PyObject *f_builtins)
+{
+    PyFunctionObject *fn = g->seen_func;
+    if (code_is_monitored((PyCodeObject *)fn->func_code)) {
+        return 0;
+    }
+    WatchedDict *kwd = g->seen_kwdefaults;
+    if (fn->func_code == weakref_target(g->seen_code) && fn->func_defaults == g->seen_defaults &&
+        (kwd == NULL ? fn->func_kwdefaults == NULL
+                     : kwd->alive && kwd->dict == fn->func_kwdefaults && kwd->ver == g->seen_kwdefaults_ver)) {
+        return 1;
+    }
+    return replay_helper_snapshot_matches(g, (PyObject *)fn, f_globals, f_builtins) &&
+           replay_helper_note_seen(g, (PyObject *)fn);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -636,25 +647,10 @@ cache_entry_all_dead(const CodeCacheEntry *ce)
     return 1;
 }
 
-void
-replay_cache_insert(PyCodeObject *code, Tape *t)
+/* Store `t` under the code key `ck`, which this function takes over. The caller holds tape frees. */
+static void
+cache_insert_key(CodeKey *ck, Tape *t)
 {
-    if (t == NULL || !t->cacheable || code == NULL) {
-        return;
-    }
-    PyObject *fv = PyCode_GetFreevars(code);
-    if (fv == NULL || !PyTuple_Check(fv) || PyTuple_GET_SIZE(fv) > 0) {
-        Py_XDECREF(fv);
-        if (PyErr_Occurred()) PyErr_Clear();
-        return;
-    }
-    Py_DECREF(fv);
-
-    CodeKey *ck = replay_code_key_build(code);
-    if (ck == NULL) {
-        return;
-    }
-
     for (size_t i = 0; i < code_cache_count; i++) {
         CodeCacheEntry *ce = &code_cache[i];
         if (replay_code_key_equal(ce->key, ck)) {
@@ -709,6 +705,30 @@ replay_cache_insert(PyCodeObject *code, Tape *t)
     slot->last_used = ++code_cache_clock;
 }
 
+void
+replay_cache_insert(PyCodeObject *code, Tape *t)
+{
+    if (t == NULL || !t->cacheable || code == NULL) {
+        return;
+    }
+    PyObject *fv = PyCode_GetFreevars(code);
+    if (fv == NULL || !PyTuple_Check(fv) || PyTuple_GET_SIZE(fv) > 0) {
+        Py_XDECREF(fv);
+        if (PyErr_Occurred()) PyErr_Clear();
+        return;
+    }
+    Py_DECREF(fv);
+
+    CodeKey *ck = replay_code_key_build(code);
+    if (ck == NULL) {
+        return;
+    }
+    /* Freeing an evicted tape can run destructors that use this cache. */
+    replay_tape_frees_hold();
+    cache_insert_key(ck, t);
+    replay_tape_frees_release();
+}
+
 int
 replay_cache_attach(PyCodeObject *code, CodeEntry *entry)
 {
@@ -740,6 +760,8 @@ replay_cache_attach(PyCodeObject *code, CodeEntry *entry)
         return 0;
     }
 
+    /* Freeing a dead tape can run destructors that use this cache, or that free `entry`'s tapes. */
+    replay_tape_frees_hold();
     CodeCacheEntry *ce = &code_cache[found];
     int live = 0;
     for (int i = 0; i < ce->n_tapes; i++) {
@@ -753,6 +775,7 @@ replay_cache_attach(PyCodeObject *code, CodeEntry *entry)
     ce->n_tapes = live;
     if (live == 0) {
         cache_entry_drop_at(found);
+        replay_tape_frees_release();
         return 0;
     }
 
@@ -775,14 +798,17 @@ replay_cache_attach(PyCodeObject *code, CodeEntry *entry)
     if (attached > 0) {
         ce->last_used = ++code_cache_clock;
     }
+    replay_tape_frees_release();
     return attached;
 }
 
 void
 replay_cache_clear(void)
 {
+    replay_tape_frees_hold();
     while (code_cache_count > 0) {
         cache_entry_drop_at(code_cache_count - 1);
     }
     code_cache_clock = 0;
+    replay_tape_frees_release();
 }

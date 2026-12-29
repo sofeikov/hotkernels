@@ -611,6 +611,9 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
             never imports it.
         replay: Also enable PEP 523 trace replay and loop IR lowering for
             unmodified NumPy code on CPython 3.12, 3.13 and 3.14 GIL builds.
+            A function is replayed only when everything it does repeats exactly;
+            any other function, such as one that prints, changes a list or a
+            global, or catches exceptions, runs as it would without replay.
             On unsupported builds this is a clean no-op and `report()` records
             why replay is inactive.
         threads: Worker thread count for compute-bound eager execution (`1` =

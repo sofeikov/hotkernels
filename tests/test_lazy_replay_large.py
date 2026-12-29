@@ -46,7 +46,10 @@ def test_attention_large_replays_and_matches_numpy() -> None:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     out1 = array.gather(prog.run(lazy_np, inputs))[0]
+                    # The run that records gives the plain call's pending results to the next blocks,
+                    # so the blocks that take them are recorded one run later.
                     out2 = array.gather(prog.run(lazy_np, inputs))[0]
+                    array.gather(prog.run(lazy_np, inputs))
                     st_after_warm = replay.stats()
                     out3 = array.gather(prog.run(lazy_np, inputs))[0]
                     st_after_hot = replay.stats()
