@@ -101,6 +101,10 @@ class Report:
     replay_stats: dict[str, int] | None = None
     # Active worker thread count configured for multi-core execution.
     threads: int = 1
+    # Active x86-64 runtime ISA tier label (e.g. "x86-64-v4 (AVX-512)"), or None on non-x86-64.
+    isa: str | None = None
+    # Optional ISA guardrail or HOTKERNELS_ISA override note, or None.
+    isa_note: str | None = None
 
     @property
     def installed_count(self) -> int:
@@ -165,7 +169,8 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
           applied_hooks: frozenset[str], taken: dict[str, int], passed: dict[str, int],
           problems: tuple[str, ...], pending: dict[str, str] | None = None,
           replay: bool = False, replay_unsupported: str | None = None,
-          replay_stats: dict[str, int] | None = None, threads: int = 1) -> Report:
+          replay_stats: dict[str, int] | None = None, threads: int = 1,
+          isa: str | None = None, isa_note: str | None = None) -> Report:
     """Assemble a report from the installation's state and the binding's counters.
 
     Args:
@@ -185,6 +190,8 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
         replay_unsupported: Why replay could not be enabled, or None.
         replay_stats: Counter snapshot from `hotkernels.replay.stats()`, or None.
         threads: Active worker thread count configured for multi-core execution.
+        isa: Active x86-64 runtime ISA tier label, or None on non-x86-64.
+        isa_note: Optional ISA guardrail or override note, or None.
 
     Returns:
         The report.
@@ -218,7 +225,7 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
         ))
     return Report(version, installed, unsupported, inexact, numpy_version, tuple(rows), problems,
                   replay=replay, replay_unsupported=replay_unsupported, replay_stats=replay_stats,
-                  threads=threads)
+                  threads=threads, isa=isa, isa_note=isa_note)
 
 
 def _thousands(value: int) -> str:

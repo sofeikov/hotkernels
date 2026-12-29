@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>Single-call kernels, whole-expression fusion, and PEP 523 replay for NumPy.</b><br>
-  ARM64 NEON and x86-64 AVX2, bit-identical to NumPy by default.
+  ARM64 NEON and x86-64 AVX2 / AVX-512, bit-identical to NumPy by default.
 </p>
 
 <p align="center">
@@ -57,7 +57,8 @@ hotkernels.install(replay=True)
 def step(x, y):
     return (x * y + x) - y
 
-# Warmed loops trace once, lower to C/fused kernels, and replay bit-identically.
+# From the third call on, step() runs in C, with NumPy's bits. A function that a recording cannot
+# hold (it prints, appends to a list, catches exceptions, ...) runs as plain Python and NumPy.
 ```
 
 ```python
@@ -75,10 +76,10 @@ hotkernels.fuse.disable()
 
 - **Run unmodified scripts or test suites:** `python -m hotkernels script.py` (or `-m pytest`, `--replay`, `--threads 4`, `--report`, `--profile usage.json`).
 - **Opt-in multi-core execution:** `hotkernels.install(threads=4)` (or `threads=0` / `HOTKERNELS_THREADS=auto`, capped at 4 and by BLAS/OpenMP thread env vars) runs large compute-bound eager calls across a shared persistent POSIX worker pool with bit-identical results and FP exception flags. Default `threads=1` has zero pool overhead.
-- **Opt-in PEP 523 replay:** `hotkernels.install(replay=True)` enables trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is active) for unmodified NumPy loops on CPython 3.12–3.14 GIL builds (clean no-op on 3.11 and unsupported platforms).
+- **Opt-in PEP 523 replay:** `hotkernels.install(replay=True)` enables trace replay, loop-IR lowering, and AOT fused-kernel execution (`float64` and `float32`, plus inexact math steps when `inexact=True` is active) for unmodified NumPy loops on CPython 3.12–3.14 GIL builds (clean no-op on 3.11 and unsupported platforms). It replays a function only when everything the function does is known to repeat exactly, and runs every other function as plain NumPy: see [What replay takes](https://sofeikov.github.io/hotkernels/start/#what-replay-takes).
 - **Opt-in inexact kernels:** `hotkernels.install(inexact=True)` adds 30 within-tolerance kernels (float32/float64 `np.cumsum`, clean-room float64 `arctan2`/`cos`/`sin`/`exp`/`cbrt`/`tanh`/`log`/`log1p`/`tan`/`hypot`/`power` and float32 `cos`/`sin`/`exp`/`log`/`tanh`/`arctan2` within 1 ULP, clean-room `scipy.special.erf`/`erfc`/`expit` on float64 and float32 when `scipy.special` is imported, and power-of-two/smooth `np.fft.fft`/`ifft`/`rfft`/`irfft`), and unlocks 25 L1-tiled inexact math steps in `_fused` so fused expressions keep transcendental calls in L1 cache.
 - **Scoped activation:** `with hotkernels.enabled():` installs kernels for one block and restores the prior state on exit.
-- **Portable everywhere:** Prebuilt wheels target macOS Apple Silicon (ARM64) and Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI1/2, LZCNT, MOVBE, POPCNT). On older CPUs or other platforms, `install()` is a safe no-op and `report()` explains why.
+- **Portable everywhere:** Prebuilt wheels target macOS Apple Silicon (ARM64) and Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI1/2, LZCNT, MOVBE, POPCNT). On Linux, the same `x86-64-v3` wheel dispatches to `x86-64-v4` (AVX-512) at runtime on AMD Zen 4/5 and Intel Sapphire Rapids+ CPUs; older Intel CPUs that throttle under 512-bit code stay on AVX2 by default, and `HOTKERNELS_ISA=auto|avx2|avx512` overrides the choice. On older CPUs or other platforms, `install()` is a safe no-op and `report()` explains why.
 
 ## Results
 
@@ -112,15 +113,15 @@ End-to-end Python speedup at **1,048,576 elements** (Apple M1 Pro and Intel Core
 | `np.nonzero(m)`, rows of 22, few True | bool | 29.6x | 29.2x |
 | `np.interp(x, xp, fp)` | float64 | 29.4x | 6.94x |
 | `np.digitize(x, bins)`, 1,000 bin edges | float64 | 26.5x | 25.0x |
-| `x[mask] = 0.0`, half selected | float64 | 22.1x | 18.2x |
 | `np.isin(x, eight_values)` | int64 | 19.0x | 20.7x |
+| `x[mask] = 0.0`, half selected | float64 | 17.4x | 18.2x |
 | `np.sum(x)` | uint8 | 13.2x | 52.0x |
 | `np.cumsum(x)` | int64 | 12.2x | 4.87x |
 | `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 9.42x | 8.73x |
 | `np.argmax(x)` | float32 | 8.96x | 1.37x |
 | `np.clip(x, -0.5, 0.5)` | float32 | 7.62x | 1.05x |
 
-On x86-64, NumPy already ships AVX2 loops for `argmax`, `clip`, and `astype`, so those operations gain less there than on Apple Silicon. See [docs/benchmarks.md](docs/benchmarks.md) for all 28 Python statements (16 and 1M elements), all 48 native kernel benchmarks against `clang -O3`, and full methodology caveats.
+The M1 Pro figure for `x[mask] = 0.0` is from a later run than the others, at a load average of about 5. On x86-64, NumPy already ships AVX2 loops for `argmax`, `clip`, and `astype`, so those operations gain less there than on Apple Silicon. See [docs/benchmarks.md](docs/benchmarks.md) for all 28 Python statements (16 and 1M elements), all 48 native kernel benchmarks against `clang -O3`, and full methodology caveats.
 
 ## What it covers
 

@@ -3,6 +3,7 @@
 // apply, the self-test after each, the report); this file only switches
 // pointers and counts.
 #define HK_DEFINE_NUMPY_API
+#define HK_DEFINE_KERNEL_DISPATCH
 #include "binding.h"
 
 _Atomic uint64_t hk_taken[HK_KERNEL_COUNT];
@@ -339,6 +340,32 @@ static PyObject *binding_get_parallel_threshold(PyObject *module, PyObject *unus
     return PyLong_FromSsize_t(atomic_load_explicit(&hk_parallel_threshold_override, memory_order_relaxed));
 }
 
+// isa_info() -> dict: active runtime ISA tier and x86-64 capability metadata.
+static PyObject *binding_isa_info(PyObject *module, PyObject *unused) {
+    (void)module;
+    (void)unused;
+    const hk_x86_caps_info *caps = hk_x86_caps();
+#if defined(__aarch64__)
+    const char *arch = "arm64";
+#elif defined(__x86_64__)
+    const char *arch = "x86_64";
+#else
+    const char *arch = "other";
+#endif
+    const char *label = caps->label != NULL ? caps->label : "";
+    const char *note = caps->note != NULL ? caps->note : "";
+    return Py_BuildValue(
+        "{s:s,s:i,s:i,s:O,s:O,s:s,s:s}",
+        "arch", arch,
+        "level", (int)caps->level,
+        "hw_level", (int)caps->hw_level,
+        "throttled_intel", caps->throttled_intel ? Py_True : Py_False,
+        "forced_override", caps->forced_override ? Py_True : Py_False,
+        "label", label,
+        "note", note
+    );
+}
+
 static PyMethodDef binding_methods[] = {
     {"hooks", binding_hooks, METH_NOARGS, "Return the name of every hook, deepest first."},
     {"apply", binding_apply, METH_O, "Point NumPy at the binding for one hook."},
@@ -354,6 +381,7 @@ static PyMethodDef binding_methods[] = {
     {"get_threads", binding_get_threads, METH_NOARGS, "Return the configured eager worker thread count."},
     {"set_parallel_threshold", binding_set_parallel_threshold, METH_O, "Override per-family parallel threshold (0 = default)."},
     {"get_parallel_threshold", binding_get_parallel_threshold, METH_NOARGS, "Return the parallel threshold override (0 = default)."},
+    {"isa_info", binding_isa_info, METH_NOARGS, "Return the active runtime ISA tier and capability metadata."},
     {"set_profiling", hk_binding_set_profiling, METH_O, "Start or stop recording why calls are left to NumPy."},
     {"profile_mark", hk_binding_profile_mark, METH_NOARGS, "Open a watched call on this thread."},
     {"profile_outcome", hk_binding_profile_outcome, METH_NOARGS, "Close this thread's innermost watched call and say what it came to."},
@@ -370,6 +398,7 @@ PyMODINIT_FUNC PyInit__binding(void) {
     import_array();
     import_umath();
     hk_ndarray_type = &PyArray_Type;
+    hk_init_kernel_dispatch(hk_x86_caps());
     PyObject *pool_mod = PyImport_ImportModule("hotkernels._pool");
     if (pool_mod != NULL) {
         PyObject *cap = PyObject_GetAttrString(pool_mod, "_C_API");

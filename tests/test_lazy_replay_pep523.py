@@ -10,6 +10,7 @@ import warnings
 import numpy as np
 import pytest
 
+from hotkernels.lazy import replay_admission
 from prototypes.lazy import fuse, get_lazy, replay
 
 pytestmark = pytest.mark.skipif(
@@ -769,6 +770,10 @@ def test_float32_and_complex_fp_exception_transactional_fallback() -> None:
         try:
             with warnings.catch_warnings(record=True) as got_warnings, np.errstate(all="warn"):
                 warnings.simplefilter("always")
+                # A call that warns is not recorded, so the tape comes from clean arguments.
+                for _ in range(2):
+                    fn(*(np.ones_like(arg) for arg in args))
+                assert replay.stats()["tapes_compiled"] == 1
                 for _ in range(4):
                     got = fn(*args)
                 _assert_bit_exact(got, ref)
@@ -919,18 +924,18 @@ def test_numpy_scalar_dtype_classes_in_factories() -> None:
         replay.disable()
 
 
-def test_purity_cache_uses_weak_references() -> None:
-    """`_PURITY_CACHE` drops dynamically created code objects once garbage-collected."""
+def test_admission_cache_uses_weak_references() -> None:
+    """The facts of a dynamically created code object go away with the object."""
     replay.clear()
     ns: dict[str, object] = {"np": np}
     exec("def dyn(x):\n    return np.exp(x) + 1.0\n", ns)
     fn = ns["dyn"]
     code = fn.__code__
-    assert replay._code_is_pure(code) is True
-    assert code in replay._PURITY_CACHE
+    assert replay_admission.code_facts(code).refusal is None
+    assert code in replay_admission._FACTS
     del fn, code, ns
     gc.collect()
-    assert len(replay._PURITY_CACHE) == 0
+    assert len(replay_admission._FACTS) == 0
 
 
 def test_transitive_helper_global_guards() -> None:

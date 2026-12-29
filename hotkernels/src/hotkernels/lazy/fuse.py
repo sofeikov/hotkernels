@@ -1937,7 +1937,11 @@ def _load_fused_metadata() -> list[dict[str, Any]] | None:
         data_file = resources.files("hotkernels").joinpath("fused_kernels.json")
         if data_file.is_file():
             return json.loads(data_file.read_text())
-    except (ImportError, OSError, ValueError):
+    except (ImportError, OSError, ValueError) as error:
+        # The library is loaded in the first recording of replay, which a signal handler may interrupt.
+        from .replay_surroundings import pass_on_foreign
+
+        pass_on_foreign(error)
         return None
     return None
 

@@ -1,0 +1,59 @@
+{# Markdown summary for `delivery history-check`, used in GITHUB_STEP_SUMMARY and regression issues. #}
+## Fusion history check: {{ result.machine }}
+
+{% if result.skipped_reason %}
+No alert: {{ result.skipped_reason }}.
+{% else %}
+{% if result.findings %}
+**Alerts triggered:** {{ result.findings | length }} hard signal{{ "s" if result.findings | length != 1 else "" }}.
+{% else %}
+**No hard regression alerts.**
+{% endif %}
+
+- Commit: `{{ result.current_commit[:short_commit] }}`{% if result.current_recorded_at %} ({{ result.current_recorded_at.strftime("%Y-%m-%d %H:%M UTC") }}){% endif %}
+
+- Baseline: `{{ result.baseline_commit[:short_commit] }}` (median across {{ result.baseline_commits | length }} prior comparable commit{{ "s" if result.baseline_commits | length != 1 else "" }}: {% for commit in result.baseline_commits %}`{{ commit[:short_commit] }}`{{ ", " if not loop.last else "" }}{% endfor %})
+- Load average: {{ result.load_average if result.load_average is not none else "?" }} -> {{ result.load_average_end if result.load_average_end is not none else "?" }}{{ " (**busy** — wall-clock timing alerts suppressed)" if result.busy else " (quiet)" }}
+
+### Group summaries
+
+| Group | Programs | Baseline | Current | Change |
+|---|---:|---:|---:|---:|
+{% for summary in (result.workloads, result.corpus) %}
+{% if summary %}
+| {{ summary.name | capitalize }} | {{ summary.count }} | {{ summary.baseline | times }} | {{ summary.current | times }} | {{ summary.delta | signed_percent }} |
+{% endif %}
+{% endfor %}
+
+{% if result.findings %}
+### Flagged regressions
+
+| Program | Signal | Baseline | Current | Detail |
+|---|---|---|---|---|
+{% for finding in result.findings %}
+| `{{ finding.program }}` | {{ finding.kind }} | {{ finding.baseline }} | {{ finding.current }} | {{ finding.detail }} |
+{% endfor %}
+
+{% endif %}
+{% if result.movers %}
+### Top timing changes (informational)
+
+These rows do not trigger alerts on their own. Only hard signals above (and severe collapse on a quiet run) fail the check.
+
+| Program | Group | Baseline | Current | Change | Noise spread |
+|---|---|---:|---:|---:|---:|
+{% for mover in result.movers %}
+| `{{ mover.program }}` | {{ mover.group }} | {{ mover.baseline | times }} | {{ mover.current | times }} | {{ mover.delta | signed_percent }} | {% if mover.noise_spread is not none %}{{ "%.1f%%" | format(mover.noise_spread * 100) }}{% else %}-{% endif %} |
+{% endfor %}
+
+{% endif %}
+### Suspect merged PRs
+
+{% if result.suspects %}
+{% for change in result.suspects %}
+- #{{ change.pull_request }} (`{{ change.kind }}`): {{ change.note }} (`{{ change.commit[:short_commit] }}`)
+{% endfor %}
+{% else %}
+No matching merged pull requests found between `{{ result.baseline_commit[:short_commit] }}` and `{{ result.current_commit[:short_commit] }}`.
+{% endif %}
+{% endif %}

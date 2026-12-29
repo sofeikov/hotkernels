@@ -52,6 +52,7 @@ uv run --group workloads delivery workloads   # library and benchmark-suite code
 uv run --group workloads delivery workloads --size M,L --history DIR   # also keep the run under DIR/history/
 uv run delivery history       # the kept runs of this machine, from the perf-history branch
 uv run delivery history --fusion   # the same for the lazy layer's fusion corpus, installed and fused
+uv run delivery history-check --machine apple-m1-pro   # check the latest fusion run for hard regressions
 uv run delivery numpy-tests   # NumPy's own test suite, both ways at once; about a minute, and CI runs it
 uv run --group apps delivery apps --profile   # five whole applications at two sizes, both ways, and where their time goes
 uv run --group apps delivery apps --set second --profile   # five more, recorded apart

@@ -43,6 +43,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
+from .replay_surroundings import pass_on_foreign
+
 log = logging.getLogger(__name__)
 
 # Dependence classes, matching prototypes/lazy/programs/loop_bench.py.
@@ -573,7 +575,8 @@ def _collect_accesses(
 
         try:
             read_bids, written = replay._op_reads_writes(op)
-        except Exception:  # noqa: BLE001 - unknown opcode shape is conservative
+        except Exception as error:  # noqa: BLE001 - unknown opcode shape is conservative
+            pass_on_foreign(error)
             unknown = True
             continue
         for bid in read_bids:
@@ -947,7 +950,8 @@ def _live_out_roots(post_ops: list[dict[str, Any]], bufs: list[Any]) -> set[int]
             continue
         try:
             read_bids, _written = replay._op_reads_writes(op)
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            pass_on_foreign(error)
             continue
         for bid in read_bids:
             if isinstance(bid, int) and 0 <= bid < len(bufs):

@@ -10,3 +10,9 @@ dist/
 .judge/
 # Build directories meson-python leaves behind when a build is interrupted.
 .mesonpy-*/
+# Local Terraform state and provider cache for ephemeral benchmark VMs.
+infra/**/.terraform/
+infra/**/.terraform.lock.hcl
+infra/**/*.tfstate
+infra/**/*.tfstate.*
+infra/**/*.tfvars

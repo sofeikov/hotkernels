@@ -56,8 +56,9 @@ class RepKind(enum.IntEnum):
 # Lower-case representation names used by `record_graphs()` plain-data snapshots.
 REP_NAMES: dict[int, str] = {int(kind): kind.name.lower() for kind in RepKind}
 
-# Process-wide count of compressed-to-dense materializations performed by `materialize_node`.
-MATERIALIZATIONS: dict[str, int] = {"count": 0}
+# Process-wide counts of compressed-to-dense materializations: `count` for in-place
+# `materialize_node` calls and `transient` for temporary `materialize_value` calls.
+MATERIALIZATIONS: dict[str, int] = {"count": 0, "transient": 0}
 
 # Optional C/SIMD pack and unpack hooks registered by `fuse.enable()`.
 _pack_fn: Callable[[np.ndarray], np.ndarray] | None = None
@@ -1107,7 +1108,10 @@ def materialize_value(value: Any) -> Any:
     Returns:
         The dense `ndarray` (freshly materialized for compressed values, or `value` unchanged).
     """
-    return value.materialize() if type(value) in _COMPRESSED_TYPES else value
+    if type(value) in _COMPRESSED_TYPES:
+        MATERIALIZATIONS["transient"] += 1
+        return value.materialize()
+    return value
 
 
 def materialize_node(node: Any, expose: bool = False) -> Any:

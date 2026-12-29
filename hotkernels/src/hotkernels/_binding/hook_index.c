@@ -394,10 +394,10 @@ static inline size_t compress_block(hk_kernel kernel, const char *x, const bool 
     const void *from = x;
     void *to = out;
     switch (kernel) {
-    case HK_COMPRESS_F64: return compress_f64(from, mask, to, n);
-    case HK_COMPRESS_F32: return compress_f32(from, mask, to, n);
-    case HK_COMPRESS_I16: return compress_i16(from, mask, to, n);
-    default: return compress_u8(from, mask, to, n);
+    case HK_COMPRESS_F64: return hk_fn_compress_f64(from, mask, to, n);
+    case HK_COMPRESS_F32: return hk_fn_compress_f32(from, mask, to, n);
+    case HK_COMPRESS_I16: return hk_fn_compress_i16(from, mask, to, n);
+    default: return hk_fn_compress_u8(from, mask, to, n);
     }
 }
 
@@ -619,15 +619,13 @@ static PyObject *index_get(PyObject *self, PyObject *index) {
 // The maskfill kernels. See binding.h. Shared with the function hooks for
 // np.putmask and np.copyto.
 //
-// On ARM64 both maskfill_f64 and maskfill_f32 rewrite elements the mask does
-// not select with their own bits in their dense path. There the interpreter
-// lock stays held throughout, so no other Python thread can write one of them
-// in between and have its write undone. On x86-64 neither kernel writes an
-// element the mask does not select (both store with masked stores), so the
-// lock is released above HK_NOGIL_MIN_N elements, as the other hooks do. The
-// mask was found clean with the lock held; a thread that changes it meanwhile
-// cannot send the kernels outside x, since on x86-64 they take any byte that
-// is not zero as True.
+// No kernel writes an element the mask does not select, on either
+// architecture, so a write to one by another process, or by a thread that has
+// released the interpreter lock, is never undone (issue 674). On x86-64 the
+// lock is released above HK_NOGIL_MIN_N elements, as the other hooks do; a
+// thread that changes the mask meanwhile cannot send the kernels outside x,
+// since they take any byte that is not zero as True. On ARM64 the lock stays
+// held, as it was when the kernels there still wrote unselected elements back.
 //
 // The kernels move bits and never compute with them, so int64 goes to the
 // float64 kernel and int32 to the float32 one, each with the value's bits.
@@ -665,8 +663,8 @@ HK_NOINLINE bool hk_try_maskfill(PyObject *array, PyObject *selector, PyObject *
 #if defined(__x86_64__)
     HK_BEGIN_NOGIL(n)
 #endif
-    if (kernel == HK_MASKFILL_F64) maskfill_f64(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f64);
-    else maskfill_f32(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f32);
+    if (kernel == HK_MASKFILL_F64) hk_fn_maskfill_f64(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f64);
+    else hk_fn_maskfill_f32(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f32);
 #if defined(__x86_64__)
     HK_END_NOGIL
 #endif

@@ -35,7 +35,8 @@
 // Inside the range and off a sample point, that is exactly naive.c's value.
 // The rare cases are not decided here: whenever the fma result is NaN (a NaN
 // query, infinities, the NaN fallbacks) the four queries of that iteration
-// are recomputed by Lslow, which is naive.c line by line.
+// are recomputed by Lslow, which is naive.c line by line, with the interval
+// held at 0 or more.
 // From 1,048,576 points the fp loads are cache misses, so they are prefetched
 // for the whole group as soon as stage 1 has produced the indices.
 //
@@ -1398,7 +1399,10 @@ Lslow_right:
     add     x16, x0, #1
     b       Lslow_search
 Lslow_found:
-    sub     x16, x16, #1            // j
+    // No sample point <= v means that another thread raised xp[0] after it was
+    // read above: j is then 0, not -1, and the kernel stays inside xp and fp.
+    subs    x16, x16, #1            // j
+    csel    x16, xzr, x16, lo
     ldr     d1, [x1, x16, lsl #3]   // xp[j]
     ldr     d2, [x2, x16, lsl #3]   // fp[j]
     fmov    d7, d2

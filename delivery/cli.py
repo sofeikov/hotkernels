@@ -484,6 +484,49 @@ def history_report(
                           machines=H.machines(runs), busy_load=BUSY_LOAD).rstrip("\n"))
 
 
+@app.command(name="history-check")
+def history_check(
+    machine: Optional[str] = typer.Option(None, help="Machine, as its history directory is named. Default: this one."),
+    ref: str = typer.Option(H.DEFAULT_REF, help="The branch the runs are read from."),
+    markdown: Optional[Path] = typer.Option(None, help="Write the Markdown summary to this file as well."),
+    baseline_commits: int = typer.Option(H.DEFAULT_BASELINE_COMMITS, min=1,
+                                         help="Prior comparable commits used for the baseline median."),
+    fail_on_alert: bool = typer.Option(True, "--fail-on-alert/--no-fail-on-alert",
+                                       help="Exit non-zero when any hard regression signal fires."),
+) -> None:
+    """Check the latest fusion run on one machine against recent comparable history.
+
+    Alerts on deterministic structural regressions (correctness failures,
+    replay_hits drops, and planning spikes above 2x and 0.5 ms), plus severe
+    collapse on a quiet run. Never alerts on 5-15% wall-clock jitter.
+
+    Args:
+        machine: The machine's slug, or None for the one this runs on.
+        ref: The branch the fusion runs are read from.
+        markdown: Optional path to write the rendered Markdown report.
+        baseline_commits: Maximum prior comparable commits used in the baseline median.
+        fail_on_alert: Whether to exit non-zero when findings are present.
+    """
+    machine = machine or _slug(T.machine())
+    try:
+        runs = H.load_runs(ref, kind=H.FUSION_DIR)
+    except H.HistoryError as error:
+        log.error("%s", error)
+        raise typer.Exit(EXIT_FAILED)
+    result = H.check_fusion_runs(
+        runs,
+        machine,
+        workload_names=frozenset(w.name for w in WL.load()),
+        baseline_commits=baseline_commits,
+    )
+    text = render("history_check.md.j2", result=result, short_commit=H.SHORT_COMMIT)
+    log.info("%s", text.rstrip("\n"))
+    if markdown is not None:
+        markdown.parent.mkdir(parents=True, exist_ok=True)
+        markdown.write_text(text)
+    raise typer.Exit(EXIT_FAILED if fail_on_alert and result.findings else EXIT_OK)
+
+
 def _apps_context(meta: dict, items: list[dict], skipped: dict[str, list[str]], passed: bool) -> dict:
     """Build the variables both templates of `delivery apps` take.
 

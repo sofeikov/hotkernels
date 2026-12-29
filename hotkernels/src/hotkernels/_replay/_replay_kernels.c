@@ -200,6 +200,98 @@ aligned_strides(const BufSpec *in, const BufSpec *out, npy_intp *strides)
     }
 }
 
+/* 1 if two arrays of one shape hold their elements in the same order in memory, without gaps, so that
+ * NumPy makes a single call of its loop for them. Their element types may differ. */
+int
+replay_same_memory_order(const BufSpec *a, const BufSpec *b)
+{
+    if (a->ndim != b->ndim || !buf_is_dense(a) || !buf_is_dense(b)) return 0;
+    npy_intp es_a = (npy_intp)dtype_itemsize(a->typenum), es_b = (npy_intp)dtype_itemsize(b->typenum);
+    for (int d = 0; d < a->ndim; d++) {
+        if (a->dims[d] != b->dims[d]) return 0;
+        if (a->dims[d] > 1 && a->strides[d] * es_b != b->strides[d] * es_a) return 0;
+    }
+    return 1;
+}
+
+/* Describe a buffer to NumPy as an array that does not own its memory. New reference, or NULL. */
+static PyArrayObject *
+array_over(const BufSpec *b, const void *scalar, int typenum)
+{
+    PyArray_Descr *descr = PyArray_DescrFromType(typenum);
+    if (descr == NULL) return NULL;
+    return (PyArrayObject *)PyArray_NewFromDescr(
+        &PyArray_Type, descr, b == NULL ? 0 : b->ndim, b == NULL ? NULL : (npy_intp *)b->dims,
+        b == NULL ? NULL : (npy_intp *)b->strides, b == NULL ? (void *)scalar : b->base_ptr,
+        NPY_ARRAY_WRITEABLE, NULL);
+}
+
+/* Run an elementwise loop with NumPy's own iterator, set up as a call of the ufunc sets it up.
+ *
+ * Some loops round differently in their vector part and in the elements left over, and the iterator
+ * decides which element falls where: it orders and joins the axes, and since NumPy 2.3 also copies
+ * operands into a buffer where that gives longer runs. Only the iterator itself does all of it alike.
+ *
+ *   in, scalar  for each input its buffer, or NULL and the bytes of a scalar
+ *   types       element types of the inputs
+ *   out         the result; its memory order is the one that was recorded
+ *
+ * Returns 1, or 0 if NumPy refused, with no exception set. */
+int
+replay_exec_with_iterator(const BufSpec *const *in, const void *const *scalar, const int *types, int nin,
+                          BufSpec *out, PyUFuncGenericFunction fn, void *data)
+{
+    enum { MAX_OPERANDS = 4, UFUNC_BUFFER_ELEMS = 8192 };
+    PyArrayObject *ops[MAX_OPERANDS] = {NULL}, *target = NULL;
+    PyArray_Descr *dtypes[MAX_OPERANDS] = {NULL};
+    npy_uint32 op_flags[MAX_OPERANDS];
+    NpyIter *iter = NULL;
+    int ok = 0, nop = nin + 1;
+    if (nop > MAX_OPERANDS) return 0;
+    /* NumPy allocates a new result inside the iterator, which then may also reverse an axis. */
+    int is_new = out->kind != BUF_VIEW && out->kind != BUF_INPUT;
+    for (int k = 0; k < nin; k++) {
+        ops[k] = array_over(in[k], scalar[k], types[k]);
+        if (ops[k] == NULL) goto done;
+        dtypes[k] = PyArray_DESCR(ops[k]);
+        op_flags[k] = NPY_ITER_READONLY | NPY_ITER_ALIGNED | NPY_ITER_OVERLAP_ASSUME_ELEMENTWISE;
+        if (in[k] != NULL && in[k]->base_ptr == out->base_ptr) is_new = 0;
+    }
+    target = array_over(out, NULL, out->typenum);
+    if (target == NULL) goto done;
+    dtypes[nin] = PyArray_DESCR(target);
+    op_flags[nin] = NPY_ITER_WRITEONLY | NPY_ITER_ALIGNED | NPY_ITER_ALLOCATE | NPY_ITER_NO_BROADCAST |
+                    NPY_ITER_NO_SUBTYPE | NPY_ITER_OVERLAP_ASSUME_ELEMENTWISE;
+    ops[nin] = is_new ? NULL : target;
+    iter = NpyIter_AdvancedNew(nop, ops,
+                               NPY_ITER_EXTERNAL_LOOP | NPY_ITER_REFS_OK | NPY_ITER_ZEROSIZE_OK | NPY_ITER_BUFFERED |
+                                   NPY_ITER_GROWINNER | NPY_ITER_DELAY_BUFALLOC | NPY_ITER_COPY_IF_OVERLAP,
+                               NPY_KEEPORDER, NPY_UNSAFE_CASTING, op_flags, dtypes, -1, NULL, NULL,
+                               UFUNC_BUFFER_ELEMS);
+    if (iter == NULL) goto done;
+    if (NpyIter_GetIterSize(iter) > 0) {
+        NpyIter_IterNextFunc *next = NpyIter_GetIterNext(iter, NULL);
+        if (next == NULL || NpyIter_Reset(iter, NULL) != NPY_SUCCEED) goto done;
+        char **pointers = NpyIter_GetDataPtrArray(iter);
+        npy_intp *steps = NpyIter_GetInnerStrideArray(iter);
+        npy_intp *count = NpyIter_GetInnerLoopSizePtr(iter);
+        do {
+            /* The loop of a ufunc may advance the pointers it is given. */
+            char *args[MAX_OPERANDS];
+            memcpy(args, pointers, (size_t)nop * sizeof(char *));
+            fn(args, count, steps, data);
+        } while (next(iter));
+        if (PyErr_Occurred()) goto done;
+    }
+    ok = !is_new || PyArray_CopyInto(target, NpyIter_GetOperandArray(iter)[nin]) == 0;
+done:
+    if (iter != NULL && NpyIter_Deallocate(iter) != NPY_SUCCEED) ok = 0;
+    for (int k = 0; k < nin; k++) Py_XDECREF(ops[k]);
+    Py_XDECREF(target);
+    if (!ok) PyErr_Clear();
+    return ok;
+}
+
 void
 replay_exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void *data,
                int in_type, int out_type)
@@ -212,12 +304,11 @@ replay_exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void
     BufSpec tmp_out = *out;
     tmp_in.base_ptr = inp;
     tmp_out.base_ptr = outp;
-    if (in->ndim == out->ndim && in->nelems == out->nelems &&
-        buf_is_c_contiguous(&tmp_in) && buf_is_c_contiguous(&tmp_out)) {
+    if (in->nelems == out->nelems && in->nelems > 0 && replay_same_memory_order(&tmp_in, &tmp_out)) {
         char *args[2] = {inp, outp};
         npy_intp dims[1] = {in->nelems};
         npy_intp steps[2] = {in_step, out_step};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 1, dims[0], steps, data);
         return;
     }
     int nd = out->ndim;
@@ -225,7 +316,7 @@ replay_exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void
         char *args[2] = {inp, outp};
         npy_intp dims[1] = {1};
         npy_intp steps[2] = {0, 0};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 1, dims[0], steps, data);
         return;
     }
     if (nd > MAX_DIMS) return;
@@ -248,7 +339,7 @@ replay_exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void
         char *args[2] = {inp + ioff, outp + ooff};
         npy_intp dims[1] = {inner};
         npy_intp steps[2] = {in_inner, out_inner};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 1, dims[0], steps, data);
     }
 }
 
@@ -265,14 +356,8 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
     npy_intp es1 = (npy_intp)dtype_itemsize(t1);
     npy_intp esout = (npy_intp)dtype_itemsize(tout);
 
-    int fast = 1;
-    if (!buf_is_c_contiguous(out)) fast = 0;
-    if (!scalar0) {
-        if (in0->nelems != out->nelems || in0->ndim != out->ndim || !buf_is_c_contiguous(in0)) fast = 0;
-    }
-    if (!scalar1) {
-        if (in1->nelems != out->nelems || in1->ndim != out->ndim || !buf_is_c_contiguous(in1)) fast = 0;
-    }
+    int fast = buf_is_dense(out) && out->nelems > 0 &&
+               (scalar0 || replay_same_memory_order(in0, out)) && (scalar1 || replay_same_memory_order(in1, out));
     if (fast) {
         if (scalar0 && scalar1) {
             /* Both scalar: only possible for length-1 output. */
@@ -280,7 +365,7 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
         char *args[3] = {base0, base1, outp};
         npy_intp dims[1] = {out->nelems};
         npy_intp steps[3] = {scalar0 ? 0 : es0, scalar1 ? 0 : es1, esout};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 2, dims[0], steps, data);
         return;
     }
     int nd = out->ndim;
@@ -288,7 +373,7 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
         char *args[3] = {base0, base1, outp};
         npy_intp dims[1] = {1};
         npy_intp steps[3] = {0, 0, 0};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 2, dims[0], steps, data);
         return;
     }
     if (nd > MAX_DIMS) return;
@@ -323,7 +408,7 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
         char *args[3] = {base0 + aoff, base1 + boff, outp + ooff};
         npy_intp dims[1] = {inner};
         npy_intp steps[3] = {a_inner, b_inner, out_inner};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 2, dims[0], steps, data);
     }
 }
 
@@ -402,6 +487,41 @@ cast_row_fast(const char *sp, int src_type, char *dp, int dst_type, npy_intp n)
     return 0;
 }
 
+/* Cast into a destination that is not C-contiguous. Both buffers have the same shape. */
+static int
+cast_same_shape(const BufSpec *src, BufSpec *dst, int src_type, int dst_type)
+{
+    npy_intp se = (npy_intp)dtype_itemsize(src_type);
+    npy_intp de = (npy_intp)dtype_itemsize(dst_type);
+    const char *sp = (const char *)src->base_ptr;
+    char *dp = (char *)dst->base_ptr;
+    int same_order = buf_is_dense(src) && buf_is_dense(dst);
+    for (int d = 0; same_order && d < src->ndim; d++) {
+        same_order = src->dims[d] == 1 || src->strides[d] / se == dst->strides[d] / de;
+    }
+    if (same_order) {
+        /* The elements lie in the same order in memory, so the two buffers are one long row. */
+        if (cast_row_fast(sp, src_type, dp, dst_type, src->nelems)) {
+            return 1;
+        }
+        for (npy_intp i = 0; i < src->nelems; i++) {
+            if (!replay_cast_bytes(sp + i * se, src_type, dp + i * de, dst_type)) return 0;
+        }
+        return 1;
+    }
+    for (npy_intp i = 0; i < src->nelems; i++) {
+        npy_intp rem = i, soff = 0, doff = 0;
+        for (int d = src->ndim - 1; d >= 0; d--) {
+            npy_intp coord = rem % src->dims[d];
+            rem /= src->dims[d];
+            soff += coord * src->strides[d];
+            doff += coord * dst->strides[d];
+        }
+        if (!replay_cast_bytes(sp + soff, src_type, dp + doff, dst_type)) return 0;
+    }
+    return 1;
+}
+
 int
 replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type)
 {
@@ -413,6 +533,9 @@ replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_typ
     if (src->ndim == 0 || n <= 0) {
         if (n > 0) return replay_cast_bytes(sp, src_type, dp, dst_type);
         return 1;
+    }
+    if (!buf_is_c_contiguous(dst)) {
+        return cast_same_shape(src, dst, src_type, dst_type);
     }
     if (buf_is_c_contiguous(src)) {
         if (cast_row_fast(sp, src_type, dp, dst_type, n)) {
@@ -486,6 +609,46 @@ replay_copy_strided_same_layout(const void *src_base, void *dst_base, const BufS
             for (npy_intp j = 0; j < inner; j++) {
                 npy_intp eoff = off + j * s_inner;
                 memcpy(dp + eoff, sp + eoff, es);
+            }
+        }
+    }
+}
+
+/* Copy the elements of an array that differ from its earlier contents, and touch no other byte.
+ *
+ *   b      layout of the three arrays
+ *   before contents when the tape started
+ *   after  contents when the tape ended
+ *   dst    the caller's array */
+void
+replay_copy_changed(const BufSpec *b, const void *before, const void *after, void *dst)
+{
+    if (b->nelems <= 0) return;
+    /* Bytes compared at once where elements lie side by side; most of an array is unchanged. */
+    enum { CHANGED_BLOCK_BYTES = 512 };
+    size_t es = (size_t)dtype_itemsize(b->typenum);
+    int nd = b->ndim;
+    if (nd > MAX_DIMS) return;
+    npy_intp inner = nd > 0 ? b->dims[nd - 1] : 1;
+    npy_intp step = nd > 0 ? b->strides[nd - 1] : (npy_intp)es;
+    npy_intp block = step == (npy_intp)es ? (npy_intp)(CHANGED_BLOCK_BYTES / es) : 1;
+    npy_intp outer = b->nelems / inner;
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, off = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            off += (rem % b->dims[d]) * b->strides[d];
+            rem /= b->dims[d];
+        }
+        const char *old = (const char *)before + off;
+        const char *now = (const char *)after + off;
+        char *to = (char *)dst + off;
+        for (npy_intp j = 0; j < inner; j += block) {
+            npy_intp count = inner - j < block ? inner - j : block;
+            if (memcmp(old + j * step, now + j * step, (size_t)count * es) == 0) continue;
+            for (npy_intp k = j; k < j + count; k++) {
+                if (memcmp(old + k * step, now + k * step, es) != 0) {
+                    memcpy(to + k * step, now + k * step, es);
+                }
             }
         }
     }
@@ -615,6 +778,8 @@ replay_exec_matmul_gen(BufSpec *a, BufSpec *b, BufSpec *c, PyUFuncGenericFunctio
 int
 replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_intp rowlen)
 {
+    /* The sign of a zero maximum, and which NaN is returned, depend on how NumPy's loop is built. */
+    if (subop == RED_MAX || subop == RED_MIN) return 0;
     if (rowlen <= 0) rowlen = in->nelems;
     if (in->nelems <= 0 || rowlen <= 0) return 0;
     npy_intp nrows = in->nelems / rowlen;
@@ -683,136 +848,6 @@ replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_i
                     *dd = numpy_pairwise_sum_dev2_d64_raw(rd, rowlen, mean) / (double)rowlen;
                 }
             }
-        } else if (subop == RED_MAX || subop == RED_MIN) {
-            if (typenum == NPY_FLOAT) {
-                const float *rf = (const float *)row;
-                float *df = (float *)(dst + r * (npy_intp)sizeof(float));
-                float m = rf[0];
-                int exact_done = 0;
-                if (rowlen >= 8) {
-                    float m0 = rf[0], m1 = rf[1], m2 = rf[2], m3 = rf[3];
-                    int special = (m0 != m0) | (m1 != m1) | (m2 != m2) | (m3 != m3);
-                    npy_intp j = 4;
-                    if (subop == RED_MAX) {
-                        for (; j + 4 <= rowlen; j += 4) {
-                            float v0 = rf[j], v1 = rf[j + 1], v2 = rf[j + 2], v3 = rf[j + 3];
-                            special |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
-                            m0 = v0 > m0 ? v0 : m0;
-                            m1 = v1 > m1 ? v1 : m1;
-                            m2 = v2 > m2 ? v2 : m2;
-                            m3 = v3 > m3 ? v3 : m3;
-                        }
-                        m0 = m0 > m1 ? m0 : m1;
-                        m2 = m2 > m3 ? m2 : m3;
-                        m = m0 > m2 ? m0 : m2;
-                        for (; j < rowlen; j++) {
-                            float v = rf[j];
-                            special |= (v != v);
-                            m = v > m ? v : m;
-                        }
-                    } else {
-                        for (; j + 4 <= rowlen; j += 4) {
-                            float v0 = rf[j], v1 = rf[j + 1], v2 = rf[j + 2], v3 = rf[j + 3];
-                            special |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
-                            m0 = v0 < m0 ? v0 : m0;
-                            m1 = v1 < m1 ? v1 : m1;
-                            m2 = v2 < m2 ? v2 : m2;
-                            m3 = v3 < m3 ? v3 : m3;
-                        }
-                        m0 = m0 < m1 ? m0 : m1;
-                        m2 = m2 < m3 ? m2 : m3;
-                        m = m0 < m2 ? m0 : m2;
-                        for (; j < rowlen; j++) {
-                            float v = rf[j];
-                            special |= (v != v);
-                            m = v < m ? v : m;
-                        }
-                    }
-                    if (!special && m != 0.0f) {
-                        *df = m;
-                        exact_done = 1;
-                    }
-                }
-                if (!exact_done) {
-                    m = rf[0];
-                    if (!isnan(m)) {
-                        for (npy_intp j = 1; j < rowlen; j++) {
-                            float v = rf[j];
-                            if (isnan(v)) { m = v; break; }
-                            if (subop == RED_MAX) {
-                                if (v > m || (v == 0.0f && m == 0.0f && !signbit(v))) m = v;
-                            } else {
-                                if (v < m || (v == 0.0f && m == 0.0f && signbit(v))) m = v;
-                            }
-                        }
-                    }
-                    *df = m;
-                }
-            } else if (typenum == NPY_DOUBLE) {
-                const double *rd = (const double *)row;
-                double *dd = (double *)(dst + r * (npy_intp)sizeof(double));
-                double m = rd[0];
-                int exact_done = 0;
-                if (rowlen >= 8) {
-                    double m0 = rd[0], m1 = rd[1], m2 = rd[2], m3 = rd[3];
-                    int special = (m0 != m0) | (m1 != m1) | (m2 != m2) | (m3 != m3);
-                    npy_intp j = 4;
-                    if (subop == RED_MAX) {
-                        for (; j + 4 <= rowlen; j += 4) {
-                            double v0 = rd[j], v1 = rd[j + 1], v2 = rd[j + 2], v3 = rd[j + 3];
-                            special |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
-                            m0 = v0 > m0 ? v0 : m0;
-                            m1 = v1 > m1 ? v1 : m1;
-                            m2 = v2 > m2 ? v2 : m2;
-                            m3 = v3 > m3 ? v3 : m3;
-                        }
-                        m0 = m0 > m1 ? m0 : m1;
-                        m2 = m2 > m3 ? m2 : m3;
-                        m = m0 > m2 ? m0 : m2;
-                        for (; j < rowlen; j++) {
-                            double v = rd[j];
-                            special |= (v != v);
-                            m = v > m ? v : m;
-                        }
-                    } else {
-                        for (; j + 4 <= rowlen; j += 4) {
-                            double v0 = rd[j], v1 = rd[j + 1], v2 = rd[j + 2], v3 = rd[j + 3];
-                            special |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
-                            m0 = v0 < m0 ? v0 : m0;
-                            m1 = v1 < m1 ? v1 : m1;
-                            m2 = v2 < m2 ? v2 : m2;
-                            m3 = v3 < m3 ? v3 : m3;
-                        }
-                        m0 = m0 < m1 ? m0 : m1;
-                        m2 = m2 < m3 ? m2 : m3;
-                        m = m0 < m2 ? m0 : m2;
-                        for (; j < rowlen; j++) {
-                            double v = rd[j];
-                            special |= (v != v);
-                            m = v < m ? v : m;
-                        }
-                    }
-                    if (!special && m != 0.0) {
-                        *dd = m;
-                        exact_done = 1;
-                    }
-                }
-                if (!exact_done) {
-                    m = rd[0];
-                    if (!isnan(m)) {
-                        for (npy_intp j = 1; j < rowlen; j++) {
-                            double v = rd[j];
-                            if (isnan(v)) { m = v; break; }
-                            if (subop == RED_MAX) {
-                                if (v > m || (v == 0.0 && m == 0.0 && !signbit(v))) m = v;
-                            } else {
-                                if (v < m || (v == 0.0 && m == 0.0 && signbit(v))) m = v;
-                            }
-                        }
-                    }
-                    *dd = m;
-                }
-            }
         }
     }
     free(tmp);
@@ -878,6 +913,46 @@ typedef struct {
     npy_intp w_st;
     int is_red;
 } ReduceAxis;
+
+/* Compare the steps of two axes as NumPy's iterator does. An operand that stays in place along either
+ * axis says nothing. Any other wants the larger step outside, and the order of the axes in the array
+ * wins where two operands disagree.
+ *
+ * Returns 1 if the inner axis belongs outside the outer one, 0 if not, and -1 if no operand says. */
+static int
+reduce_axes_out_of_order(const ReduceAxis *outer, const ReduceAxis *inner, int has_mask)
+{
+    npy_intp steps[3][2] = {
+        {outer->out_st, inner->out_st}, {outer->in_st, inner->in_st}, {outer->w_st, inner->w_st},
+    };
+    int swap = -1;
+    for (int k = 0; k < (has_mask ? 3 : 2); k++) {
+        npy_intp a = steps[k][0] < 0 ? -steps[k][0] : steps[k][0];
+        npy_intp b = steps[k][1] < 0 ? -steps[k][1] : steps[k][1];
+        if (a == 0 || b == 0) continue;
+        if (b <= a) return 0;
+        swap = 1;
+    }
+    return swap;
+}
+
+/* Put the axes of a reduction, given in the order of the array, in the order in which NumPy visits them.
+ * A sum of floats depends on it in its last bits. */
+static void
+sort_reduce_axes(ReduceAxis *axes, int nax, int has_mask)
+{
+    for (int i = nax - 2; i >= 0; i--) {
+        ReduceAxis key = axes[i];
+        int to = i;
+        for (int j = i + 1; j < nax; j++) {
+            int swap = reduce_axes_out_of_order(&key, &axes[j], has_mask);
+            if (swap == 0) break;
+            if (swap == 1) to = j;
+        }
+        for (int j = i; j < to; j++) axes[j] = axes[j + 1];
+        axes[to] = key;
+    }
+}
 
 static void
 replay_fill_buf_bytes(BufSpec *out, const unsigned char *val, npy_intp es)
@@ -996,7 +1071,8 @@ replay_reduce_inner_seg(const char *in_p, char *out_p, npy_intp len,
             return 0;
         }
         char *op = inner_is_red ? out_p : (out_p + off * out_st);
-        if (first_init && off == 0) {
+        /* Along a kept axis each element starts its own result; along a reduced one only the first does. */
+        if (first_init && (off == 0 || !inner_is_red)) {
             if (inner_is_red) {
                 memcpy(op, cast_buf, (size_t)acc_es);
                 if (cnt > 1) {
@@ -1108,7 +1184,7 @@ replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out
         return 1;
     }
 
-    /* Build KEEPORDER axis schedule: drop size-1, stable-sort descending by |in_st| (0 first). */
+    /* The axes in the order in which NumPy's iterator visits them, without those of length 1. */
     int nd = in->ndim;
     if (nd > MAX_DIMS) return 0;
     ReduceAxis axes[MAX_DIMS];
@@ -1140,23 +1216,7 @@ replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out
         nax = 1;
     }
 
-    /* Stable insertion sort descending by |in_st|; treat in_st == 0 as largest (outermost). */
-    for (int i = 1; i < nax; i++) {
-        ReduceAxis key = axes[i];
-        uint64_t key_mag = (key.in_st == 0) ? UINT64_MAX : (uint64_t)(key.in_st < 0 ? -key.in_st : key.in_st);
-        int j = i - 1;
-        while (j >= 0) {
-            npy_intp js = axes[j].in_st;
-            uint64_t j_mag = (js == 0) ? UINT64_MAX : (uint64_t)(js < 0 ? -js : js);
-            if (j_mag < key_mag) {
-                axes[j + 1] = axes[j];
-                j--;
-            } else {
-                break;
-            }
-        }
-        axes[j + 1] = key;
-    }
+    sort_reduce_axes(axes, nax, where_buf != NULL);
 
     /* Coalesce adjacent axes sharing is_red with contiguous strides. */
     int c_nax = 1;
@@ -1643,15 +1703,6 @@ replay_argmin_all_c_order(const BufSpec *in, int subop, int typenum, npy_intp *o
 }
 
 int
-replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum)
-{
-    npy_intp best = 0;
-    if (!replay_argmin_all_c_order(in, subop, typenum, &best)) return 0;
-    dyn_ints[dyn_idx] = best;
-    return 1;
-}
-
-int
 replay_exec_argmin_gen(const BufSpec *in, BufSpec *out, int subop, int typenum, int axis, int keepdims)
 {
     (void)keepdims;
@@ -1738,26 +1789,27 @@ replay_clip_inplace_vec(double * restrict dst, npy_intp n, double lo, double hi)
 
 void
 replay_outer_product_k1(const double * restrict a, const double * restrict b,
-                 double * restrict c, npy_intp M, npy_intp N)
+                 double * restrict c, npy_intp M, npy_intp N, double zero)
 {
+    /* `zero` is what the sum of the products starts from: +0 turns a product of -0 into +0, and -0 keeps it. */
     for (npy_intp r = 0; r < M; r++) {
         double av = a[r];
         double * restrict cr = c + r * N;
         for (npy_intp j = 0; j < N; j++) {
-            cr[j] = av * b[j];
+            cr[j] = zero + av * b[j];
         }
     }
 }
 
 void
 replay_outer_add_k1(const double * restrict a, const double * restrict b,
-             double * restrict acc, npy_intp M, npy_intp N)
+             double * restrict acc, npy_intp M, npy_intp N, double zero)
 {
     for (npy_intp r = 0; r < M; r++) {
         double av = a[r];
         double * restrict cr = acc + r * N;
         for (npy_intp j = 0; j < N; j++) {
-            double prod = av * b[j];
+            double prod = zero + av * b[j];
             cr[j] = cr[j] + prod;
         }
     }
@@ -1909,13 +1961,31 @@ replay_dispatch_fused_reduce(void *fn, int n_vecs, int n_scalars,
     }
     return 0.0;
 }
-int
-replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
+
+/* 1 if `count` float64 elements at `off`, `off + step`, ... from the data pointer of buffer
+ * `buf_id` all lie inside the root buffer that it is part of. */
+static int
+flap_range_inside(const Tape *t, int buf_id, npy_intp off, npy_intp step, npy_intp count)
 {
-    if (op->flap_index < 0 || op->flap_index >= t->n_flaps) {
+    int root = t->bufs[buf_id].root;
+    npy_intp lo, hi, travel, last;
+    if (count <= 0) {
+        return 1;
+    }
+    buf_byte_extent(&t->bufs[root], &lo, &hi);
+    npy_intp in_root = (npy_intp)((intptr_t)t->live_ptrs[buf_id] - (intptr_t)t->live_ptrs[root]);
+    if (__builtin_add_overflow(off, in_root, &off) ||
+        __builtin_mul_overflow(count - 1, step, &travel) || __builtin_add_overflow(off, travel, &last)) {
         return 0;
     }
-    const FlapProgram *p = &t->flaps[op->flap_index];
+    npy_intp first_byte = off < last ? off : last;
+    npy_intp last_elem = off < last ? last : off;
+    return first_byte >= lo && last_elem <= hi - (npy_intp)sizeof(double);
+}
+
+int
+replay_exec_fused_scalar_loop(Tape *t, const FlapProgram *p, void **ptrs)
+{
     char *base_ptr[MAX_FLAP_STEPS];
     npy_intp base_off[MAX_FLAP_STEPS];
     npy_intp cur_off[MAX_FLAP_STEPS];
@@ -1935,10 +2005,13 @@ replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
         if (st->kind != FLAP_LOAD && st->kind != FLAP_STORE) continue;
         npy_intp off = st->base_offset;
         for (int ti = 0; ti < st->nterms; ti++) {
-            int slot = st->term_slots[ti];
-            if (slot < 0 || slot >= t->n_dyn_ints) return 0;
-            off += st->term_coeffs[ti] * t->dyn_ints[slot];
+            npy_intp term;
+            if (__builtin_mul_overflow(st->term_coeffs[ti], t->dyn_ints[st->term_slots[ti]], &term) ||
+                __builtin_add_overflow(off, term, &off)) {
+                return 0;
+            }
         }
+        if (!flap_range_inside(t, st->buf_id, off, st->step_bytes, p->count)) return 0;
         base_ptr[s] = (char *)ptrs[st->buf_id];
         base_off[s] = off;
         cur_off[s] = 0;
@@ -1991,11 +2064,9 @@ replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
             scalar_set_double(&t->scalars[sid], regs[r]);
         }
     }
-    if (p->target_dyn >= 0 && p->target_dyn < t->n_dyn_ints) {
-        t->dyn_ints[p->target_dyn] = (count > 0) ? (p->start + p->count - 1) : p->start;
-    }
     return 1;
 }
+
 int
 replay_find_ufunc_dd_loop(PyUFuncObject *u, int nin)
 {
@@ -2027,6 +2098,7 @@ replay_find_ufunc_typed_loop(PyUFuncObject *u, const int *in_types, int out_type
     return -1;
 }
 
+/* Read one element of an index buffer. The type is INT32 or INT64: registration refuses others. */
 static inline int64_t
 read_index_elem(const char *p, int typenum)
 {
@@ -2122,15 +2194,13 @@ replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *i
     npy_intp es2 = (npy_intp)dtype_itemsize(t2);
     npy_intp esout = (npy_intp)dtype_itemsize(tout);
 
-    int fast = buf_is_c_contiguous(out);
-    if (!scalar0 && (in0->nelems != out->nelems || in0->ndim != out->ndim || !buf_is_c_contiguous(in0))) fast = 0;
-    if (!scalar1 && (in1->nelems != out->nelems || in1->ndim != out->ndim || !buf_is_c_contiguous(in1))) fast = 0;
-    if (!scalar2 && (in2->nelems != out->nelems || in2->ndim != out->ndim || !buf_is_c_contiguous(in2))) fast = 0;
+    int fast = buf_is_dense(out) && (scalar0 || replay_same_memory_order(in0, out)) &&
+               (scalar1 || replay_same_memory_order(in1, out)) && (scalar2 || replay_same_memory_order(in2, out));
     if (fast) {
         char *args[4] = {base0, base1, base2, outp};
         npy_intp dims[1] = {out->nelems};
         npy_intp steps[4] = {scalar0 ? 0 : es0, scalar1 ? 0 : es1, scalar2 ? 0 : es2, esout};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 3, dims[0], steps, data);
         return;
     }
     int nd = out->ndim;
@@ -2138,7 +2208,7 @@ replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *i
         char *args[4] = {base0, base1, base2, outp};
         npy_intp dims[1] = {1};
         npy_intp steps[4] = {0, 0, 0, 0};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 3, dims[0], steps, data);
         return;
     }
     if (nd > MAX_DIMS) return;
@@ -2162,7 +2232,7 @@ replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *i
         }
         char *args[4] = {base0 + off0, base1 + off1, base2 + off2, outp + ooff};
         npy_intp dims[1] = {inner};
-        fn(args, dims, steps, data);
+        replay_run_loop(fn, args, 3, dims[0], steps, data);
     }
 }
 
@@ -2253,30 +2323,20 @@ replay_exec_mask_set_scalar(const BufSpec *mask, BufSpec *dst, const void *scala
     }
 }
 
-void
-replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
-                              PyUFuncGenericFunction fn, void *data, int dst_type)
+/* Copy the elements that a mask selects to a packed array, in C order, or back from it.
+ *
+ *   mst     strides of the mask along the axes of `dst`
+ *   packed  the packed array
+ *   back    0 to pack, 1 to unpack
+ *
+ * Returns the number of elements selected. */
+static npy_intp
+mask_copy_packed(const BufSpec *mask, BufSpec *dst, const npy_intp *mst, char *packed, npy_intp es, int back)
 {
-    if (dst->nelems <= 0) return;
-    const char *mp = (const char *)mask->base_ptr;
-    char *dp = (char *)dst->base_ptr;
-    npy_intp es = (npy_intp)dtype_itemsize(dst_type);
-    npy_intp one = 1;
-    npy_intp steps[3] = {es, 0, es};
     int nd = dst->ndim;
-    if (nd == 0) {
-        if (*(const npy_bool *)mp) {
-            char *args[3] = {dp, (char *)scalar_bytes, dp};
-            fn(args, &one, steps, data);
-        }
-        return;
-    }
-    if (nd > MAX_DIMS) return;
-    npy_intp mst[MAX_DIMS] = {0};
-    mask_leading_strides(mask, dst, mst);
-    npy_intp inner = dst->dims[nd - 1];
-    npy_intp m_in = mst[nd - 1], d_in = dst->strides[nd - 1];
-    npy_intp outer = 1;
+    npy_intp inner = nd > 0 ? dst->dims[nd - 1] : 1;
+    npy_intp m_in = nd > 0 ? mst[nd - 1] : 0, d_in = nd > 0 ? dst->strides[nd - 1] : 0;
+    npy_intp outer = 1, count = 0;
     for (int d = 0; d < nd - 1; d++) outer *= dst->dims[d];
     for (npy_intp oi = 0; oi < outer; oi++) {
         npy_intp rem = oi, moff = 0, doff = 0;
@@ -2286,16 +2346,41 @@ replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *sca
             moff += coord * mst[d];
             doff += coord * dst->strides[d];
         }
-        const char *mr = mp + moff;
-        char *dr = dp + doff;
+        const char *mr = (const char *)mask->base_ptr + moff;
+        char *dr = (char *)dst->base_ptr + doff;
         for (npy_intp j = 0; j < inner; j++) {
             if (*(const npy_bool *)(mr + j * m_in)) {
-                char *elem = dr + j * d_in;
-                char *args[3] = {elem, (char *)scalar_bytes, elem};
-                fn(args, &one, steps, data);
+                char *elem = dr + j * d_in, *slot = packed + count++ * es;
+                memcpy(back ? elem : slot, back ? slot : elem, (size_t)es);
             }
         }
     }
+    return count;
+}
+
+/* Compute `dst[mask] = fn(dst[mask], scalar)` as NumPy does, on a packed copy of the selection. A loop may
+ * round differently in its vector part and in the elements left over, so the elements must not be computed
+ * one at a time. Returns 1, or 0 if there is no memory. */
+int
+replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
+                              PyUFuncGenericFunction fn, void *data, int dst_type)
+{
+    if (dst->nelems <= 0) return 1;
+    if (dst->ndim > MAX_DIMS) return 0;
+    npy_intp es = (npy_intp)dtype_itemsize(dst_type);
+    char *packed = (char *)malloc((size_t)dst->nelems * (size_t)es);
+    if (packed == NULL) return 0;
+    npy_intp mst[MAX_DIMS] = {0};
+    mask_leading_strides(mask, dst, mst);
+    npy_intp count = mask_copy_packed(mask, dst, mst, packed, es, 0);
+    if (count > 0) {
+        char *args[3] = {packed, (char *)scalar_bytes, packed};
+        npy_intp steps[3] = {es, 0, es};
+        replay_run_loop(fn, args, 2, count, steps, data);
+        mask_copy_packed(mask, dst, mst, packed, es, 1);
+    }
+    free(packed);
+    return 1;
 }
 
 int
@@ -2304,7 +2389,6 @@ replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int 
     if (axis < 0 || axis >= src->ndim) return 0;
     npy_intp dim_ax = src->dims[axis];
     if (dim_ax <= 0 && idx->nelems > 0) return 0;
-    if (out->nelems == 0) return 1;
 
     size_t es = (size_t)dtype_itemsize(src->typenum);
     const char *sp = (const char *)src->base_ptr;
@@ -2329,6 +2413,7 @@ replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int 
         if (ix < 0) ix += dim_ax;
         if (ix < 0 || ix >= dim_ax) return 0;
     }
+    if (out->nelems == 0) return 1;
 
     npy_intp out_idx_stride = n_post * (npy_intp)es;
     npy_intp out_pre_stride = n_idx * out_idx_stride;
@@ -2656,26 +2741,9 @@ replay_exec_reduce_dyn_all(const Tape *t, const TapeOp *op, const BufSpec *in0,
             scalar_set_double(out_scalar, s / (double)L);
             return 1;
         }
-        if (L > 0 && (op->subop == RED_MAX || op->subop == RED_MIN)) {
-            BufSpec in_view = *in0;
-            in_view.dims[0] = L;
-            in_view.nelems = L;
-            double out_d = 0.0;
-            BufSpec out_view;
-            memset(&out_view, 0, sizeof(out_view));
-            out_view.typenum = NPY_DOUBLE;
-            out_view.ndim = 0;
-            out_view.nelems = 1;
-            out_view.base_ptr = &out_d;
-            if (!replay_exec_reduce_last(&in_view, &out_view, op->subop, NPY_DOUBLE, L)) {
-                return 0;
-            }
-            scalar_set_double(out_scalar, out_d);
-            return 1;
-        }
     }
     if (in0->typenum == NPY_FLOAT && op->out_typenum == NPY_FLOAT && L > 0 &&
-        (op->subop == RED_SUM || op->subop == RED_MEAN || op->subop == RED_MAX || op->subop == RED_MIN)) {
+        (op->subop == RED_SUM || op->subop == RED_MEAN)) {
         BufSpec in_view = *in0;
         in_view.dims[0] = L;
         in_view.nelems = L;

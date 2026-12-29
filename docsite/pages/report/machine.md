@@ -103,7 +103,7 @@ The compiler in this story, `clang -O3`, is not weak. On a loop like `out[i] = a
 | The compiler may not... | Because | Which blocks |
 |---|---|---|
 | Reorder floating-point additions | The result could differ in the last bit from what the source specifies | A fast float `cumsum` or sum |
-| Write to memory the source does not write | Another thread might be using that memory; the source said to leave it alone | Blending whole vectors for `x[mask] = v`; storing past the kept elements for `x[mask]` |
+| Write to memory the source does not write | Another thread might be using that memory; the source said to leave it alone | Storing past the kept elements for `x[mask]`, into a buffer nobody else has seen |
 | Read memory the source does not read | It might not belong to the program | Loading a full vector at the end of an array |
 | Assume the rare case is rare | It has no idea what your data looks like | Betting that there is no NaN, no negative zero, no element on a bin edge |
 | Invent a different algorithm | It translates loops; it does not redesign them | Table-driven compaction, block maxima, batched search |

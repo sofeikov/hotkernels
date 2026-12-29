@@ -1,5 +1,9 @@
 {% if result.ok %}
+{% if result.static_only %}
+PASS {{ result.name }} ({{ arch }}, static only): lint, ISA level, symbols, ELF, and stack checks passed
+{% else %}
 PASS {{ result.name }} ({{ arch }}{{ ", naive C only: no assembly" if result.c_only }}): {{ result.cases | thousands }} cases, fresh seed {{ result.fresh_seed }}
+{% endif %}
 {% else %}
 {% set f = result.failure %}
 FAIL {{ result.name }} ({{ arch }}): {{ f.category }}
@@ -11,6 +15,6 @@ FAIL {{ result.name }} ({{ arch }}): {{ f.category }}
   {{ detail }}
 {% endfor %}
 {% if f.case and command_name %}
-  rerun:    uv run judge check {{ command_name }} --case '{{ f.case }}'
+  rerun:    uv run judge check {{ command_name }}{{ " --arch " ~ arch if arch != host_arch }} --case '{{ f.case }}'
 {% endif %}
 {% endif %}

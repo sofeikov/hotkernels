@@ -23,13 +23,58 @@
 /* In a full block, one value in this many is read to place the window. */
 #define PATCH_SAMPLE_STEP 8
 
-/* Loops the compiler vectorises: on x86-64 they are compiled twice, for AVX2 and without. */
+/* Loops the compiler vectorises: on x86-64 they are compiled three times (plain, AVX2, AVX-512). */
 #if defined(__x86_64__)
+#if __has_include("../_x86_caps.h")
+#include "../_x86_caps.h"
+#elif !defined(HK_X86_CAPS_FALLBACK_STUB)
+#define HK_X86_CAPS_FALLBACK_STUB
+#include <stdbool.h>
+typedef enum {
+    HK_ISA_SCALAR = 0,
+    HK_ISA_AVX2 = 1,
+    HK_ISA_AVX512 = 2,
+    HK_ISA_AVX512_VBMI2 = 3
+} hk_isa_level;
+typedef struct {
+    hk_isa_level level;
+    hk_isa_level hw_level;
+    bool throttled_intel;
+    bool forced_override;
+    const char *label;
+    const char *note;
+} hk_x86_caps_info;
+static inline const hk_x86_caps_info *
+hk_x86_caps(void)
+{
+    static hk_x86_caps_info info;
+    static int inited = 0;
+    if (!inited) {
+        int avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")
+                   && __builtin_cpu_supports("popcnt");
+        info.hw_level = avx2 ? HK_ISA_AVX2 : HK_ISA_SCALAR;
+        info.level = info.hw_level;
+        info.throttled_intel = false;
+        info.forced_override = false;
+        info.label = info.level == HK_ISA_AVX2 ? "x86-64-v3 (AVX2)" : "scalar";
+        info.note = "";
+        inited = 1;
+    }
+    return &info;
+}
+static inline __attribute__((unused)) hk_isa_level hk_x86_isa_level(void) { return hk_x86_caps()->level; }
+static inline __attribute__((unused)) bool hk_has_avx2(void) { return hk_x86_isa_level() >= HK_ISA_AVX2; }
+static inline __attribute__((unused)) bool hk_has_avx512(void) { return hk_x86_isa_level() >= HK_ISA_AVX512; }
+static inline __attribute__((unused)) bool hk_has_avx512_vbmi2(void) { return hk_x86_isa_level() >= HK_ISA_AVX512_VBMI2; }
+#endif
+
 #define VEC_TARGET __attribute__((target("avx2,bmi2,popcnt")))
-#define PICK(f) (bp256_have_simd() ? f##_avx2 : f##_plain)
+#define AVX512_TARGET __attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,bmi2,popcnt")))
+#define PICK(f) (bp256_force_portable ? f##_plain : (hk_has_avx512() ? f##_avx512 : (hk_has_avx2() ? f##_avx2 : f##_plain)))
 #define DEF_VEC(ret, name, params, ...)                                                            \
     static ret name##_plain params __VA_ARGS__                                                     \
-    static VEC_TARGET ret name##_avx2 params __VA_ARGS__
+    static VEC_TARGET ret name##_avx2 params __VA_ARGS__                                           \
+    static AVX512_TARGET ret name##_avx512 params __VA_ARGS__
 #else
 #define PICK(f) f##_plain
 #define DEF_VEC(ret, name, params, ...) static ret name##_plain params __VA_ARGS__

@@ -211,6 +211,55 @@ jobs:
         if: always()
         run: git worktree remove --force "$RUNNER_TEMP/perf-history" || git worktree prune
 
+  # Checks the newly recorded fusion run against recent comparable history on
+  # hard regression signals (correctness, replay hits, planning spikes) and
+  # never on a 5% wall-clock jitter threshold.
+  alert:
+    needs: run
+    if: ${{ !cancelled() && needs.run.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Fetch perf-history
+        run: git fetch origin perf-history:refs/remotes/origin/perf-history
+      - uses: astral-sh/setup-uv@v5
+      - name: Install dependencies
+        run: uv sync
+      - id: check
+        name: Check fusion history for regressions
+        continue-on-error: true
+        run: uv run --no-sync delivery history-check --machine apple-m1-pro --markdown "$RUNNER_TEMP/regression.md"
+      - name: Write step summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/regression.md" ]; then
+            cat "$RUNNER_TEMP/regression.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Open or update perf-regression issue
+        if: steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f "$RUNNER_TEMP/regression.md" ]; then
+            echo "::error::history-check failed without writing regression.md"
+            exit 1
+          fi
+          gh label create perf-regression --repo "$GITHUB_REPOSITORY" --color B60205 \
+            --description "Nightly fusion regression alert" 2>/dev/null || true
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label perf-regression --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/regression.md"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "Nightly fusion regression alert" \
+              --label perf-regression --body-file "$RUNNER_TEMP/regression.md"
+          fi
+
   # A push made with the workflow's own token starts no other workflow, so
   # the site is rebuilt by starting it directly. Also after a run that failed
   # on a workload, since its file was pushed.

@@ -115,3 +115,19 @@ What the naive C costs here (Apple clang, `-O3`): on codes uniform in [0, 64) 0.
 - **compare:** no significant difference, 0.989x [0.970 – 1.009]
 - **Kept:** yes: the stack rule requires it, and the exemption for a change a lint rule requires keeps it when `check` passes and `compare` is not significantly slower
 - **Notes:** the timed paths run as fast as before, because one store per page costs nothing beside the clearing of the tables. `check` and `compare` ran with `--unlocked`, because this change also adds the rule to the judge and the judge then differs from `main`. The version at `HEAD` fails the new rule and was timed all the same. The 1-minute load average was 219 at the start and 151 at the end during `compare`, after a 20-minute wait for it to fall below 8, so the interval is wider than on a quiet machine.
+
+## 15. Take the counted words from the vectors that were tested
+
+- **Idea:** required by [issue 674](https://github.com/sofeikov/hotkernels/issues/674): all three loops tested sixteen elements in vectors and then loaded them again to index the counters. Another thread that wrote larger values in between sent the kernel outside its tables, and the process crashed. Here the words come out of the tested vectors, with `fmov` and `mov x, v.d[1]`.
+- **check:** pass (23,980 cases)
+- **compare:** significantly slower, 0.934x [0.933 – 0.934]. 0.85x to 0.89x for 1,000 counters on uniform codes from 1,024 elements up, 0.78x to 0.80x for 1,000 counters on four values from 65,536 up; level for 64 counters.
+- **Kept:** no: attempt 16 is as safe and costs less
+- **Notes:** four moves from vector to general registers per sixteen elements are what it costs. Through the stack (`stp` of the vectors, `ldp` of the words) was slower still in a private timing.
+
+## 16. Test and count from one load, and bound the index in the tables
+
+- **Idea:** the same requirement as attempt 15, without the moves. The single table loads sixteen elements into four general registers and tests them there: adding 32768 - min(bins, 32768) to each element sets its top bit when it is `bins` or more, and an element of 32768 or more has it set already. The four and eight tables keep the vector test and the second load, and cut each index to 10 bits; the frame is 4 KB larger, so any such index is inside it. An element changed during the call can count in the wrong place, never outside the frame.
+- **check:** pass (23,980 cases)
+- **compare:** significantly slower, 0.983x [0.982 – 0.984]: 0.97x for 1,000 counters on uniform codes, 0.98x to 0.99x for the rest.
+- **Kept:** yes, for correctness, although the exemption for a required change asks for "not significantly slower"; the maintainer decides on the pull request
+- **Notes:** the 1-minute load average was 58, so these figures are to be read as ratios. Compared again at 3 to 4: 0.984x [0.982 – 0.985], the same 0.97x for 1,000 counters on uniform codes. The sibling `bincount_i64` indexes with the registers it tested, and `bincount_u8` cannot leave its 256 counters, so neither needs the change.

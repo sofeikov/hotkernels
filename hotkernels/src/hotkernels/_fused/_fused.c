@@ -524,6 +524,7 @@ slot_ptr(char *base, size_t slot, npy_intp block, npy_intp elem)
     return base + slot * (size_t)block * (size_t)elem;
 }
 
+#include "../_x86_caps.h"
 #include "_fused_kernels.h" /* KERNELS and KERNEL_COUNT, generated. */
 
 /* Finds the order in which the dimensions of `out` are walked: the order its elements lie in memory.
@@ -1852,6 +1853,10 @@ build_channel_groups(operand **gathered, int gathered_count, const int *inner_of
                 continue;
             }
             npy_intp r = (npy_intp)(diff / elem);
+            /* Two unrelated arrays can lie farther apart than an `int` counts, so this comes before the cast. */
+            if (r <= -k || r >= k) {
+                continue;
+            }
             int lo = r < min_rel ? (int)r : min_rel;
             int hi = r > max_rel ? (int)r : max_rel;
             if (hi - lo >= k) {
@@ -9892,6 +9897,9 @@ PyMODINIT_FUNC
 PyInit__fused(void)
 {
     import_array();
+#ifdef HK_HAS_FUSED_DISPATCH
+    hk_fused_init_dispatch();
+#endif
 #if !defined(_WIN32)
     long page = sysconf(_SC_PAGESIZE);
     if (page > 0) {
