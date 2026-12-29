@@ -24,13 +24,15 @@ module, and its calls still reach a lazy array that is handed to them.
 """
 from __future__ import annotations
 
+import copy
+import importlib
 from types import ModuleType
 from typing import Any, Callable
 
 import numpy as np
 
-from . import array, compressed, graph
-from .array import LazyArray, _at_once, wrap, wrap_compressed
+from . import array, compressed, evaluate, graph
+from .array import LazyArray, Trigger, _at_once, wrap, wrap_compressed
 
 # Default minimum byte size for creating zero-byte / small-descriptor symbolic arrays (issue 595).
 SYMBOLIC_MIN_BYTES = 32_768
@@ -428,6 +430,14 @@ PASS_THROUGH = frozenset({"asarray", "asanyarray"})
 # argument's type, so NumPy never asks a lazy array, and one type serves a lazy number and a lazy array alike:
 # `numpy.isscalar` says False of both. The stand-in answers it itself. Its parameter's name, for a call by keyword.
 SCALAR_QUESTION, SCALAR_QUESTION_PARAMETER = "isscalar", "element"
+# In-place random shuffle method name and keyword parameter name on `Generator.shuffle` / `RandomState.shuffle`.
+SHUFFLE_NAME, SHUFFLE_TARGET_PARAMETER = "shuffle", "x"
+# Source label for `LazyGenerator.shuffle` write triggers.
+GENERATOR_SHUFFLE_SOURCE = "np.random.Generator.shuffle"
+# Attributes read directly off `LazyGenerator` without wrapping as a `LazyCallable`.
+_GENERATOR_OWN_ATTRS = frozenset({
+    "_exact", "_strict", "_bit_generator", "bit_generator", "shuffle", "spawn",
+})
 # NumPy's random generators, whose methods make arrays out of the module's sight.
 RANDOM_GENERATORS = (np.random.Generator, np.random.RandomState)
 # The objects of the module that make arrays when they are indexed, not called: `np.mgrid[0:4, 0:3]`,
@@ -512,40 +522,574 @@ def _made_lazy(result: Any, source: str, strict: bool, owned: bool = False) -> A
         if array._hand_bare_array(result, strict):
             return result
         return wrap(result, source, strict, owned)
-    if type(result) in (list, tuple) and any(type(item) is np.ndarray for item in result):
+    if type(result) in (list, tuple) and any(
+        type(item) is np.ndarray or isinstance(item, RANDOM_GENERATORS) for item in result
+    ):
         return type(result)(_made_lazy(item, source, strict, owned) for item in result)
+    if isinstance(result, LazyGenerator):
+        if strict and not object.__getattribute__(result, "_strict"):
+            return LazyGenerator(result.bit_generator, strict=True)
+        return result
+    if type(result) is np.random.Generator:
+        return LazyGenerator(result.bit_generator, strict=strict)
     if isinstance(result, RANDOM_GENERATORS):
         return LazyRandom(result, strict)
     return result
 
 
-def _scalar_question(function: Callable[..., Any]) -> Callable[..., Any]:
-    """Wrap `np.isscalar`, so that it says of a lazy array what NumPy says of the value it stands for.
+def _is_random_shuffle(function: Callable[..., Any]) -> bool:
+    """Say whether `function` is a NumPy random generator's in-place `shuffle` method.
+
+    Args:
+        function: Callable attribute retrieved from a NumPy module or generator.
+
+    Returns:
+        True when `function` is `Generator.shuffle` or `RandomState.shuffle`
+        (including `numpy.random.shuffle`).
+    """
+    return (
+        getattr(function, "__name__", None) == SHUFFLE_NAME
+        and isinstance(getattr(function, "__self__", None), RANDOM_GENERATORS)
+    )
+
+
+def _call_shuffle(function: Callable[..., Any], source: str, args: tuple, kwargs: dict) -> Any:
+    """Run NumPy's in-place `shuffle` without exposing lazy row views to Python fallback swapping.
+
+    NumPy's `shuffle` uses a fast C loop on real `ndarray`s (copying a row into a temporary
+    buffer on 2-D+ arrays), but falls back to `x[i], x[j] = x[j], x[i]` for non-`ndarray`
+    objects. Because lazy row indexing returns views, that fallback overwrites rows before
+    reading them. Passing a `LazyArray` through `array._write` materializes its backing
+    buffer and hands NumPy the real `ndarray`; passing a plain `ndarray` or Python sequence
+    directly avoids lifting it into a `LazyArray`.
+
+    Args:
+        function: Bound `Generator.shuffle` or `RandomState.shuffle` method.
+        source: Operation label recorded on write triggers.
+        args: Positional arguments passed to `shuffle`.
+        kwargs: Keyword arguments passed to `shuffle`.
+
+    Returns:
+        Whatever NumPy's `shuffle` returns (`None`).
+    """
+    target = args[0] if args else kwargs.get(SHUFFLE_TARGET_PARAMETER)
+    if isinstance(target, LazyArray):
+        array._write(function, source, args, kwargs, (target,))
+        return None
+    if isinstance(target, np.ndarray) and graph._pending:
+        # Pending lazy operations may still read `target`; flush them before mutating it in place.
+        if graph._flush_armed:
+            graph.run_armed_flush()
+        evaluate.compute_pending(Trigger(graph.WRITE, source))
+    return function(*args, **kwargs)
+
+
+def _rebuild_lazy_callable(function: Callable[..., Any], strict: bool) -> "LazyCallable":
+    """Reconstruct a `LazyCallable` during unpickling.
+
+    Args:
+        function: Wrapped NumPy callable.
+        strict: Strictness flag for arrays produced by the callable.
+
+    Returns:
+        A `LazyCallable` wrapping `function`.
+    """
+    return LazyCallable(function, strict)
+
+
+def _rebuild_lazy_shuffle(function: Callable[..., Any], strict: bool) -> "_LazyShuffle":
+    """Reconstruct a `_LazyShuffle` during unpickling.
+
+    Args:
+        function: Bound NumPy `shuffle` method.
+        strict: Strictness flag of the stand-in that produced the wrapper.
+
+    Returns:
+        A `_LazyShuffle` wrapping `function`.
+    """
+    return _LazyShuffle(function, strict)
+
+
+def _rebuild_lazy_converter(function: Callable[..., Any], name: str, strict: bool) -> "_LazyConverter":
+    """Reconstruct a `_LazyConverter` during unpickling.
+
+    Args:
+        function: NumPy conversion function (`np.array`, `np.asarray`, etc.).
+        name: Name of the function on the `numpy` module.
+        strict: Strictness flag for arrays produced by the converter.
+
+    Returns:
+        A `_LazyConverter` wrapping `function`.
+    """
+    return _LazyConverter(function, name, strict)
+
+
+def _rebuild_lazy_symbolic_maker(function: Callable[..., Any], name: str, strict: bool) -> "_LazySymbolicMaker":
+    """Reconstruct a `_LazySymbolicMaker` during unpickling.
+
+    Args:
+        function: NumPy array constructor (`np.zeros`, `np.arange`, etc.).
+        name: Name of the function on the `numpy` module.
+        strict: Strictness flag for arrays produced by the constructor.
+
+    Returns:
+        A `_LazySymbolicMaker` wrapping `function`.
+    """
+    return _LazySymbolicMaker(function, name, strict)
+
+
+def _rebuild_lazy_scalar_question(function: Callable[..., Any]) -> "_LazyScalarQuestion":
+    """Reconstruct a `_LazyScalarQuestion` during unpickling.
 
     Args:
         function: `numpy.isscalar`.
 
     Returns:
-        A function that answers False for a lazy array with a dimension,
-        from its shape, with nothing computed. For one without dimensions
-        the answer is NumPy's for the value: True for a number, as the mean
-        of an array is, and False for an array without dimensions. Which of
-        the two a pending result is, is known for certain only once it is
-        computed, so it is computed, as `float(x)` computes it: the log and
-        `lazy_report()` say so, and a strict array raises `NotGathered`.
-        Anything that is not a lazy array is NumPy's to answer.
+        A `_LazyScalarQuestion` wrapping `function`.
     """
-    def isscalar(*args: Any, **kwargs: Any) -> bool:
-        """Say whether the argument is a number, as `np.isscalar` does."""
+    return _LazyScalarQuestion(function)
+
+
+def _rebuild_lazy_indexer(indexer: Any, name: str, strict: bool) -> "LazyIndexer":
+    """Reconstruct a `LazyIndexer` during unpickling.
+
+    Args:
+        indexer: NumPy indexer object (`np.mgrid`, `np.ogrid`, `np.r_`, `np.c_`).
+        name: Name of the indexer on the `numpy` module.
+        strict: Strictness flag for arrays produced by the indexer.
+
+    Returns:
+        A `LazyIndexer` wrapping `indexer`.
+    """
+    return LazyIndexer(indexer, name, strict)
+
+
+def _rebuild_lazy_generator(bit_generator: Any, strict: bool) -> "LazyGenerator":
+    """Reconstruct a `LazyGenerator` during `copy`, `deepcopy`, or unpickling.
+
+    Args:
+        bit_generator: Underlying NumPy `BitGenerator` instance.
+        strict: Strictness flag for arrays drawn from the generator.
+
+    Returns:
+        A `LazyGenerator` backed by `bit_generator`.
+    """
+    return LazyGenerator(bit_generator, strict=strict)
+
+
+def _rebuild_lazy_random(generator: Any, strict: bool) -> "LazyRandom":
+    """Reconstruct a `LazyRandom` during unpickling.
+
+    Args:
+        generator: Wrapped NumPy random generator.
+        strict: Strictness flag for arrays drawn from the generator.
+
+    Returns:
+        A `LazyRandom` wrapping `generator`.
+    """
+    return LazyRandom(generator, strict)
+
+
+def _rebuild_lazy_module(module_name: str, strict: bool) -> "LazyNumPy":
+    """Reconstruct a `LazyNumPy` stand-in during unpickling.
+
+    Args:
+        module_name: Importable dotted name of the wrapped NumPy module.
+        strict: Strictness flag of the stand-in.
+
+    Returns:
+        A `LazyNumPy` wrapping the imported module.
+    """
+    return LazyNumPy(importlib.import_module(module_name), strict)
+
+
+class _LazyScalarQuestion:
+    """Picklable wrapper around `np.isscalar` for lazy arrays.
+
+    Answers False for a lazy array with a dimension from its shape without
+    computing, evaluates a 0-D lazy array at once (honoring `strict`), and
+    delegates all non-lazy inputs directly to `numpy.isscalar`.
+    """
+
+    __slots__ = ("_function",)
+
+    def __init__(self, function: Callable[..., Any]) -> None:
+        """Wrap `numpy.isscalar`.
+
+        Args:
+            function: `numpy.isscalar`.
+        """
+        self._function = function
+
+    def __call__(self, *args: Any, **kwargs: Any) -> bool:
+        """Say whether the argument is a number, as `np.isscalar` does.
+
+        Args:
+            *args: Positional arguments forwarded to `np.isscalar`.
+            **kwargs: Keyword arguments forwarded to `np.isscalar`.
+
+        Returns:
+            True if the argument is a scalar, False otherwise.
+        """
         element = args[0] if args else kwargs.get(SCALAR_QUESTION_PARAMETER)
         if not isinstance(element, LazyArray):
-            return function(*args, **kwargs)
+            return self._function(*args, **kwargs)
         if len(args) + len(kwargs) != 1:
-            return function(*args, **kwargs)  # Not a call the function has: NumPy's error.
+            return self._function(*args, **kwargs)  # Not a call the function has: NumPy's error.
         if element._node.shape != ():
             return False
-        return _at_once(function, f"np.{SCALAR_QUESTION}", args, kwargs)
-    return isscalar
+        return _at_once(self._function, f"np.{SCALAR_QUESTION}", args, kwargs)
+
+    def __repr__(self) -> str:
+        """Say which function this wraps."""
+        return f"<lazy {self._function!r}>"
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward attribute lookups to `numpy.isscalar`.
+
+        Args:
+            name: Attribute name requested.
+
+        Returns:
+            The corresponding attribute on `numpy.isscalar`.
+        """
+        try:
+            function = object.__getattribute__(self, "_function")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(function, name)
+
+    def __copy__(self) -> "_LazyScalarQuestion":
+        """Return `self`, matching `copy.copy(numpy.isscalar)`."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_LazyScalarQuestion":
+        """Return `self`, matching `copy.deepcopy(numpy.isscalar)`.
+
+        Args:
+            memo: Memo dictionary passed by `copy.deepcopy`.
+
+        Returns:
+            This wrapper unchanged.
+        """
+        return self
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support pickling of `get_lazy().isscalar`."""
+        return (_rebuild_lazy_scalar_question, (self._function,))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare equal to another `_LazyScalarQuestion` wrapping the same function.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            True when `other` wraps the same function, False or NotImplemented otherwise.
+        """
+        if type(other) is _LazyScalarQuestion:
+            return self._function == other._function
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        """Hash by class and wrapped function."""
+        return hash((_LazyScalarQuestion, self._function))
+
+
+class _LazyShuffle:
+    """Picklable wrapper for `np.random.shuffle` and `RandomState.shuffle`.
+
+    Not a `LazyCallable` instance so `_core.c`'s `standin_call` never bypasses
+    the in-place `LazyArray` write handling.
+    """
+
+    __slots__ = ("_function", "_strict", "_source")
+
+    def __init__(self, function: Callable[..., Any], strict: bool) -> None:
+        """Wrap one NumPy `shuffle` callable.
+
+        Args:
+            function: Bound `Generator.shuffle` or `RandomState.shuffle`.
+            strict: Strictness flag of the stand-in that exposed `function`.
+        """
+        self._function = function
+        self._strict = strict
+        self._source = f"np.random.{getattr(function, '__name__', SHUFFLE_NAME)}"
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Shuffle an array or sequence in place cleanly.
+
+        Args:
+            *args: Positional arguments forwarded to NumPy's `shuffle`.
+            **kwargs: Keyword arguments forwarded to NumPy's `shuffle`.
+
+        Returns:
+            Whatever NumPy's `shuffle` returns (`None`).
+        """
+        return _call_shuffle(self._function, self._source, args, kwargs)
+
+    def __repr__(self) -> str:
+        """Say which shuffle method this wraps."""
+        return f"<lazy {self._function!r}>"
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward attribute lookups to the underlying `shuffle` method.
+
+        Args:
+            name: Attribute name requested.
+
+        Returns:
+            The corresponding attribute on the underlying method.
+        """
+        try:
+            function = object.__getattribute__(self, "_function")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(function, name)
+
+    def __copy__(self) -> "_LazyShuffle":
+        """Shallow-copy the wrapper and underlying bound method."""
+        copied = copy.copy(self._function)
+        return self if copied is self._function else _LazyShuffle(copied, self._strict)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_LazyShuffle":
+        """Deep-copy the wrapper and underlying bound method.
+
+        Args:
+            memo: Memo dictionary passed by `copy.deepcopy`.
+
+        Returns:
+            A deep copy preserving strictness.
+        """
+        copied = copy.deepcopy(self._function, memo)
+        return self if copied is self._function else _LazyShuffle(copied, self._strict)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support pickling of wrapped `shuffle` methods."""
+        return (_rebuild_lazy_shuffle, (self._function, self._strict))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare equal to another `_LazyShuffle` wrapping the same method and strictness.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            True when equal, False or NotImplemented otherwise.
+        """
+        if type(other) is _LazyShuffle:
+            return self._function == other._function and self._strict == other._strict
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        """Hash by class, wrapped method, and strictness."""
+        return hash((_LazyShuffle, self._function, self._strict))
+
+
+class _LazyConverter:
+    """Picklable wrapper for `np.array`, `np.asarray`, `np.asanyarray`, and contiguous converters.
+
+    Not a `LazyCallable` instance so `_core.c`'s `standin_call` never bypasses it.
+    """
+
+    __slots__ = ("_function", "_name", "_strict")
+
+    def __init__(self, function: Callable[..., Any], name: str, strict: bool) -> None:
+        """Wrap one NumPy converter function.
+
+        Args:
+            function: The function on the real `numpy` module.
+            name: Its name in `CONVERTERS`.
+            strict: Whether arrays produced by this converter are strict.
+        """
+        self._function = function
+        self._name = name
+        self._strict = strict
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Convert to a lazy array, passing through existing lazy arrays for `asarray`/`asanyarray`.
+
+        Args:
+            *args: Positional arguments forwarded to the NumPy converter.
+            **kwargs: Keyword arguments forwarded to the NumPy converter.
+
+        Returns:
+            A `LazyArray` (or bare `ndarray` when `bare_arrays` hands small arrays back directly).
+        """
+        if self._name in PASS_THROUGH and len(args) == 1 and not kwargs:
+            if isinstance(args[0], LazyArray):
+                return args[0]
+            if type(args[0]) is np.ndarray and array._hand_bare_array(args[0], self._strict):
+                return args[0]
+        if args and isinstance(args[0], LazyArray):
+            return _at_once(self._function, f"np.{self._name}", args, kwargs)
+        # `np.array` copies unless told not to; the others return an array they are given as it is.
+        owned = not _holds_arrays((args, kwargs)) or (self._name == "array" and kwargs.get("copy", True) is True)
+        return _made_lazy(self._function(*args, **kwargs), f"np.{self._name}", self._strict, owned)
+
+    def __repr__(self) -> str:
+        """Say which converter this wraps."""
+        return f"<lazy {self._function!r}>"
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward attribute lookups to the underlying converter function.
+
+        Args:
+            name: Attribute name requested.
+
+        Returns:
+            The corresponding attribute on the wrapped function.
+        """
+        try:
+            function = object.__getattribute__(self, "_function")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(function, name)
+
+    def __copy__(self) -> "_LazyConverter":
+        """Return `self`, matching `copy.copy` on NumPy module functions."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_LazyConverter":
+        """Return `self`, matching `copy.deepcopy` on NumPy module functions.
+
+        Args:
+            memo: Memo dictionary passed by `copy.deepcopy`.
+
+        Returns:
+            This wrapper unchanged.
+        """
+        return self
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support pickling of lazy converter functions."""
+        return (_rebuild_lazy_converter, (self._function, self._name, self._strict))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare equal to another `_LazyConverter` with identical target and strictness.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            True when equal, False or NotImplemented otherwise.
+        """
+        if type(other) is _LazyConverter:
+            return (
+                self._function == other._function
+                and self._name == other._name
+                and self._strict == other._strict
+            )
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        """Hash by class, wrapped function, name, and strictness."""
+        return hash((_LazyConverter, self._function, self._name, self._strict))
+
+
+class _LazySymbolicMaker:
+    """Picklable wrapper for constructors that may return symbolic `LazyArray` descriptors.
+
+    Not a `LazyCallable` instance so `_core.c`'s `standin_call` never bypasses
+    symbolic descriptor interception.
+    """
+
+    __slots__ = ("_function", "_name", "_strict", "_fallback")
+
+    def __init__(self, function: Callable[..., Any], name: str, strict: bool) -> None:
+        """Wrap one symbolic-eligible NumPy constructor.
+
+        Args:
+            function: The real NumPy constructor function.
+            name: Its name in `SYMBOLIC_MAKERS`.
+            strict: Whether arrays produced by this constructor are strict.
+        """
+        self._function = function
+        self._name = name
+        self._strict = strict
+        self._fallback = LazyCallable(function, strict)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Return a symbolic `LazyArray` when eligible, otherwise delegate normally.
+
+        Args:
+            *args: Positional arguments forwarded to the constructor.
+            **kwargs: Keyword arguments forwarded to the constructor.
+
+        Returns:
+            A symbolic `LazyArray`, a dense `LazyArray`, or a bare `ndarray`.
+        """
+        if _symbolic_enabled:
+            if self._name == "arange":
+                sym = _try_make_symbolic_arange(args, kwargs, self._strict)
+            elif self._name == "broadcast_to":
+                sym = _try_make_symbolic_broadcast(args, kwargs, self._strict)
+            elif self._name == "repeat":
+                sym = _try_make_symbolic_repeat(args, kwargs, self._strict)
+            else:
+                sym = _try_make_symbolic_constant(self._name, args, kwargs, self._strict)
+            if sym is not None:
+                return sym
+        return self._fallback(*args, **kwargs)
+
+    def __repr__(self) -> str:
+        """Say which constructor this wraps."""
+        return f"<lazy {self._function!r}>"
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward attribute lookups to the underlying NumPy constructor.
+
+        Args:
+            name: Attribute name requested.
+
+        Returns:
+            The corresponding attribute on the wrapped function.
+        """
+        try:
+            function = object.__getattribute__(self, "_function")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(function, name)
+
+    def __copy__(self) -> "_LazySymbolicMaker":
+        """Return `self`, matching `copy.copy` on NumPy module functions."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_LazySymbolicMaker":
+        """Return `self`, matching `copy.deepcopy` on NumPy module functions.
+
+        Args:
+            memo: Memo dictionary passed by `copy.deepcopy`.
+
+        Returns:
+            This wrapper unchanged.
+        """
+        return self
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support pickling of symbolic-capable lazy constructors."""
+        return (_rebuild_lazy_symbolic_maker, (self._function, self._name, self._strict))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare equal to another `_LazySymbolicMaker` with identical target and strictness.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            True when equal, False or NotImplemented otherwise.
+        """
+        if type(other) is _LazySymbolicMaker:
+            return (
+                self._function == other._function
+                and self._name == other._name
+                and self._strict == other._strict
+            )
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        """Hash by class, wrapped function, name, and strictness."""
+        return hash((_LazySymbolicMaker, self._function, self._name, self._strict))
 
 
 class LazyCallable:
@@ -648,8 +1192,52 @@ class LazyCallable:
         Returns:
             `np.add.reduce` as another wrapped callable; `np.add.nin` as the number it is.
         """
-        attribute = getattr(self._function, name)
-        return LazyCallable(attribute, self._strict) if callable(attribute) else attribute
+        try:
+            function = object.__getattribute__(self, "_function")
+            strict = object.__getattribute__(self, "_strict")
+        except AttributeError:
+            raise AttributeError(name) from None
+        attribute = getattr(function, name)
+        return LazyCallable(attribute, strict) if callable(attribute) else attribute
+
+    def __copy__(self) -> "LazyCallable":
+        """Shallow-copy the callable, returning `self` for immutable module functions and ufuncs."""
+        copied = copy.copy(self._function)
+        return self if copied is self._function else LazyCallable(copied, self._strict)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "LazyCallable":
+        """Deep-copy the callable, returning `self` when the wrapped callable is immutable.
+
+        Args:
+            memo: Memo dictionary passed by `copy.deepcopy`.
+
+        Returns:
+            `self` for immutable NumPy functions/ufuncs, or a new `LazyCallable`
+            around the deep-copied callable (e.g. a bound generator method).
+        """
+        copied = copy.deepcopy(self._function, memo)
+        return self if copied is self._function else LazyCallable(copied, self._strict)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support pickling (including `multiprocessing.Pool` and `functools.partial`)."""
+        return (_rebuild_lazy_callable, (self._function, self._strict))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare equal to another `LazyCallable` wrapping the same function and strictness.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            True when equal, False or NotImplemented otherwise.
+        """
+        if type(other) is LazyCallable:
+            return self._function == other._function and self._strict == other._strict
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        """Hash by class, wrapped function, and strictness."""
+        return hash((LazyCallable, self._function, self._strict))
 
 
 class LazyIndexer:
@@ -662,7 +1250,7 @@ class LazyIndexer:
     has to convert first, which no kernel of the package is asked about.
     """
 
-    __slots__ = ("_indexer", "_strict", "_source")
+    __slots__ = ("_indexer", "_name", "_strict", "_source")
 
     def __init__(self, indexer: Any, name: str, strict: bool) -> None:
         """Stand in for one of them.
@@ -673,6 +1261,7 @@ class LazyIndexer:
             strict: Whether the arrays it makes are strict.
         """
         self._indexer = indexer
+        self._name = name
         self._strict = strict
         self._source = f"np.{name}[...]"
 
@@ -694,24 +1283,128 @@ class LazyIndexer:
         return _made_lazy(self._indexer[key], self._source, self._strict, not _holds_arrays(key))
 
     def __getattr__(self, name: str) -> Any:
-        """Answer any other attribute as NumPy's object does."""
-        return getattr(self._indexer, name)
+        """Answer any other attribute as NumPy's object does.
+
+        Args:
+            name: Attribute name requested.
+
+        Returns:
+            The corresponding attribute on the wrapped indexer.
+        """
+        try:
+            indexer = object.__getattribute__(self, "_indexer")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(indexer, name)
+
+    def __copy__(self) -> "LazyIndexer":
+        """Shallow-copy the lazy indexer."""
+        copied = copy.copy(self._indexer)
+        return self if copied is self._indexer else LazyIndexer(copied, self._name, self._strict)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "LazyIndexer":
+        """Deep-copy the lazy indexer.
+
+        Args:
+            memo: Memo dictionary passed by `copy.deepcopy`.
+
+        Returns:
+            A deep copy of the lazy indexer.
+        """
+        copied = copy.deepcopy(self._indexer, memo)
+        return self if copied is self._indexer else LazyIndexer(copied, self._name, self._strict)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support pickling of lazy indexers (`np.mgrid`, `np.r_`, etc.)."""
+        return (_rebuild_lazy_indexer, (self._indexer, self._name, self._strict))
+
+
+class LazyGenerator(np.random.Generator):
+    """A `numpy.random.Generator` subclass whose array draws are lazy.
+
+    Inheriting directly from `numpy.random.Generator` keeps
+    `isinstance(rng, np.random.Generator)` True, lets `np.random.default_rng(rng)`
+    return `rng`, and satisfies SciPy, pandas, `copy`, and `pickle` wherever
+    NumPy's `Generator` is expected.
+    """
+
+    def __init__(self, bit_generator: Any, strict: bool = False) -> None:
+        """Initialize a lazy generator backed by `bit_generator`.
+
+        Args:
+            bit_generator: A NumPy `BitGenerator` (such as `PCG64`).
+            strict: Whether the arrays it draws are strict.
+        """
+        super().__init__(bit_generator)
+        # Keep an exact `Generator` sharing the same `bit_generator` so calls
+        # match `hotkernels.install()`'s exact-type PCG64 hooks while advancing
+        # the identical underlying bit-generator state.
+        object.__setattr__(self, "_exact", np.random.Generator(bit_generator))
+        object.__setattr__(self, "_strict", strict)
+
+    def shuffle(self, *args: Any, **kwargs: Any) -> None:
+        """Shuffle an array or sequence in place without aliasing lazy row views.
+
+        Args:
+            *args: Positional arguments (`x`, optional `axis`).
+            **kwargs: Keyword arguments (`x`, `axis`).
+        """
+        exact = object.__getattribute__(self, "_exact")
+        _call_shuffle(exact.shuffle, GENERATOR_SHUFFLE_SOURCE, args, kwargs)
+
+    def spawn(self, n_children: int) -> list["LazyGenerator"]:
+        """Create independent child lazy generators, matching `Generator.spawn`.
+
+        Args:
+            n_children: Number of child generators to spawn.
+
+        Returns:
+            List of `LazyGenerator` instances sharing this generator's strictness.
+        """
+        exact = object.__getattribute__(self, "_exact")
+        strict = object.__getattribute__(self, "_strict")
+        return [LazyGenerator(child.bit_generator, strict=strict) for child in exact.spawn(n_children)]
+
+    def __getattribute__(self, name: str) -> Any:
+        """Wrap `Generator` draw methods in `LazyCallable` while leaving state and dunders direct.
+
+        Args:
+            name: The attribute asked for.
+
+        Returns:
+            A `LazyCallable` around the exact `Generator` method for draw methods,
+            or the attribute itself for properties, own overrides, and dunders.
+        """
+        if name in _GENERATOR_OWN_ATTRS or (name.startswith("__") and name.endswith("__")):
+            return object.__getattribute__(self, name)
+        attribute = object.__getattribute__(self, name)
+        if callable(attribute):
+            exact = object.__getattribute__(self, "_exact")
+            exact_attr = getattr(exact, name, None)
+            if exact_attr is not None:
+                return LazyCallable(exact_attr, object.__getattribute__(self, "_strict"))
+        return attribute
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support `copy.copy`, `copy.deepcopy`, and `pickle` while preserving laziness and strictness."""
+        return (_rebuild_lazy_generator, (self.bit_generator, object.__getattribute__(self, "_strict")))
 
 
 class LazyRandom:
-    """Stands where one of NumPy's random generators stands, and makes the arrays it draws lazy.
+    """Stands where a legacy `RandomState` (or custom generator) stands, making its draws lazy.
 
-    `np.random.default_rng()` returns an object of NumPy's, whose methods the
-    stand-in for the module never sees. Without this, `rng.standard_normal(n)`
-    is a plain `ndarray`, and a program that takes its data and its weights
-    from a generator computes most of its arithmetic outside any graph.
+    `np.random.default_rng()` returns a `LazyGenerator` subclassing `Generator`;
+    this wrapper remains for `RandomState` and any non-exact `Generator` subclass
+    returned from a NumPy call.
     """
+
+    __slots__ = ("_generator", "_strict")
 
     def __init__(self, generator: Any, strict: bool) -> None:
         """Stand in for one generator.
 
         Args:
-            generator: A `numpy.random.Generator` or `numpy.random.RandomState`.
+            generator: A `numpy.random.RandomState` or custom `Generator` subclass.
             strict: Whether the arrays it draws are strict.
         """
         self._generator = generator
@@ -728,11 +1421,39 @@ class LazyRandom:
             name: The attribute asked for.
 
         Returns:
-            A method wrapped so that the arrays it returns are lazy;
-            anything else (`bit_generator`) as it is.
+            A method wrapped so that the arrays it returns are lazy (with `shuffle`
+            routed through `_LazyShuffle`); anything else (`bit_generator`) as it is.
         """
-        attribute = getattr(self._generator, name)
-        return LazyCallable(attribute, self._strict) if callable(attribute) else attribute
+        try:
+            generator = object.__getattribute__(self, "_generator")
+            strict = object.__getattribute__(self, "_strict")
+        except AttributeError:
+            raise AttributeError(name) from None
+        attribute = getattr(generator, name)
+        if callable(attribute):
+            if name == SHUFFLE_NAME:
+                return _LazyShuffle(attribute, strict)
+            return LazyCallable(attribute, strict)
+        return attribute
+
+    def __copy__(self) -> "LazyRandom":
+        """Shallow-copy the generator wrapper."""
+        return LazyRandom(copy.copy(self._generator), self._strict)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "LazyRandom":
+        """Deep-copy the generator wrapper and its underlying generator.
+
+        Args:
+            memo: Memo dictionary passed by `copy.deepcopy`.
+
+        Returns:
+            A deep copy preserving strictness.
+        """
+        return LazyRandom(copy.deepcopy(self._generator, memo), self._strict)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support pickling of `LazyRandom`."""
+        return (_rebuild_lazy_random, (self._generator, self._strict))
 
 
 class LazyNumPy:
@@ -777,13 +1498,37 @@ class LazyNumPy:
         """
         if graph._flush_armed:
             graph.run_armed_flush()
-        attribute = getattr(self._module, name)
-        answered = self._answers.get(name)
+        try:
+            module = object.__getattribute__(self, "_module")
+            answers = object.__getattribute__(self, "_answers")
+        except AttributeError:
+            raise AttributeError(name) from None
+        attribute = getattr(module, name)
+        answered = answers.get(name)
         if answered is not None and answered[0] is attribute:
             return answered[1]  # The module still has what it had: the same answer, not another wrapper.
         answer = self._answer(attribute, name)
-        self._answers[name] = (attribute, answer)
+        answers[name] = (attribute, answer)
         return answer
+
+    def __copy__(self) -> "LazyNumPy":
+        """Return `self`, matching `copy.copy` on module objects."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "LazyNumPy":
+        """Return `self`, matching `copy.deepcopy` on module objects.
+
+        Args:
+            memo: Memo dictionary passed by `copy.deepcopy`.
+
+        Returns:
+            This stand-in unchanged.
+        """
+        return self
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Support pickling of a `LazyNumPy` stand-in by module name and strictness."""
+        return (_rebuild_lazy_module, (self._module.__name__, self._strict))
 
     def _answer(self, attribute: Any, name: str) -> Any:
         """Work out what stands in for one attribute of the module.
@@ -802,71 +1547,14 @@ class LazyNumPy:
         if isinstance(attribute, type) or not callable(attribute):
             return attribute
         if self._module is np and name in CONVERTERS:
-            return self._converter(attribute, name)
+            return _LazyConverter(attribute, name, self._strict)
         if self._module is np and name in SYMBOLIC_MAKERS:
-            return self._symbolic_maker(attribute, name)
+            return _LazySymbolicMaker(attribute, name, self._strict)
         if self._module is np and name == SCALAR_QUESTION:
-            return _scalar_question(attribute)
+            return _LazyScalarQuestion(attribute)
+        if _is_random_shuffle(attribute):
+            return _LazyShuffle(attribute, self._strict)
         return LazyCallable(attribute, self._strict)
-
-    def _symbolic_maker(self, function: Callable[..., Any], name: str) -> Callable[..., Any]:
-        """Wrap a constructor that may return a symbolic `LazyArray` when enabled.
-
-        Args:
-            function: The real NumPy function.
-            name: Function name (`zeros`, `ones`, `full`, `*_like`, `arange`, `broadcast_to`, `repeat`).
-
-        Returns:
-            A plain callable (not `LazyCallable`, so `_core.c`'s `standin_call` never bypasses it).
-        """
-        strict = self._strict
-        fallback = LazyCallable(function, strict)
-        source = f"np.{name}"
-
-        def make(*args: Any, **kwargs: Any) -> Any:
-            """Return a symbolic `LazyArray` when eligible, otherwise delegate normally."""
-            if _symbolic_enabled:
-                if name == "arange":
-                    sym = _try_make_symbolic_arange(args, kwargs, strict)
-                elif name == "broadcast_to":
-                    sym = _try_make_symbolic_broadcast(args, kwargs, strict)
-                elif name == "repeat":
-                    sym = _try_make_symbolic_repeat(args, kwargs, strict)
-                else:
-                    sym = _try_make_symbolic_constant(name, args, kwargs, strict)
-                if sym is not None:
-                    return sym
-            return fallback(*args, **kwargs)
-        make.__name__ = name
-        make.__qualname__ = source
-        return make
-
-    def _converter(self, function: Callable[..., Any], name: str) -> Callable[..., Any]:
-        """Wrap `np.array`, `np.asarray` and their like.
-
-        Args:
-            function: The function of the real module.
-            name: Its name.
-
-        Returns:
-            A function that returns a lazy array unchanged for `np.asarray(x)`,
-            makes the conversion at once on a lazy array's values otherwise
-            (`np.array(x)` copies, as in NumPy), and wraps the result for
-            anything that is not lazy.
-        """
-        def convert(*args, **kwargs):
-            """Convert to a lazy array."""
-            if name in PASS_THROUGH and len(args) == 1 and not kwargs:
-                if isinstance(args[0], LazyArray):
-                    return args[0]
-                if type(args[0]) is np.ndarray and array._hand_bare_array(args[0], self._strict):
-                    return args[0]
-            if args and isinstance(args[0], LazyArray):
-                return _at_once(function, f"np.{name}", args, kwargs)
-            # `np.array` copies unless told not to; the others return an array they are given as it is.
-            owned = not _holds_arrays((args, kwargs)) or (name == "array" and kwargs.get("copy", True) is True)
-            return _made_lazy(function(*args, **kwargs), f"np.{name}", self._strict, owned)
-        return convert
 
 
 # The roads the C core can stand on: see `array.use_core`. While calls are made at once (`array.at_once_below`)
