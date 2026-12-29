@@ -808,7 +808,7 @@ def _kind(operation: Callable[..., Any], args: tuple, kwargs: dict) -> str | Non
         One of the kinds named above, or None for a call this layer does not defer.
     """
     if operation is np.dot:
-        arrays = len(args) == 2 and not kwargs and all(isinstance(arg, (Node, np.ndarray)) for arg in args)
+        arrays = len(args) == 2 and not kwargs and all(isinstance(arg, Node) or type(arg) is np.ndarray for arg in args)
         return MATRIX_PRODUCT if arrays else None
     if operation in COPIES:
         return ELEMENTWISE if len(args) == 1 and not kwargs and isinstance(args[0], Node) else None

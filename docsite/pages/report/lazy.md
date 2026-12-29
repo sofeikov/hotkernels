@@ -225,7 +225,7 @@ Where that shows in a program:
 | `x.view(type(x))`, how NumPy code keeps the kind of array it was given | The view `x.view()`, deferred | None where the array viewed is lazy |
 | A reduction's result, `loss = (r ** 2).mean()` | A `LazyArray` of shape `()`; `loss.gather()` is an `np.float64` | None: `float(loss)` and `f"{loss:.3f}"` compute it |
 | `np.isscalar(loss)` | With the stand-in, NumPy's answer for the value. The real `numpy.isscalar` says False of every lazy array | None in a module whose `np` is the stand-in; a library that asks with its own `numpy` is handed `loss.gather()` |
-| A library that takes an array: pandas, matplotlib | It asks NumPy for an array and gets an `ndarray`, computed on the spot | None |
+| A library that takes an array: pandas, matplotlib | It asks NumPy for an array and gets an `ndarray`, computed on the spot. One exception is pandas boolean indexing (`df[mask]`, `df.loc[mask]`, `df.iloc[mask]`): pandas checks `isinstance(key, (np.ndarray, ...))` rather than `__array__`, so pass `mask.gather()` (otherwise `df[mask]` / `df.loc[mask]` raise `KeyError` and `df.iloc[mask]` silently indexes rows 0 and 1) | None, except `mask.gather()` for pandas boolean indexing |
 | Code that reads memory directly: Cython's `double[:]`, `memoryview(x)` | `TypeError`: a lazy array has no buffer to give | Pass `x.gather()` |
 
 A program that is partly lazy has eight things to know, and the design lists them all:
