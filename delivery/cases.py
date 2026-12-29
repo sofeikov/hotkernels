@@ -13256,6 +13256,14 @@ def _fft2_tol(base_spec: object, factor: float = 2.0) -> object:
     return SimpleNamespace(tolerance_rel_l2=scaled_rel_l2)
 
 
+# NumPy 2.3 and 2.4 ignore `out=` in `ifft2` and `irfft2`; NumPy 2.5 honors it.
+# Mirror `hk_prepare_fft_ifft2` / `hk_prepare_fft_irfft2` in fft.c.
+_IFFT2_OUT_PROBE = np.zeros((3, 3), dtype=np.complex128)
+_IFFT2_HONORS_OUT = np.fft.ifft2(np.zeros((3, 3), dtype=np.complex128), out=_IFFT2_OUT_PROBE) is _IFFT2_OUT_PROBE
+_IRFFT2_OUT_PROBE = np.zeros((3, 2), dtype=np.float64)
+_IRFFT2_HONORS_OUT = np.fft.irfft2(np.zeros((3, 2), dtype=np.complex128), out=_IRFFT2_OUT_PROBE) is _IRFFT2_OUT_PROBE
+
+
 def fft2_inexact_cases(op: str) -> Iterator[Case]:
     """Yield `delivery check` cases for `np.fft.fft2`, `ifft2`, `rfft2`, or `irfft2`.
 
@@ -13350,16 +13358,21 @@ def fft2_inexact_cases(op: str) -> Iterator[Case]:
     yield Case(op, f"np.fft.{op}(s=(32, 64)) c64/f32 padded", make_2d((16, 32), single=True),
                partial(_fft_call, fn, {"s": (32, 64)}), k_c64, tolerance=tol_c64)
     # out= valid, aliased, wrong shape/dtype, and mismatched s[0].
+    honors_out = (
+        True if op in ("fft2", "rfft2") else (_IFFT2_HONORS_OUT if op == "ifft2" else _IRFFT2_HONORS_OUT)
+    )
     yield Case(op, f"np.fft.{op}(out=out)", make_2d((16, 32)),
-               partial(_fft_with_out, fn, out_shape_of((16, 32)), out_dtype, {}), k_c128, tolerance=tol_c128)
+               partial(_fft_with_out, fn, out_shape_of((16, 32)), out_dtype, {}),
+               k_c128 if honors_out else None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(out=out) c64/f32", make_2d((16, 32), single=True),
-               partial(_fft_with_out, fn, out_shape_of((16, 32)), c64_out_dtype, {}), k_c64, tolerance=tol_c64)
+               partial(_fft_with_out, fn, out_shape_of((16, 32)), c64_out_dtype, {}),
+               k_c64 if honors_out else None, tolerance=tol_c64)
     yield Case(op, f"np.fft.{op}(out=out, s=(16, 64))", make_2d((16, 32)),
                partial(_fft_with_out, fn, out_shape_of((16, 64)), out_dtype, {"s": (16, 64)}),
-               k_c128, tolerance=tol_c128)
+               k_c128 if honors_out else None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(out=out, s=(32, 32))", make_2d((16, 32)),
                partial(_fft_with_out, fn, out_shape_of((32, 32)), out_dtype, {"s": (32, 32)}),
-               k_c128 if is_irfft else None, tolerance=tol_c128)
+               k_c128 if (is_irfft and honors_out) else None, tolerance=tol_c128)
     if not (is_real_in or is_irfft):
         yield Case(op, f"np.fft.{op}(out=x) aliased", make_2d((16, 32)),
                    partial(_fft_out_same, fn), None, tolerance=tol_c128)

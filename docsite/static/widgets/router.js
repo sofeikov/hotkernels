@@ -1428,7 +1428,7 @@ const STATEMENTS = [
                   "out, if given, shares no memory with x; all components finite and below 2^769 (2^97 for float32)"] }),
       ],
         serve: (c) => {
-          if (c.layout.cols) return kernel("rfft_cols_inexact_f64", "zero-transpose pair-of-columns (even cols) or even/odd row packing (odd cols) via fft_cols_inexact_c128");
+          if (c.layout.cols) return kernel("rfft_cols_inexact_f64", "zero-transpose even/odd row packing via fft_cols_inexact_c128");
           if (c.type.name === "float32") return kernel("rfft_inexact_f32", "half-length fft_inexact_c64 + single-precision real-to-complex unpack pass");
           return kernel("rfft_inexact_f64", "half-length fft_inexact_c128 (or rfft_smooth_inexact_f64 on even 2-3-5 smooth lengths) + unpack");
         },
@@ -1457,7 +1457,7 @@ const STATEMENTS = [
                   "out, if given, shares no memory with x; all components finite and below 2^769 (2^767 for non-last-axis packing; 2^97 for complex64)"] }),
       ],
         serve: (c) => {
-          if (c.layout.cols) return kernel("irfft_cols_inexact_c128", "zero-transpose pair-of-columns (even cols) or Hermitian row packing (odd cols) via fft_cols_inexact_c128");
+          if (c.layout.cols) return kernel("irfft_cols_inexact_c128", "zero-transpose Hermitian row packing via fft_cols_inexact_c128");
           if (c.type.name === "complex64") return kernel("irfft_inexact_c64", "Hermitian pack pass + half-length fft_inexact_c64 into float32 output");
           return kernel("irfft_inexact_c128", "Hermitian pack pass + half-length fft_inexact_c128 (or irfft_smooth_inexact_c128) into float64 output");
         },
