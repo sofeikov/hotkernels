@@ -480,8 +480,10 @@ static void elide_record_probe(void **fp0) {
     }
 
     // Case B: one or two non-FP NumPy frames (Linux x86-64: e.g. `array_add`,
-    // or `fast_scalar_power` -> `array_power`). `fps[matched - 1]` is the last
-    // libpython frame whose return PC lies inside NumPy.
+    // `fast_scalar_power` -> `array_power`, or NumPy 2.6+ unary slots when
+    // `PyNumber_*` tail-calls into NumPy directly from `_PyEval_EvalFrameDefault`,
+    // giving `n_suffix == 1`). `fps[matched - 1]` is the last libpython frame
+    // whose return PC lies inside NumPy.
     if (matched < 1 || matched >= total) return;
     const int op_idx = matched - 1;
     if (op_idx > ELIDE_MAX_PREFIX) return;
@@ -496,7 +498,7 @@ static void elide_record_probe(void **fp0) {
         }
     }
     const int n_suffix = total - first_py;
-    if (n_suffix < 2 || n_suffix > ELIDE_MAX_SUFFIX) return;
+    if (n_suffix < 1 || n_suffix > ELIDE_MAX_SUFFIX) return;
 
     void **fp_op = fps[op_idx];
     int inner_ret_off = 0;
@@ -534,42 +536,48 @@ static void elide_record_probe(void **fp0) {
     // the return address, where the prologue saves `%rbp`), and reject if two
     // slots point to different frame pointers.
     int rbp_off = -1;
-    void **rbp_cand = NULL;
-    bool rbp_conflict = false;
-    for (int roff = 0; roff < ret_off; roff += (int)sizeof(void *)) {
-        if (roff == (int)sizeof(void *) || (inner_ret_off > 0 && roff == inner_ret_off)) continue;
-        void **cand = *(void ***)((char *)fp_op + roff);
-        if (!elide_valid_next_fp(fp_op, cand)) continue;
-        // Verify walking FP from `cand` matches every remaining frame up to the bytecode evaluator.
-        void **cur = cand;
-        bool chain_ok = true;
-        for (int s = 1; s < n_suffix; s++) {
-            if (cur[1] != bt[bt_start + first_py + s]) {
-                chain_ok = false;
-                break;
-            }
-            if (s + 1 < n_suffix) {
-                void **next = (void **)cur[0];
-                if (!elide_valid_next_fp(cur, next)) {
+    if (n_suffix >= 2) {
+        void **rbp_cand = NULL;
+        bool rbp_conflict = false;
+        for (int roff = 0; roff < ret_off; roff += (int)sizeof(void *)) {
+            if (roff == (int)sizeof(void *) || (inner_ret_off > 0 && roff == inner_ret_off)) continue;
+            void **cand = *(void ***)((char *)fp_op + roff);
+            if (!elide_valid_next_fp(fp_op, cand)) continue;
+            // Verify walking FP from `cand` matches every remaining frame up to the bytecode evaluator.
+            void **cur = cand;
+            bool chain_ok = true;
+            for (int s = 1; s < n_suffix; s++) {
+                if (cur[1] != bt[bt_start + first_py + s]) {
                     chain_ok = false;
                     break;
                 }
-                cur = next;
+                if (s + 1 < n_suffix) {
+                    void **next = (void **)cur[0];
+                    if (!elide_valid_next_fp(cur, next)) {
+                        chain_ok = false;
+                        break;
+                    }
+                    cur = next;
+                }
+            }
+            if (chain_ok) {
+                if (rbp_cand == NULL) {
+                    rbp_cand = cand;
+                    rbp_off = roff;
+                } else if (cand != rbp_cand) {
+                    rbp_conflict = true;
+                    break;
+                } else if (rbp_off != 0) {
+                    rbp_off = roff;
+                }
             }
         }
-        if (chain_ok) {
-            if (rbp_cand == NULL) {
-                rbp_cand = cand;
-                rbp_off = roff;
-            } else if (cand != rbp_cand) {
-                rbp_conflict = true;
-                break;
-            } else if (rbp_off != 0) {
-                rbp_off = roff;
-            }
-        }
+        if (rbp_conflict || rbp_off < 0) return;
+    } else {
+        // When `n_suffix == 1`, `bt[bt_start + first_py]` is already the bytecode
+        // evaluator's return PC, so there are no further suffix frames to walk.
+        rbp_off = 0;
     }
-    if (rbp_conflict || rbp_off < 0) return;
 
     const int grp = elide_find_or_add_group(&bt[bt_start], op_idx);
     elide_add_op(grp, bt[bt_start + op_idx], inner_ret_off, inner_ret_pc, ret_off, rbp_off,
@@ -613,6 +621,7 @@ static bool elide_caller_ok(void **fp0) {
                 if (ent->inner_ret_off > 0 && *(void **)((char *)cur + ent->inner_ret_off) != ent->inner_ret_pc)
                     continue;
                 if (*(void **)((char *)cur + ent->jump_ret_off) != ent->suffix[0]) continue;
+                if (ent->n_suffix == 1) return true;
                 void **jumped = *(void ***)((char *)cur + ent->jump_rbp_off);
                 if (!elide_valid_next_fp(cur, jumped)) continue;
                 cur = jumped;

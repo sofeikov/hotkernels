@@ -2540,6 +2540,10 @@ _PERCENTILE_F32_CASTS_WEAK_Q = (
     np.percentile(np.arange(49, dtype=np.float32), 30.0)
     == np.float32(np.float32(48.0) * (np.float32(30.0) / np.float32(100.0)))
 )
+# NumPy 2.6 computes _get_gamma as `virtual - np.floor(virtual)` instead of
+# `virtual - previous_index`, flipping np.quantile([-0.0], 0.0) from -0.0 to +0.0.
+# Mirror probe_quantile_gamma_uses_floor in hook_function.c.
+_QUANTILE_GAMMA_USES_FLOOR = not bool(np.signbit(np.quantile(np.array([-0.0], dtype=np.float64), 0.0)))
 
 
 def _quantile_q_values(q: object, percent: bool, input_f32: bool = False) -> tuple[list[float], bool, bool, bool] | None:
@@ -2773,10 +2777,18 @@ def _quantile_expect(x: np.ndarray, q: object, percent: bool) -> str | None:
                 previous = np.float64(low)
             a, b = ordered[low], ordered[high]
             zero |= bool(a == 0 or b == 0)
+            if _QUANTILE_GAMMA_USES_FLOOR:
+                if input_f32 and q_is_f32:
+                    vf = np.float32(virtual)
+                    gamma = np.float64(np.float32(vf - np.floor(vf)))
+                else:
+                    gamma = virtual - np.floor(virtual)
+            else:
+                gamma = virtual - previous
             if input_f32:
-                if _lerp_raises_f32(a, b, float(virtual - previous), weak_q, q_is_f32):
+                if _lerp_raises_f32(a, b, float(gamma), weak_q, q_is_f32):
                     return None
-            elif _lerp_raises(a, b, virtual - previous):
+            elif _lerp_raises(a, b, gamma):
                 return None
     if zero and _has_both_zeros(x):
         return None
@@ -6874,6 +6886,18 @@ def _edge_spellings(table_type: str, needle_type: str, left: str | None, right: 
     return spellings
 
 
+def _probe_digitize_accepts_nan_bins() -> bool:
+    """Return whether `np.digitize` accepts a trailing NaN in `bins` (NumPy <= 2.5)."""
+    try:
+        np.digitize(np.array([0.0]), np.array([0.0, np.nan]))
+    except ValueError:
+        return False
+    return True
+
+
+_DIGITIZE_ACCEPTS_NAN_BINS = _probe_digitize_accepts_nan_bins()
+
+
 def searchsorted_edge_cases() -> Iterator[Case]:
     """Yield the cases of the counts over a short sorted array, on every element type and both sides.
 
@@ -6896,6 +6920,8 @@ def searchsorted_edge_cases() -> Iterator[Case]:
         classes = (("random", "random"), ("small", "hits") if table_type == "i64" else ("nan_tail", "nan_some"))
         for (table_class, needle_class), (text, call, expect) in itertools.product(
                 classes, _edge_spellings(table_type, needle_type, lefts, rights)):
+            if table_class == "nan_tail" and text.startswith("np.digitize(") and not _DIGITIZE_ACCEPTS_NAN_BINS:
+                expect = None
             yield Case("searchsorted", f"{text} {label} short a={table_class} n={n} v={needle_class} needles={count}",
                        partial(_edge_arguments, n, table_class, count, needle_class, table_type, needle_type), call, expect)
 

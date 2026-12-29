@@ -2377,7 +2377,9 @@ def _search_edges(dtype: type) -> list:
     a float type. The needles cycle through every element, halfway between
     two, a NaN for a float type, and the numbers beyond both ends, so the
     two sides differ at every element and a NaN element changes the right
-    side's answer for a NaN needle.
+    side's answer for a NaN needle. `np.digitize` uses finite monotonic bins
+    because NumPy 2.6 rejects NaN values in `bins`, while `np.searchsorted`
+    continues to probe the NaN tail.
 
     Args:
         dtype: Element type of the array and the needles: np.float64,
@@ -2389,13 +2391,15 @@ def _search_edges(dtype: type) -> list:
     table = np.arange(PROBE_EDGES_N, dtype=dtype)
     steps = np.arange(PROBE_N) % (2 * PROBE_EDGES_N + 4) - 2
     if dtype == np.int64:
+        bins = table
         needles = steps.astype(np.int64)
     else:
+        bins = table.copy()
         table[-1] = np.nan
         needles = (steps / 2).astype(dtype)
         needles[::PROBE_EDGES_N] = np.nan
     return [np.searchsorted(table, needles), np.searchsorted(table, needles, side="right"),
-            np.digitize(needles, table), np.digitize(needles, table, right=True)]
+            np.digitize(needles, bins), np.digitize(needles, bins, right=True)]
 
 
 def _interp() -> np.ndarray:

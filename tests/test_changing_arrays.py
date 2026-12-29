@@ -308,7 +308,8 @@ HISTOGRAM_RANGE = """
         seen = []
 
         def retype(frame, event, arg):
-            if not seen and frame.f_code.co_name == "_amin":
+            # NumPy 2.6 replaced `_amin` in `_get_outer_edges` with C `np.minmax`.
+            if not seen and frame.f_code.co_name in ("_amin", "_get_outer_edges"):
                 seen.append(event)
                 a.dtype = np.int8
         sys.setprofile(retype)
