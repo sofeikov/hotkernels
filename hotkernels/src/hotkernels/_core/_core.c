@@ -1535,7 +1535,8 @@ ready_now(PyObject *operation, PyObject *args, PyObject *kwargs, PyObject *shape
                 break;
             }
             Py_ssize_t count = PyLong_AsSsize_t(length);
-            if (count < 0 || (count != 0 && size > small_limit / count)) {
+            if (count < 0 || (unknown_floor > 0 && (long long)count >= unknown_floor)
+                || (count != 0 && size > small_limit / count)) {
                 PyErr_Clear();
                 small = 0;
                 break;
@@ -1647,6 +1648,9 @@ made_now(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
         /* A length that depended on values, such as how many elements a mask selects: the value has it now. */
         PyObject *settled = PyObject_GetAttr(value, s_shape);
         if (settled == NULL || !PyTuple_CheckExact(settled)) {
+            if (settled != NULL) {
+                PyErr_SetString(PyExc_TypeError, "a value NumPy gave has a shape that is no tuple");
+            }
             Py_XDECREF(settled);
             Py_DECREF(value);
             return NULL;
@@ -5187,7 +5191,8 @@ size_of(PyObject *shape)
             return -1;
         }
         Py_ssize_t count = PyLong_AsSsize_t(length);
-        if (count < 0 || (count != 0 && size > PY_SSIZE_T_MAX / count)) {
+        if (count < 0 || (unknown_floor > 0 && (long long)count >= unknown_floor)
+            || (count != 0 && size > PY_SSIZE_T_MAX / count)) {
             PyErr_Clear();
             return -1;
         }
