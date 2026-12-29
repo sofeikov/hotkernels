@@ -27,7 +27,7 @@ user's own code, so a saved profile can be attached to an issue as it is.
 from __future__ import annotations
 
 import importlib
-import importlib.metadata
+import inspect
 import json
 import logging
 import os
@@ -120,6 +120,31 @@ NANOSECONDS = 1e9
 UFUNC_TYPE = np.ufunc
 DISPATCHER_TYPE = type(np.cumsum)
 
+# Placeholders used in place of names from the user's own code.
+USER_TYPE = "user type"
+USER_ARRAY_TYPE = "ndarray subclass"
+VECTORIZE_NAME = "np.vectorize"
+FROMPYFUNC_NAME = "np.frompyfunc"
+# Suffix NumPy appends to the wrapped function's name in np.frompyfunc.
+FROMPYFUNC_SUFFIX = " (vectorized)"
+
+# Code flags for generators and coroutines: calling them returns an iterator
+# or coroutine object immediately, so PY_RETURN never fires for the call.
+_NON_CALL_FLAGS = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+
+# Callable types whose attributes are safe to inspect without triggering
+# arbitrary user-defined __getattr__ hooks on unrelated callable objects.
+_INSPECTABLE_CALLABLE_TYPES = frozenset({
+    types.FunctionType,
+    types.MethodType,
+    types.BuiltinFunctionType,
+    types.MethodDescriptorType,
+    types.WrapperDescriptorType,
+    types.ClassMethodDescriptorType,
+})
+# Type name Cython gives its function/method descriptors (used in numpy.random).
+_CYTHON_FUNCTION_TYPE_NAME = "cython_function_or_method"
+
 
 @dataclass(frozen=True)
 class Site:
@@ -142,7 +167,8 @@ class Site:
 class Argument:
     """A call's first argument, described without its values."""
 
-    # Its Python type's name: "ndarray", "list", "float", "tuple", ...
+    # Its Python type's name for builtins, NumPy and installed packages, or
+    # USER_TYPE / USER_ARRAY_TYPE for classes from user code.
     type: str
     # Its element type, for an array or a NumPy number; empty otherwise.
     elements: str = ""
@@ -313,9 +339,11 @@ class Profile:
         with _lock:
             seconds = time.perf_counter() - self._started
             records: dict[tuple, list[int]] = {}
+            monitored = self._watcher is not None
             if self._watcher is not None:
                 self._watcher.stop()
                 records = self._watcher.records
+                self._watcher = None
             passes, not_kept, taken = [], 0, {}
             if self._binding is not None:
                 self._binding.set_profiling(False)
@@ -324,7 +352,7 @@ class Profile:
                 taken = {name: after[name] - self._taken_before.get(name, 0) for name in after
                          if after[name] > self._taken_before.get(name, 0)}
             _running = False
-        self.usage = _build(seconds, self._watcher is not None, records, passes, not_kept, taken)
+        self.usage = _build(seconds, monitored, records, passes, not_kept, taken)
 
     def save(self, path: str | os.PathLike) -> None:
         """Write what was recorded to a JSON file.
@@ -383,11 +411,12 @@ class _Watcher:
     A call is watched from its CALL event to the event of its return:
     C_RETURN or C_RAISE for a callable written in C, which nearly all of
     NumPy's are, and PY_RETURN or PY_UNWIND for one written in Python, whose
-    code gets those events for itself. A call site whose call is not NumPy's,
-    or that is inside NumPy, is switched off for the rest of the profile
-    (`sys.monitoring.DISABLE`), which is what keeps the cost of the rest of the
-    program low; a site that calls NumPy only after calling something else
-    there is therefore not seen.
+    code gets PY_START and PY_RETURN locally while PY_UNWIND is enabled
+    globally (CPython rejects PY_UNWIND as a local event). A call site whose
+    call is not NumPy's, or that is inside NumPy, is switched off for the rest
+    of the profile (`sys.monitoring.DISABLE`), which is what keeps the cost of
+    the rest of the program low; a site that calls NumPy only after calling
+    something else there is therefore not seen.
     """
 
     def __init__(self, binding) -> None:
@@ -404,7 +433,7 @@ class _Watcher:
         # The sys.monitoring tool identifier in use, once started.
         self.tool: int | None = None
         # Code objects of NumPy functions written in Python that have their
-        # return events switched on.
+        # local start and return events switched on.
         self.python_codes: set[types.CodeType] = set()
         # Callable -> (name, kind), for the callables that live as long as NumPy does.
         self.names: dict[Any, tuple[str, str]] = {}
@@ -414,8 +443,13 @@ class _Watcher:
         # last. A dictionary: reading a threading.local attribute costs several
         # times as much, on every call watched.
         self.stacks: dict[int, list] = {}
+        # Thread identifier -> pending Python call between CALL and PY_START.
+        # Opening the stack and binding slot only on PY_START prevents calls
+        # that fail argument binding (raising TypeError before entering the
+        # function body) from leaking an unclosed entry.
+        self.pending: dict[int, tuple] = {}
         # Where installed packages are, and the standard library, for `_caller`.
-        self.package_dirs = _package_dirs()
+        self.package_dirs = _PACKAGE_DIRS
         self.stdlib_dir = sysconfig.get_paths()["stdlib"] + os.sep
 
     def start(self) -> None:
@@ -434,15 +468,16 @@ class _Watcher:
         monitoring.register_callback(tool, events.CALL, self._on_call)
         monitoring.register_callback(tool, events.C_RETURN, self._on_return)
         monitoring.register_callback(tool, events.C_RAISE, self._on_return)
+        monitoring.register_callback(tool, events.PY_START, self._on_python_start)
         monitoring.register_callback(tool, events.PY_RETURN, self._on_python_return)
         monitoring.register_callback(tool, events.PY_UNWIND, self._on_python_return)
         # Sites switched off by an earlier profile, or by another tool, start
         # out on again; another tool's switch them off again at their next call.
         monitoring.restart_events()
-        monitoring.set_events(tool, events.CALL | events.C_RETURN | events.C_RAISE)
+        monitoring.set_events(tool, events.CALL | events.C_RETURN | events.C_RAISE | events.PY_UNWIND)
 
     def stop(self) -> None:
-        """Switch the events off and give the identifier back."""
+        """Switch the events off, drop cached references, and give the identifier back."""
         monitoring = sys.monitoring
         events = monitoring.events
         monitoring.set_events(self.tool, events.NO_EVENTS)
@@ -454,8 +489,14 @@ class _Watcher:
                 self.binding.profile_outcome()
         for code in self.python_codes:
             monitoring.set_local_events(self.tool, code, events.NO_EVENTS)
-        for event in (events.CALL, events.C_RETURN, events.C_RAISE, events.PY_RETURN, events.PY_UNWIND):
+        for event in (events.CALL, events.C_RETURN, events.C_RAISE, events.PY_START,
+                      events.PY_RETURN, events.PY_UNWIND):
             monitoring.register_callback(self.tool, event, None)
+        self.python_codes.clear()
+        self.names.clear()
+        self.callers.clear()
+        self.stacks.clear()
+        self.pending.clear()
         monitoring.free_tool_id(self.tool)
 
     def _stack(self) -> list:
@@ -483,21 +524,53 @@ class _Watcher:
         if caller is False:
             caller = self.callers[code] = _caller(code.co_filename, self.package_dirs, self.stdlib_dir)
         named = self._name(callable_) if caller is not None else None
+        if self.pending:
+            self.pending.pop(threading.get_ident(), None)
         if named is None:
             return sys.monitoring.DISABLE
-        if type(callable_) is types.FunctionType and callable_.__code__ not in self.python_codes:
-            self.python_codes.add(callable_.__code__)
-            events = sys.monitoring.events
-            sys.monitoring.set_local_events(self.tool, callable_.__code__, events.PY_RETURN | events.PY_UNWIND)
-        what = callable_.__code__ if type(callable_) is types.FunctionType else callable_
-        argument = _describe(arg0)
+        py_code = _python_code(callable_)
+        if py_code is not None:
+            if py_code.co_flags & _NON_CALL_FLAGS:
+                return None
+            if py_code not in self.python_codes:
+                self.python_codes.add(py_code)
+                events = sys.monitoring.events
+                sys.monitoring.set_local_events(self.tool, py_code, events.PY_START | events.PY_RETURN)
+            argument = _describe(_first_argument(callable_, arg0))
+            self.pending[threading.get_ident()] = (py_code, named, caller, argument, time.perf_counter_ns())
+            return None
+        if type(callable_) is types.MethodType:
+            # A bound method wrapping a non-Python function (for example a Cython
+            # method like Generator.random called with **) emits neither C_RETURN
+            # nor PY_RETURN under CALL_FUNCTION_EX; do not leak an open slot.
+            return None
+        argument = _describe(_first_argument(callable_, arg0))
         stack = self._stack()
         # The binding keeps a watched call open for every entry of the stack,
         # opened here and closed in _end, so the two stay in step.
         if self.binding is not None:
             self.binding.profile_mark()
-        stack.append((what, named, caller, argument, time.perf_counter_ns()))
+        stack.append([callable_, named, caller, argument, time.perf_counter_ns(), 1])
         return None
+
+    def _on_python_start(self, code: types.CodeType, offset: int) -> None:
+        """Open the watched call once a Python function or method body begins.
+
+        Args:
+            code: The function's code object.
+            offset: Where execution starts in `code`.
+        """
+        pending = self.pending.pop(threading.get_ident(), None)
+        stack = self._stack()
+        if pending is not None and pending[0] is code:
+            _, named, caller, argument, start = pending
+            if self.binding is not None:
+                self.binding.profile_mark()
+            stack.append([code, named, caller, argument, start, 1])
+        elif stack and stack[-1][0] is code:
+            # A recursive internal call to the same code object: keep the outer
+            # entry on the stack until its own return/unwind arrives.
+            stack[-1][5] += 1
 
     def _on_return(self, code: types.CodeType, offset: int, callable_: Any, arg0: Any) -> None:
         """End the innermost call under way if it is this one, a callable written in C.
@@ -530,7 +603,10 @@ class _Watcher:
         stack = self._stack()
         if not stack or stack[-1][0] is not what:
             return
-        _, (name, kind), caller, argument, start = stack.pop()
+        if stack[-1][5] > 1:
+            stack[-1][5] -= 1
+            return
+        _, (name, kind), caller, argument, start, _ = stack.pop()
         outcome = self.binding.profile_outcome() if self.binding is not None else None
         record = self.records.get(key := (name, kind, caller, argument, outcome))
         if record is None:
@@ -548,31 +624,107 @@ class _Watcher:
         Returns:
             (name, kind), or None for what is not NumPy's.
         """
-        named = self.names.get(callable_) if _lives_long(callable_) else None
+        long_lived = _lives_long(callable_)
+        named = self.names.get(callable_) if long_lived else None
         if named is None:
             named = _name(callable_)
-            if named is not None and _lives_long(callable_):
+            if named is not None and long_lived:
                 self.names[callable_] = named
         return named
 
 
-def _lives_long(callable_: Any) -> bool:
-    """Say whether a callable lives as long as NumPy does, so it can key a cache.
-
-    A bound method is made anew for each call and would fill the cache.
+def _python_code(callable_: Any) -> types.CodeType | None:
+    """Return the code object of a plain Python function or bound method.
 
     Args:
         callable_: What is called.
 
     Returns:
-        True for a ufunc, a NumPy function, a method descriptor or a plain function.
+        The code object when `callable_` executes Python bytecode, else None.
     """
-    return type(callable_) in _LONG_LIVED
+    func = callable_.__func__ if type(callable_) is types.MethodType else callable_
+    return func.__code__ if type(func) is types.FunctionType else None
 
 
-# The types of callable `_lives_long` accepts.
-_LONG_LIVED = frozenset({UFUNC_TYPE, DISPATCHER_TYPE, types.FunctionType, types.MethodDescriptorType,
-                         types.BuiltinFunctionType})
+def _first_argument(callable_: Any, arg0: Any) -> Any:
+    """Return the receiver for a bound method, or `arg0` otherwise.
+
+    Args:
+        callable_: What is called.
+        arg0: The first argument passed by `sys.monitoring`.
+
+    Returns:
+        The bound instance for instance methods called through a bound method
+        object (so `m.max(**kw)` and `x.reshape(*shape)` describe `m` and `x`),
+        otherwise `arg0`.
+    """
+    if type(callable_) in (types.MethodType, types.BuiltinFunctionType):
+        owner = callable_.__self__
+        if owner is not None and not isinstance(owner, (types.ModuleType, type)):
+            return owner
+    return arg0
+
+
+def _collect_numpy_ufuncs() -> frozenset[np.ufunc]:
+    """Collect ufunc objects currently defined on loaded `numpy` modules.
+
+    Returns:
+        Set of NumPy's own ufuncs, distinguishing them from ufuncs created at
+        runtime by `np.frompyfunc` or defined by other packages.
+    """
+    ufuncs: set[np.ufunc] = set()
+    for modname, mod in list(sys.modules.items()):
+        if (modname == "numpy" or modname.startswith("numpy.")) and mod is not None:
+            for value in vars(mod).values():
+                if type(value) is UFUNC_TYPE:
+                    ufuncs.add(value)
+    return frozenset(ufuncs)
+
+
+_NUMPY_UFUNCS = _collect_numpy_ufuncs()
+
+
+def _is_frompyfunc(ufunc: np.ufunc) -> bool:
+    """Say whether a ufunc looks like one created by `np.frompyfunc`.
+
+    Args:
+        ufunc: A `np.ufunc` instance.
+
+    Returns:
+        True when its name carries NumPy's vectorized suffix and its only loop
+        signature maps object inputs to object outputs.
+    """
+    return (
+        ufunc.__name__.endswith(FROMPYFUNC_SUFFIX)
+        and ufunc.types == ["O" * ufunc.nin + "->" + "O" * ufunc.nout]
+    )
+
+
+def _lives_long(callable_: Any) -> bool:
+    """Say whether a callable lives as long as NumPy does, so it can key a cache.
+
+    Bound methods (including `types.BuiltinFunctionType` bound to an array
+    instance such as `x.reshape`) and user-created `np.frompyfunc` ufuncs are
+    ephemeral and would retain arrays or closures if cached.
+
+    Args:
+        callable_: What is called.
+
+    Returns:
+        True for NumPy's own ufuncs, dispatchers, method descriptors, plain
+        functions, and module-level or unbound builtin functions.
+    """
+    kind = type(callable_)
+    if kind is UFUNC_TYPE:
+        return callable_ in _NUMPY_UFUNCS
+    if kind is types.BuiltinFunctionType:
+        owner = callable_.__self__
+        return owner is None or isinstance(owner, types.ModuleType)
+    return kind in _LONG_LIVED
+
+
+# The types of callable `_lives_long` accepts unconditionally.
+_LONG_LIVED = frozenset({DISPATCHER_TYPE, types.FunctionType, types.MethodDescriptorType})
 
 
 def _from_numpy(module: Any) -> bool:
@@ -610,6 +762,10 @@ def _public(module: str) -> str:
 def _name(callable_: Any) -> tuple[str, str] | None:
     """Name a callable as a user writes it, if it is NumPy's.
 
+    Never exposes the name of a user function passed to `np.vectorize` or
+    `np.frompyfunc`, and never lets an error from a callable's `__getattr__`
+    escape into the caller's program.
+
     Args:
         callable_: What is called.
 
@@ -619,28 +775,46 @@ def _name(callable_: Any) -> tuple[str, str] | None:
     """
     kind = type(callable_)
     if kind is UFUNC_TYPE:
-        return "np." + callable_.__name__, UFUNC
+        if callable_ in _NUMPY_UFUNCS:
+            return "np." + callable_.__name__, UFUNC
+        if _is_frompyfunc(callable_):
+            return FROMPYFUNC_NAME, UFUNC
+        if _from_numpy(getattr(callable_, "__module__", None)):
+            return "np." + callable_.__name__, UFUNC
+        return None
     if kind is DISPATCHER_TYPE:
-        return _public(callable_.__module__) + callable_.__name__, FUNCTION
+        return (_public(callable_.__module__) + callable_.__name__, FUNCTION) if _from_numpy(callable_.__module__) else None
+    if isinstance(callable_, np.vectorize):
+        return VECTORIZE_NAME, FUNCTION
     if isinstance(callable_, type):
         return None
-    name = getattr(callable_, "__name__", None)
-    if not isinstance(name, str):
+    if (
+        kind not in _INSPECTABLE_CALLABLE_TYPES
+        and kind.__name__ != _CYTHON_FUNCTION_TYPE_NAME
+        and not _from_numpy(kind.__module__)
+    ):
         return None
-    owner_class = getattr(callable_, "__objclass__", None)
-    if isinstance(owner_class, type):
-        return (owner_class.__name__ + "." + name, METHOD) if _from_numpy(owner_class.__module__) else None
-    owner = getattr(callable_, "__self__", None)
-    if owner is not None and not isinstance(owner, types.ModuleType):
-        owner_type = type(owner)
-        return (owner_type.__name__ + "." + name, METHOD) if _from_numpy(owner_type.__module__) else None
-    module = getattr(callable_, "__module__", None)
-    if not _from_numpy(module):
+    try:
+        name = getattr(callable_, "__name__", None)
+        if not isinstance(name, str):
+            return None
+        owner_class = getattr(callable_, "__objclass__", None)
+        if isinstance(owner_class, type):
+            return (owner_class.__name__ + "." + name, METHOD) if _from_numpy(owner_class.__module__) else None
+        owner = getattr(callable_, "__self__", None)
+        if owner is not None and not isinstance(owner, types.ModuleType):
+            owner_type = type(owner)
+            return (owner_type.__name__ + "." + name, METHOD) if _from_numpy(owner_type.__module__) else None
+        module = getattr(callable_, "__module__", None)
+        if not _from_numpy(module):
+            return None
+        qualified = getattr(callable_, "__qualname__", name)
+        if isinstance(qualified, str) and "." in qualified and "<" not in qualified:
+            return qualified, METHOD
+        return _public(module) + name, FUNCTION
+    except Exception:  # A broken __getattr__ must never break the user's program.
+        log.debug("could not inspect callable %s", kind.__name__, exc_info=True)
         return None
-    qualified = getattr(callable_, "__qualname__", name)
-    if isinstance(qualified, str) and "." in qualified and "<" not in qualified:
-        return qualified, METHOD
-    return _public(module) + name, FUNCTION
 
 
 def _package_dirs() -> tuple[str, ...]:
@@ -648,6 +822,53 @@ def _package_dirs() -> tuple[str, ...]:
     dirs = set(site.getsitepackages()) | {site.getusersitepackages()}
     dirs |= {sysconfig.get_paths()[key] for key in ("purelib", "platlib")}
     return tuple(sorted((d.rstrip(os.sep) + os.sep for d in dirs if d), key=len, reverse=True))
+
+
+def _stdlib_dirs() -> tuple[str, ...]:
+    """Return the standard library directories, each ending in a separator."""
+    paths = sysconfig.get_paths()
+    dirs = {paths[key].rstrip(os.sep) + os.sep for key in ("stdlib", "platstdlib") if paths.get(key)}
+    return tuple(sorted(dirs, key=len, reverse=True))
+
+
+_PACKAGE_DIRS = _package_dirs()
+_STDLIB_DIRS = _stdlib_dirs()
+
+
+def _type_name(kind: type, package_dirs: tuple[str, ...] = _PACKAGE_DIRS,
+               stdlib_dirs: tuple[str, ...] = _STDLIB_DIRS) -> str:
+    """Return a public name for `kind`, hiding names of classes from user code.
+
+    Builtins, NumPy types, standard-library types and types from installed
+    packages keep their names. Anything defined in the user's own code becomes
+    `USER_ARRAY_TYPE` for an `ndarray` subclass or `USER_TYPE` otherwise.
+
+    Args:
+        kind: The Python type object to name.
+        package_dirs: Directories holding installed packages, ending in `os.sep`.
+        stdlib_dirs: Directories holding the standard library, ending in `os.sep`.
+
+    Returns:
+        The type name safe to record in a shared profile.
+    """
+    try:
+        module = type.__getattribute__(kind, "__module__")
+        if isinstance(module, str):
+            if module == "builtins" or _from_numpy(module):
+                return kind.__name__
+            mod = sys.modules.get(module)
+            filename = getattr(mod, "__file__", None) if mod is not None else None
+            if isinstance(filename, str):
+                if filename.startswith(package_dirs) or filename.startswith(stdlib_dirs):
+                    return kind.__name__
+            else:
+                top = module.split(".", 1)[0]
+                if top in sys.builtin_module_names or top in sys.stdlib_module_names:
+                    return kind.__name__
+        return USER_ARRAY_TYPE if issubclass(kind, np.ndarray) else USER_TYPE
+    except Exception:
+        log.debug("could not classify type", exc_info=True)
+        return USER_TYPE
 
 
 def _caller(filename: str, package_dirs: tuple[str, ...], stdlib_dir: str) -> str | None:
@@ -742,7 +963,7 @@ def _argument(described: tuple) -> Argument:
     """
     kind, dtype, bits, layout, ndim = described
     size = None if bits is None else size_bucket((1 << bits) - 1 if bits else 0)
-    return Argument(kind.__name__, "" if dtype is None else dtype.name, size, layout, ndim)
+    return Argument(_type_name(kind), "" if dtype is None else dtype.name, size, layout, ndim)
 
 
 # ------------------------------------------------------------ the result
@@ -793,7 +1014,7 @@ def _build(seconds: float, monitored: bool, records: dict[tuple, list[int]],
     Returns:
         The usage, calls by time and left calls by count, the most first.
     """
-    from . import _state  # The installation's state: imported here, as the package imports this module.
+    from . import __version__, _state  # The installation's state: imported here, as the package imports this module.
 
     table = _decline_table()
     calls = []
@@ -810,7 +1031,7 @@ def _build(seconds: float, monitored: bool, records: dict[tuple, list[int]],
     left = [LeftToNumPy(operation, _sites(trail, table), count) for operation, trail, count in passes]
     left.sort(key=lambda entry: (-entry.calls, entry.operation))
     return Usage(
-        version=importlib.metadata.version(__package__),
+        version=__version__,
         numpy_version=np.__version__,
         python_version=platform.python_version(),
         platform=f"{platform.system()} {platform.machine()}",
