@@ -1592,7 +1592,8 @@ def _parse(text: str, start: int) -> tuple[Pattern, int]:
             return Pattern(word, tuple(parts)), at
 
 
-def _fits(pattern: Pattern, part: Term | Leaf, vectors: list, scalars: list, terms: list) -> bool:
+def _fits(pattern: Pattern, part: Term | Leaf, vectors: list, scalars: list, terms: list,
+          stop: frozenset[int] | None = None) -> bool:
     """Hold a pattern against part of an expression.
 
     Args:
@@ -1601,6 +1602,7 @@ def _fits(pattern: Pattern, part: Term | Leaf, vectors: list, scalars: list, ter
         vectors: What the pattern's vector leaves read, by their numbers; filled in where the pattern fits.
         scalars: The same for its scalar leaves.
         terms: The terms whose operations the pattern makes; grows where it fits.
+        stop: Node numbers that may be the top of a tile but must not be absorbed as interior terms.
 
     Returns:
         True when the pattern fits. A vector leaf fits an array the
@@ -1625,19 +1627,21 @@ def _fits(pattern: Pattern, part: Term | Leaf, vectors: list, scalars: list, ter
         return True
     if type(part) is not Term or part.op != pattern.op:
         return False
+    if stop and terms and part.node.number in stop:
+        return False
     parts, operands = pattern.parts, part.operands
     if len(parts) != len(operands):
         return False
     mark = len(terms)
     terms.append(part)
     for sub, operand in zip(parts, operands):
-        if not _fits(sub, operand, vectors, scalars, terms):
+        if not _fits(sub, operand, vectors, scalars, terms, stop):
             break
     else:
         return True
     del terms[mark + 1:]
-    if (pattern.op in COMMUTATIVE and _fits(parts[0], operands[1], vectors, scalars, terms)
-            and _fits(parts[1], operands[0], vectors, scalars, terms)):
+    if (pattern.op in COMMUTATIVE and _fits(parts[0], operands[1], vectors, scalars, terms, stop)
+            and _fits(parts[1], operands[0], vectors, scalars, terms, stop)):
         return True
     del terms[mark:]
     return False
@@ -1692,7 +1696,8 @@ class Tile:
     kernel: Any
 
 
-def tile(term: Term, library: dict[str, list[Entry]]) -> tuple[int, dict[int, Tile]]:
+def tile(term: Term, library: dict[str, list[Entry]],
+         stop: frozenset[int] | None = None) -> tuple[int, dict[int, Tile]]:
     """Cover a tree with shapes of a library, by the fewest passes over memory.
 
     Every operation is computed by one pass: a tile's, or NumPy's own call
@@ -1703,6 +1708,7 @@ def tile(term: Term, library: dict[str, list[Entry]]) -> tuple[int, dict[int, Ti
     Args:
         term: The top of an expression, or of part of one.
         library: The library, from `index`.
+        stop: Node numbers that may be the top of a tile but must not be absorbed as interior terms.
 
     Returns:
         (the number of passes, the tiles by the number of the node at each
@@ -1710,13 +1716,14 @@ def tile(term: Term, library: dict[str, list[Entry]]) -> tuple[int, dict[int, Ti
         node's own call.
     """
     best: dict[int, tuple[int, Tile | None]] = {}
-    total = _passes(term, library, best)
+    total = _passes(term, library, best, stop)
     tiles: dict[int, Tile] = {}
     _collect(term, best, tiles)
     return total, tiles
 
 
-def _passes(part: Term, library: dict[str, list[Entry]], best: dict[int, tuple[int, Tile | None]]) -> int:
+def _passes(part: Term, library: dict[str, list[Entry]], best: dict[int, tuple[int, Tile | None]],
+            stop: frozenset[int] | None = None) -> int:
     """Find the fewest passes for the tree below a term, remembering how.
 
     A function of the module and not one made inside `tile`: a function
@@ -1729,6 +1736,7 @@ def _passes(part: Term, library: dict[str, list[Entry]], best: dict[int, tuple[i
         part: A term of the expression.
         library: The library, from `index`.
         best: The answers so far, by the identity of the term: (passes, the tile at its top or None).
+        stop: Node numbers that may be the top of a tile but must not be absorbed as interior terms.
 
     Returns:
         The number of passes.
@@ -1739,7 +1747,7 @@ def _passes(part: Term, library: dict[str, list[Entry]], best: dict[int, tuple[i
     cost = 1
     for operand in part.operands:
         if type(operand) is Term:
-            cost += _passes(operand, library, best)
+            cost += _passes(operand, library, best, stop)
     choice: tuple[int, Tile | None] = (cost, None)
     found = tuple(operand.op if type(operand) is Term else operand.kind for operand in part.operands)
     for entry in library.get(part.op, ()):
@@ -1750,12 +1758,12 @@ def _passes(part: Term, library: dict[str, list[Entry]], best: dict[int, tuple[i
         vectors: list = [None] * entry.vectors
         scalars: list = [None] * entry.scalars
         terms: list = []
-        if not _fits(entry.pattern, part, vectors, scalars, terms):
+        if not _fits(entry.pattern, part, vectors, scalars, terms, stop):
             continue
         cost = 1
         for vector in vectors:
             if type(vector) is Term:
-                cost += _passes(vector, library, best)
+                cost += _passes(vector, library, best, stop)
         # As many passes with a kernel as without: the kernel, whose pass is a step of a program and stays in the
         # cache. Among kernels the first that is cheapest, and the library has the largest shapes first.
         if cost < choice[0] or (cost == choice[0] and choice[1] is None):
@@ -6696,8 +6704,76 @@ def _as_arrays(top: Term, tiles: dict[int, Tile]) -> frozenset[int]:
         The numbers of the nodes at the top of the tiles that a term with no tile on it reads.
     """
     tiled = {term.node.number for placed in tiles.values() for term in placed.shape.terms}
-    return frozenset(operand.node.number for term in terms_of(top) if term.node.number not in tiled
-                     for operand in term.operands if type(operand) is Term and operand.node.number in tiles)
+    needed = {operand.node.number for term in terms_of(top) if term.node.number not in tiled
+              for operand in term.operands if type(operand) is Term and operand.node.number in tiled}
+    for placed in tiles.values():
+        if placed.kernel.reduces:
+            for part in placed.shape.vectors:
+                if type(part) is Term and part.node.number in tiled:
+                    needed.add(part.node.number)
+    return frozenset(needed)
+
+
+def _shared_group_boundaries(tiles: dict[int, Tile], outside: frozenset[int]) -> set[int]:
+    """Find topmost nodes covered by more than one non-reducing tile program.
+
+    When an expression with shared intermediates splits into multiple groups
+    (for example around an untiled comparison), each group marks its members in
+    `planned.inner`. If two distinct groups both absorb an upstream node, one
+    group being flagged or replayed can leave the other reading `None`. Turning
+    only the topmost shared nodes into barriers keeps shared multi-operation
+    chains fused in a single group while ensuring groups stay disjoint.
+
+    Args:
+        tiles: The current tiling, by the number of the node at each tile's top.
+        outside: Node numbers whose tile result must be materialized as an array.
+
+    Returns:
+        Node numbers of the topmost shared descendants that should become tiling barriers.
+    """
+    below = {part.node.number for placed in tiles.values() if not placed.kernel.reduces
+             for part in placed.shape.vectors if type(part) is Term and part.node.number in tiles
+             and part.node.number not in outside and not tiles[part.node.number].kernel.reduces}
+    roots = [number for number in tiles if number not in below]
+    if len(roots) <= 1:
+        return set()
+    owner: dict[int, int] = {}
+    shared: set[int] = set()
+    parents_of: dict[int, set[int]] = {}
+    for root_num in roots:
+        visited_tiles: set[int] = set()
+        stack = [tiles[root_num]]
+        while stack:
+            placed = stack.pop()
+            top_num = placed.shape.top.node.number
+            if top_num in visited_tiles:
+                continue
+            visited_tiles.add(top_num)
+            for term in placed.shape.terms:
+                tnum = term.node.number
+                prev = owner.get(tnum)
+                if prev is None:
+                    owner[tnum] = root_num
+                elif prev != root_num:
+                    shared.add(tnum)
+                for operand in term.operands:
+                    if type(operand) is Term:
+                        parents_of.setdefault(operand.node.number, set()).add(tnum)
+                for extra_node in term.extra:
+                    enum = extra_node.number
+                    prev_extra = owner.get(enum)
+                    if prev_extra is None:
+                        owner[enum] = root_num
+                    elif prev_extra != root_num:
+                        shared.add(enum)
+                    parents_of.setdefault(enum, set()).add(tnum)
+            if not placed.kernel.reduces:
+                for part in placed.shape.vectors:
+                    if type(part) is Term:
+                        pnum = part.node.number
+                        if pnum in tiles and pnum not in outside and not tiles[pnum].kernel.reduces:
+                            stack.append(tiles[pnum])
+    return {num for num in shared if num not in parents_of or any(parent not in shared for parent in parents_of[num])}
 
 
 def _dedupe_bare_operands(expression: Expression) -> None:
@@ -6849,7 +6925,22 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False, 
         STATS.tiled += 1
     groups_before = len(planned.groups)
     # The tiles whose result has to be an array though a tile reads it: only where an intermediate is shared.
-    outside = _as_arrays(top, tiles) if several else frozenset()
+    # Also ensure no tile absorbs such a node as an interior term and no two groups share a member.
+    barriers: frozenset[int] = frozenset()
+    outside: frozenset[int] = frozenset()
+    if several:
+        while True:
+            outside = _as_arrays(top, tiles) | barriers
+            interior = {node.number for placed in tiles.values() for term in placed.shape.terms
+                        for node in ((term.node,) if term is not placed.shape.top else ()) + term.extra}
+            more = outside & interior
+            if not more:
+                more = _shared_group_boundaries(tiles, outside)
+            new_barriers = barriers | more
+            if new_barriers == barriers:
+                break
+            barriers = new_barriers
+            _, tiles = tile(top, by_top, stop=barriers)
     # The tiles that another tile reads as a buffer: every one that is a vector of a tile that fills an array.
     below = {part.node.number for placed in tiles.values() if not placed.kernel.reduces
              for part in placed.shape.vectors if type(part) is Term and part.node.number in tiles
