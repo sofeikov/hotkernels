@@ -854,11 +854,25 @@ static inline int hk_pool_dispatch_nogil(int n_threads, hk_pool_job_fn fn, void 
     return hk_pool->dispatch_nogil(n_threads, fn, ctx, out_hw);
 }
 
+// True when the calling thread currently holds an active Python thread state
+// (holds the GIL, or is attached on free-threaded builds). Unlike
+// `PyGILState_Check()`, this stays accurate after any sub-interpreter has been
+// created in the process (CPython disables `PyGILState_Check()` permanently
+// once a sub-interpreter exists, making it always return 1).
+static inline bool hk_has_thread_state(void) {
+#if PY_VERSION_HEX >= 0x030D0000
+    return PyThreadState_GetUnchecked() != NULL;
+#else
+    return _PyThreadState_UncheckedGet() != NULL;
+#endif
+}
+
 // Dispatch across the shared pool, releasing the GIL only if currently held.
 // Safe for both ufunc inner loops (where NumPy usually released the GIL) and
-// small-threshold tests (where NumPy may still hold it).
+// small-threshold tests (where NumPy may still hold it), including after any
+// sub-interpreter has existed in the process.
 static inline int hk_pool_dispatch_auto(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw) {
-    PyThreadState *saved = PyGILState_Check() ? PyEval_SaveThread() : NULL;
+    PyThreadState *saved = hk_has_thread_state() ? PyEval_SaveThread() : NULL;
     const int rc = hk_pool_dispatch_nogil(n_threads, fn, ctx, out_hw);
     if (saved != NULL) PyEval_RestoreThread(saved);
     return rc;

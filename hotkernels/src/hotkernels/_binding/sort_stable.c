@@ -426,6 +426,7 @@ typedef struct {
     uint32_t *hist;
     uint64_t thread_any[HK_PAR_SORT_MAX_THREADS];
     uint64_t thread_all[HK_PAR_SORT_MAX_THREADS];
+    int actual_threads;
     // 0: range scan, 1: count raw keys, 2: count pairs, 3: count packed,
     // 4: scatter raw->pairs, 5: scatter pairs->packed, 6: scatter pairs->idx,
     // 7: scatter raw->packed, 8: scatter raw->idx, 9: scatter packed->packed,
@@ -512,6 +513,7 @@ static void radix_par_job(int tid, int n_threads, void *opaque) {
         HK_PAR_DISPATCH_KEYS(HK_PAR_RANGE_CASE);
         c->thread_any[tid] = any;
         c->thread_all[tid] = all;
+        if (tid == 0) c->actual_threads = n_threads;
         return;
     }
     case 1:
@@ -641,6 +643,8 @@ static bool stable_argsort_parallel(hk_sort_keys keys, uint64_t *memory, npy_int
     ctx.n = n;
     ctx.mode = 0;
     hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+    if (ctx.actual_threads < 2 || ctx.actual_threads > nt) return false;
+    nt = ctx.actual_threads;
 
     uint64_t any = 0, all = ~0ull;
     for (int t = 0; t < nt; t++) {
@@ -1213,7 +1217,7 @@ PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys) {
                                           HK_PAR_MIN_SORT, HK_PAR_CHUNK_SORT);
         if (gnt > 1) {
             gather_par_ctx gctx = {memory, out, order, (size_t)n, elem, (npy_intp)elem};
-            hk_pool_dispatch_nogil(gnt, gather_par_job, &gctx, NULL);
+            hk_pool_dispatch_auto(gnt, gather_par_job, &gctx, NULL);
         } else if (elem == sizeof(uint32_t)) {
             const uint32_t *src = (const uint32_t *)memory;
             uint32_t *dst = out;
@@ -1282,7 +1286,7 @@ int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys) {
                                           HK_PAR_MIN_SORT, HK_PAR_CHUNK_SORT);
         if (gnt > 1) {
             gather_par_ctx gctx = {memory, data, order, (size_t)n, elem, in_place ? (npy_intp)elem : stride};
-            hk_pool_dispatch_nogil(gnt, gather_par_job, &gctx, NULL);
+            hk_pool_dispatch_auto(gnt, gather_par_job, &gctx, NULL);
         } else if (in_place) {
             if (elem == sizeof(uint32_t)) {
                 const uint32_t *src = (const uint32_t *)memory;
