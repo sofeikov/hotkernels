@@ -44,7 +44,44 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 54
+CORE_VERSION = 55
+# Sentinel `Node.name` marking a plain `ndarray` wrapped by `LazyCallable` while `bare_arrays` is on,
+# so deferred nodes snapshot it regardless of size.
+_BARE_INPUT = "<bare>"
+# Shape-only views that preserve C-contiguity, so a subsequent `reshape`/`ravel` on a base `Constant`
+# is guaranteed to be a view sharing memory.
+_CONTIGUOUS_PRESERVING_VIEWS = frozenset({np.reshape, np.ravel, np.squeeze, np.expand_dims})
+# Positional index of `out` for C-implemented functions and `ndarray` methods whose signatures
+# `inspect.signature()` cannot read on NumPy 2.3.x.
+_FALLBACK_OUT_PLACES: dict[Callable[..., Any], int] = {
+    np.ndarray.all: 2,
+    np.ndarray.any: 2,
+    np.ndarray.argmax: 2,
+    np.ndarray.argmin: 2,
+    np.ndarray.choose: 2,
+    np.ndarray.dot: 2,
+    np.ndarray.max: 2,
+    np.ndarray.min: 2,
+    np.ndarray.round: 2,
+    np.ndarray.clip: 3,
+    np.ndarray.compress: 3,
+    np.ndarray.cumprod: 3,
+    np.ndarray.cumsum: 3,
+    np.ndarray.mean: 3,
+    np.ndarray.prod: 3,
+    np.ndarray.std: 3,
+    np.ndarray.sum: 3,
+    np.ndarray.take: 3,
+    np.ndarray.var: 3,
+    np.ndarray.trace: 5,
+    np.dot: 2,
+    np.concatenate: 2,
+    np.is_busday: 4,
+    np.busday_count: 5,
+    np.busday_offset: 6,
+}
+if hasattr(np, "concat"):
+    _FALLBACK_OUT_PLACES[np.concat] = 2
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -240,7 +277,7 @@ _assignable: set[tuple] = set()
 graph.spec_memory_emptied.append(_assignable.clear)
 
 
-@dataclass(eq=False, slots=True)
+@dataclass(eq=False, slots=True, weakref_slot=True)
 class _Cell:
     """One array as NumPy knows it: memory that several lazy arrays may be looking at.
 
@@ -250,31 +287,40 @@ class _Cell:
 
     # The node of the cell's contents now.
     node: Node
-    # Lazy arrays made by `np.reshape` of this cell's, held weakly. NumPy
-    # shares memory between them or does not, depending on a layout that is
-    # not known before computing; while one is alive, writes are not deferred.
-    # A list of references, not a set: a lazy array, like an `ndarray`, has no hash.
+    # Cells of lazy arrays made by `np.reshape`/`np.ravel` (or doubtful indexing)
+    # of this cell's, held weakly so dead reshapes are freed automatically with no leak.
     # None until there is one: most cells never have any.
-    doubtful: list[weakref.ref] | None = None
+    doubtful: weakref.WeakSet | None = None
     # True for the cell of such an array.
     doubted: bool = False
+    # Weak reference to the source cell from which this cell was doubted,
+    # allowing transitive chains to propagate doubts to every ancestor cell.
+    doubt_source: weakref.ref | None = None
 
     def doubt(self, made: "LazyArray") -> None:
-        """Note an array that may share this cell's memory.
+        """Note a cell that may share this cell's memory.
 
         Args:
             made: A lazy array made by `np.reshape` of this cell's, or by an index that may give a view of it.
         """
-        if self.doubtful is None:
-            self.doubtful = []
-        self.doubtful.append(weakref.ref(made))
+        target_cell = made._cell
+        cell: _Cell | None = self
+        seen: set[int] = set()
+        while cell is not None and id(cell) not in seen:
+            seen.add(id(cell))
+            if cell.doubtful is None:
+                cell.doubtful = weakref.WeakSet()
+            cell.doubtful.add(target_cell)
+            source_ref = cell.doubt_source
+            cell = source_ref() if source_ref is not None else None
+        target_cell.doubt_source = weakref.ref(self)
 
     def shared_in_doubt(self) -> bool:
-        """Say whether an array that may share this cell's memory is still alive, forgetting those that are not."""
+        """Say whether a cell that may share this cell's memory is still alive."""
         if not self.doubtful:
+            self.doubtful = None
             return False
-        self.doubtful = [reference for reference in self.doubtful if reference() is not None]
-        return bool(self.doubtful)
+        return True
 
 
 @dataclass(eq=False, slots=True)
@@ -465,6 +511,8 @@ def wrap(value: Any, source: str = "array", strict: bool = False, owned: bool = 
         return value
     if not isinstance(value, (np.ndarray, np.generic)):
         value = np.asarray(value)
+    if owned and isinstance(value, np.ndarray) and (not value.flags.owndata or value.base is not None):
+        owned = False
     return LazyArray(graph.leaf(value, source, strict=strict, exposed=not owned))
 
 
@@ -960,7 +1008,10 @@ def _try_defer(operation: Callable[..., Any], name: str, args: tuple, kwargs: di
         evaluate.compute_pending(Trigger(graph.LIMIT, "the limit of pending nodes"))
     if nested and not strict:
         strict = _strict(args, kwargs)  # A lazy array inside a collection or behind a keyword counts too.
-    node = graph.deferred(operation, name, _snapshot_bare(unwrapped), _snapshot_bare(kwargs), signature.shape,
+    keep_nodes = signature.kind != rules.VIEW
+    kept_args = _snapshot_bare(unwrapped, include_nodes=keep_nodes)
+    kept_kwargs = _snapshot_bare(kwargs, include_nodes=keep_nodes)
+    node = graph.deferred(operation, name, kept_args, kept_kwargs, signature.shape,
                           signature.dtype, signature.kind, strict, None, signature.spec, frame)
     if signature.kind != rules.VIEW:
         made = LazyArray(node)
@@ -970,8 +1021,8 @@ def _try_defer(operation: Callable[..., Any], name: str, args: tuple, kwargs: di
             # A new array. An index that leaves no dimension gives a number, which is a copy, not a view.
             made = LazyArray(node)
         elif operation is operator.getitem or operation in rules.SURE_VIEWS:
-            step = _Step(operation, name, unwrapped[1:], kwargs, signature.shape, signature.dtype, node.origin,
-                         not kwargs and _is_plain_step(unwrapped))
+            step = _Step(operation, name, kept_args[1:], kept_kwargs, signature.shape, signature.dtype, node.origin,
+                         not kept_kwargs and _is_plain_step(kept_args))
             made = LazyArray(node, base._cell, base._steps + (step,))
         else:
             # `np.reshape`: a view or a copy, which is not known yet.
@@ -1130,21 +1181,30 @@ def _try_symbolic_view(function: Callable[..., Any], args: tuple, kwargs: dict =
     if node.pending or node.failure is not None or type(node.value) is not compressed.Constant:
         return None
     const = node.value
+    if function in (np.reshape, np.ravel) and any(step.operation not in _CONTIGUOUS_PRESERVING_VIEWS for step in src._steps):
+        return None
     try:
         if function is np.reshape and len(args) == 2 and not kwargs:
             new_shape = _resolved_shape(args[1], const.size)
+            tail: tuple = (new_shape,)
+            step_kwargs: dict = {}
         elif function is np.ravel and len(args) == 1 and not kwargs:
             new_shape = (const.size,)
+            tail = ()
+            step_kwargs = {}
         elif function is np.transpose and not kwargs:
             if len(args) == 1 or (len(args) == 2 and args[1] is None):
                 new_shape = const.shape[::-1]
+                tail = args[1:]
             elif len(args) == 2:
                 axes = args[1]
                 if len(axes) != len(const.shape):
                     return None
                 new_shape = tuple(const.shape[int(ax)] for ax in axes)
+                tail = (axes,)
             else:
                 return None
+            step_kwargs = {}
         elif function is np.squeeze and set(kwargs).issubset({"axis"}):
             axis = args[1] if len(args) == 2 else kwargs.get("axis", None)
             if axis is None:
@@ -1160,6 +1220,8 @@ def _try_symbolic_view(function: Callable[..., Any], args: tuple, kwargs: dict =
                         return None
                     norm.add(ax_i)
                 new_shape = tuple(dim for idx, dim in enumerate(const.shape) if idx not in norm)
+            tail = args[1:]
+            step_kwargs = dict(kwargs)
         elif function is np.expand_dims and set(kwargs).issubset({"axis"}):
             if len(args) == 2:
                 axis = args[1]
@@ -1175,11 +1237,19 @@ def _try_symbolic_view(function: Callable[..., Any], args: tuple, kwargs: dict =
             src_iter = iter(const.shape)
             norm_set = set(norm_axes)
             new_shape = tuple(1 if idx in norm_set else next(src_iter) for idx in range(out_ndim))
+            tail = args[1:]
+            step_kwargs = dict(kwargs)
         else:
             return None
     except (TypeError, ValueError):
         return None
-    return wrap_compressed(const.with_shape(new_shape), f"np.{function.__name__}", strict=node.strict)
+    kept_tail = _snapshot_bare(tail, include_nodes=False)
+    kept_kwargs = _snapshot_bare(step_kwargs, include_nodes=False)
+    view_node = graph.leaf(const.with_shape(new_shape), f"np.{function.__name__}", strict=node.strict,
+                           exposed=node.exposed, rep=int(compressed.RepKind.SYMBOLIC))
+    step = _Step(function, function.__name__, kept_tail, kept_kwargs, new_shape, const.dtype, view_node.origin,
+                 not kept_kwargs and _is_plain_step((node,) + kept_tail))
+    return LazyArray(view_node, src._cell, src._steps + (step,))
 
 
 def _view(function: Callable[..., Any], args: tuple, frame: FrameType) -> Any:
@@ -1308,11 +1378,42 @@ def _at_once(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict
     strict = _strict(args, kwargs)
     lazies = _lazies_in((args, kwargs))
     evaluate.compute([lazy._node for lazy in lazies], Trigger(graph.AT_ONCE, name))
-    result = operation(*_valued(args), **_valued(kwargs))
-    return _made_lazy(result, name, strict, _shares_memory(result, lazies))
+    materialized_cells: dict[int, np.ndarray] = {}
+    materialized_views: dict[int, Any] = {}
+    for lazy in lazies:
+        cell_node = lazy._cell.node
+        if cell_node.rep != compressed.RepKind.DENSE and cell_node.operation is None and cell_node.failure is None:
+            cell_id = id(lazy._cell)
+            cell_dense = materialized_cells.get(cell_id)
+            if cell_dense is None:
+                cell_dense = compressed.materialize_value(cell_node.value)
+                materialized_cells[cell_id] = cell_dense
+            view_dense: Any = cell_dense
+            for step in lazy._steps:
+                view_dense = step.of(view_dense)
+            materialized_views[id(lazy)] = view_dense
+
+    def replace_valued(obj: Any) -> Any:
+        """Substitute pre-materialized views so NumPy sees arrays derived from a shared base."""
+        if isinstance(obj, LazyArray):
+            found = materialized_views.get(id(obj))
+            return found if found is not None else compressed.materialize_value(obj._node.value)
+        if isinstance(obj, dict):
+            return {key: replace_valued(item) for key, item in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return type(obj)(replace_valued(item) for item in obj)
+        return obj
+
+    if materialized_views:
+        result = operation(*replace_valued(args), **replace_valued(kwargs))
+    else:
+        result = operation(*_valued(args), **_valued(kwargs))
+    return _made_lazy(result, name, strict, _shares_memory(result, lazies, materialized_cells, materialized_views))
 
 
-def _shares_memory(result: Any, lazies: list["LazyArray"]) -> bool:
+def _shares_memory(result: Any, lazies: list["LazyArray"],
+                   materialized_cells: dict[int, np.ndarray] | None = None,
+                   materialized_views: dict[int, Any] | None = None) -> bool:
     """Say whether what a call made at once returned may share memory with one of its lazy arguments.
 
     `x.ravel()`, `np.atleast_2d(x)` and `x.astype(t, copy=False)` can return
@@ -1322,16 +1423,24 @@ def _shares_memory(result: Any, lazies: list["LazyArray"]) -> bool:
     Args:
         result: What NumPy returned.
         lazies: The lazy arrays among the call's arguments, computed.
+        materialized_cells: Optional map from `id(cell)` to transiently materialized base arrays.
+        materialized_views: Optional map from `id(lazy)` to transiently materialized view arrays.
 
     Returns:
         True when an array of the result may overlap one of them. Those
-        arguments are marked as exposed on the way.
+        arguments are marked as exposed on the way, and compressed base cells
+        that share memory with a result are materialized in place.
     """
     arrays = [item for item in (result if isinstance(result, (list, tuple)) else [result]) if isinstance(item, np.ndarray)]
     shared = False
     for lazy in lazies:
-        value = lazy._node.value
+        value = materialized_views.get(id(lazy), lazy._node.value) if materialized_views else lazy._node.value
         if isinstance(value, np.ndarray) and any(np.may_share_memory(array, value) for array in arrays):
+            cell_node = lazy._cell.node
+            if materialized_cells and id(lazy._cell) in materialized_cells and cell_node.rep != compressed.RepKind.DENSE:
+                cell_node.value = materialized_cells[id(lazy._cell)]
+                cell_node.rep = int(compressed.RepKind.DENSE)
+                compressed.MATERIALIZATIONS["count"] += 1
             lazy._expose()
             shared = True
     return shared
@@ -1372,6 +1481,24 @@ def _made_lazy(result: Any, name: str, strict: bool, exposed: bool = False) -> A
     return result
 
 
+def _materialize_cell_for_write(target: "LazyArray", trigger: Trigger) -> None:
+    """Ensure a write target's backing cell is dense and its view node reflects that dense cell.
+
+    Args:
+        target: The lazy array being written into (base array or view).
+        trigger: Trigger passed to `evaluate.compute` if rebuilding the view creates a pending node.
+    """
+    cell_node = target._cell.node
+    if cell_node.rep != compressed.RepKind.DENSE and cell_node.operation is None and cell_node.failure is None:
+        compressed.materialize_node(cell_node, expose=False)
+    if target._steps:
+        node = target._node
+        if node.pending:
+            evaluate.compute([node], trigger)
+        elif node.rep != compressed.RepKind.DENSE and node.operation is None and node.failure is None:
+            compressed.materialize_node(node, expose=False)
+
+
 def _write(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict, targets: tuple) -> None:
     """Make a call that writes into arrays that exist, after computing everything pending.
 
@@ -1394,9 +1521,18 @@ def _write(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict, 
     """
     if all(isinstance(target, LazyArray) for target in targets):
         graph.fallback(graph.WRITE, name)
-        evaluate.compute_pending(Trigger(graph.WRITE, name))
+        trigger = Trigger(graph.WRITE, name)
+        # Touch operand view nodes before flushing pending work so views whose base had a deferred
+        # write rebuild and are computed during `compute_pending` rather than reaching NumPy as None.
+        lazies = _lazies_in((args, kwargs))
+        for lazy in lazies:
+            _ = lazy._node
+        evaluate.compute_pending(trigger)
         for target in targets:
-            compressed.materialize_node(target._node, expose=False)
+            _materialize_cell_for_write(target, trigger)
+        rebuilt = [lazy._node for lazy in lazies if lazy._node.pending]
+        if rebuilt:
+            evaluate.compute(rebuilt, trigger)
     else:
         # Lazy values are written into an `ndarray`. Something pending may
         # read that `ndarray`, so everything pending is computed before it changes.
@@ -1417,13 +1553,12 @@ def _parameter_place(function: Callable[..., Any]) -> int | None:
         The place of `out` among the positional parameters, counted from 0.
         None when `out` cannot be given by position (`np.einsum`, where it
         follows `*operands`), when there is no `out`, and when Python cannot
-        read the signature: a call of such a function is taken to name its
-        output by keyword or not at all.
+        read the signature and no entry exists in `_FALLBACK_OUT_PLACES`.
     """
     try:
         parameters = inspect.signature(function).parameters.values()
     except (TypeError, ValueError):
-        return None
+        return _FALLBACK_OUT_PLACES.get(function)
     for place, parameter in enumerate(parameters):
         if parameter.kind not in POSITIONAL_KINDS:
             return None
@@ -1928,6 +2063,26 @@ def _is_number(node: Node) -> bool:
             or (node.kind == rules.VIEW and node.operation is operator.getitem))
 
 
+def _is_read_only(node: Node) -> bool:
+    """Return whether a computed node represents a non-writeable array or view.
+
+    Args:
+        node: A `graph.Node`.
+
+    Returns:
+        True for a `Broadcast`, a read-only `Constant`, or a read-only `ndarray`.
+    """
+    if node.operation is not None or node.failure is not None:
+        return False
+    val = node.value
+    kind = type(val)
+    if kind is compressed.Broadcast:
+        return True
+    if kind is compressed.Constant:
+        return val.read_only
+    return kind is np.ndarray and not val.flags.writeable
+
+
 def _may_defer_write(target: "LazyArray") -> bool:
     """Say whether a write into a lazy array can be a node of the graph instead of happening now.
 
@@ -1937,16 +2092,21 @@ def _may_defer_write(target: "LazyArray") -> bool:
     Returns:
         True when nothing outside the layer can know the array's memory (so
         nobody can be watching it for the write), no array made by
-        `np.reshape` may be sharing it, and it is an array the layer defers
-        operations on at all. Otherwise the write is made at once, in the
-        memory, after everything pending.
+        `np.reshape` may be sharing it, the array is writeable, and it is an
+        array the layer defers operations on at all. Otherwise the write is
+        made at once, in the memory, after everything pending.
     """
     cell = target._cell
     node = cell.node
     # `rules.is_admissible`: no length of zero and an element type the layer defers, remembered by the node's number.
     if not (not node.exposed and node.failure is None and not cell.doubted and not cell.shared_in_doubt()
-            and node.shape != () and rules.is_admissible(node)):
+            and not _is_read_only(node) and node.shape != () and rules.is_admissible(node)):
         return False
+    if target._steps:
+        if any(step.operation is np.broadcast_to for step in target._steps):
+            return False
+        if _is_read_only(target._node):
+            return False
     return not (_views_stand_alone and node.operation is None and _seen_by_a_view(node))
 
 
@@ -2548,15 +2708,17 @@ def _in_place(apply: Callable[[Any, Any], Any], symbol: str, ufunc: np.ufunc) ->
         # computed dense operand when `at_once_below` is active, so repeated updates (`density += ...`)
         # stay on `_core.c`'s `ufunc_into_now` fast path instead of building a deferred chain.
         if (_at_once_limit > 0 and not graph._pending and graph.observer is None and not self._steps
-                and node.operation is None and node.failure is None and not node.strict
+                and node.operation is None and node.failure is None and not node.strict and not node.exposed
+                and not _is_read_only(node) and not self._cell.doubted and not self._cell.shared_in_doubt()
                 and node.rep == compressed.RepKind.SYMBOLIC and type(node.value) is compressed.Constant):
             other_node = other._node if isinstance(other, LazyArray) else None
             if other_node is None or (other_node.operation is None and other_node.failure is None
                                       and not other_node.strict and other_node.rep == compressed.RepKind.DENSE):
-                compressed.materialize_node(node, expose=False)
+                dense = node.value.materialize()
                 other_val = other_node.value if other_node is not None else other
-                result = apply(node.value, other_val)
-                return self if result is node.value else LazyArray(graph.leaf(result, symbol, graph.AT_ONCE, node.strict))
+                result = apply(dense, other_val)
+                self._cell.node = graph.leaf(dense, symbol, graph.AT_ONCE, node.strict)
+                return self if result is dense else LazyArray(graph.leaf(result, symbol, graph.AT_ONCE, node.strict))
         if _may_defer_write(self) and _fits_elementwise(apply, self, (other,)):
             # Drop our local ref to the old node before `_defer_write` can run a
             # watermark flush, so `_old_contents` sees no spare ref and writes in place.
@@ -2598,8 +2760,14 @@ def _in_place_now(apply: Callable[[Any, Any], Any], symbol: str, target: "LazyAr
     Raises:
         Exception: NumPy's, for operands the operator does not take.
     """
+    other_lazies = _lazies_in(other)
+    for lazy in other_lazies:
+        _ = lazy._node
+    _ = target._node
     evaluate.compute_pending(trigger)
-    evaluate.compute([target._node], trigger)
+    _materialize_cell_for_write(target, trigger)
+    needed = [target._node] + [lazy._node for lazy in other_lazies]
+    evaluate.compute(needed, trigger)
     value = target._node.value
     result = apply(value, _valued(other))
     return target if result is value else LazyArray(graph.leaf(result, symbol, graph.AT_ONCE, target._node.strict))
@@ -2781,12 +2949,15 @@ class LazyArray:
         if not self._steps:
             return self._cell.node
         contents, node = self._seen
-        if contents is not self._cell.node:
-            node = self._cell.node
+        cell_node = self._cell.node
+        if contents is not cell_node or (
+            node.rep != 0 and cell_node.rep == 0 and type(node.value) is not compressed.Broadcast
+        ):
+            node = cell_node
             for step in self._steps:
                 node = graph.deferred(step.operation, step.name, (node,) + step.tail, step.kwargs, step.shape, step.dtype,
                                       rules.VIEW, node.strict, step.origin)
-            self._seen = (self._cell.node, node)
+            self._seen = (cell_node, node)
         return node
 
     def _expose(self) -> None:
@@ -3301,13 +3472,31 @@ class LazyArray:
         if isinstance(value, LazyArray) and value._cell is self._cell and self._is_view_at(value, index):
             # `x[i] += v`: Python takes the view, updates it, and assigns it back to where it already is.
             return
-        # Whole-array write onto an unexposed zero-byte symbolic array replaces its node without materializing it.
-        if (not self._steps and not self._node.exposed
+        # Whole-array write onto an unexposed zero-byte symbolic array replaces its node without materializing
+        # when writing a scalar, or copies independently when writing a settled array value.
+        if (not self._steps and not self._node.exposed and not self._cell.doubted
+                and not self._cell.shared_in_doubt() and not _is_read_only(self._node)
                 and type(self._node.value) in (compressed.Constant, compressed.Arange)
                 and _is_whole_write_index(index, self._node.shape)):
-            if isinstance(value, LazyArray) and value._node.shape == self._node.shape and value._node.dtype == self._node.dtype:
-                self._cell.node = value._node
-                return
+            if (isinstance(value, LazyArray) and value._node.shape == self._node.shape
+                    and value._node.dtype == self._node.dtype
+                    and not value._node.pending and value._node.failure is None):
+                val = value._node.value
+                if type(val) is compressed.Constant:
+                    copied_const = compressed.Constant(val.fill_value, val.shape, val.dtype, val.size, read_only=False)
+                    self._cell.node = graph.leaf(copied_const, "setitem", strict=self._node.strict or value._node.strict,
+                                                 exposed=False, rep=int(compressed.RepKind.SYMBOLIC))
+                    return
+                if type(val) is compressed.Arange:
+                    copied_ar = compressed.Arange(val.start, val.stop, val.step, val.shape, val.dtype)
+                    self._cell.node = graph.leaf(copied_ar, "setitem", strict=self._node.strict or value._node.strict,
+                                                 exposed=False, rep=int(compressed.RepKind.SYMBOLIC))
+                    return
+                if type(val) is np.ndarray:
+                    copied_arr = np.array(val, copy=True, order="C")
+                    self._cell.node = graph.leaf(copied_arr, "setitem", strict=self._node.strict or value._node.strict,
+                                                 exposed=False)
+                    return
             if isinstance(value, (int, float, bool, np.number, np.bool_)):
                 target_dtype = self._node.dtype
                 new_const = compressed.Constant(value, self._node.shape, target_dtype)
@@ -3587,7 +3776,7 @@ def _set_up(core: Any) -> None:
                fresh_functions=FRESH_FUNCTIONS, never_deferred=NEVER_DEFERRED, at_once_result=_made_lazy, valued=VALUED, generic=np.generic, in_place_ufuncs=IN_PLACE_UFUNCS,
                deferred_kinds="".join(sorted(rules.DEFERRED_KINDS)), out_places=_out_places,
                fusable_ops=set(graph._FUSABLE_OPERATIONS) | {rules.stack_last}, maybe_flush=graph.maybe_flush_watermark,
-               run_armed_flush=graph.run_armed_flush)
+               run_armed_flush=graph.run_armed_flush, bare_input=_BARE_INPUT, snapshot_node=_snapshot_node)
 
 
 def _unspecialise(method: Callable[..., Any]) -> None:
@@ -3870,30 +4059,55 @@ def _hand_bare_array(value: Any, strict: bool) -> bool:
             and type(value) is np.ndarray and value.size < _at_once_limit)
 
 
-def _snapshot_bare(value: Any) -> Any:
-    """Copy any small plain `ndarray` inside a deferred node's arguments while `bare_arrays` is on.
+def _snapshot_node(node: Node) -> Node:
+    """Copy a mutable bare-input or symbolic `Broadcast` leaf node so pending graphs read its values at call time.
 
     Args:
-        value: An argument, tuple, list or dict about to be stored on a pending node.
+        node: A computed leaf node referenced by a deferred operation.
 
     Returns:
-        A copy of `value` where any exact `ndarray` smaller than `_at_once_limit`
-        has been copied; `value` itself unchanged when nothing needed copying.
+        A fresh isolated leaf node holding a copy of the underlying array, or `node` unchanged.
     """
-    if not _bare_arrays or _at_once_limit == 0:
-        return value
+    if node.operation is None and node.failure is None:
+        if node.name is _BARE_INPUT and type(node.value) is np.ndarray:
+            return graph.leaf(node.value.copy(order=KEPT_ORDER), "array", strict=node.strict, exposed=False)
+        if node.rep == compressed.RepKind.SYMBOLIC and type(node.value) is compressed.Broadcast:
+            copied = compressed.Broadcast(node.value.source.copy(order=KEPT_ORDER), node.value.shape)
+            return graph.leaf(copied, "np.broadcast_to", strict=node.strict, exposed=False,
+                              rep=int(compressed.RepKind.SYMBOLIC))
+    return node
+
+
+def _snapshot_bare(value: Any, *, include_nodes: bool = True) -> Any:
+    """Snapshot mutable Python lists, bare `ndarray`s, and `Broadcast` nodes entering a deferred node.
+
+    Args:
+        value: An argument, tuple, list, dict, or node about to be stored on a pending node.
+        include_nodes: When True, snapshot `_BARE_INPUT` and symbolic `Broadcast` leaf nodes.
+            View nodes pass False so view-chain identity stays intact.
+
+    Returns:
+        An isolated copy where mutable lists (always), bare `ndarray`s (when `bare_arrays` is on),
+        or mutable leaf nodes (when `include_nodes` is True) have been copied; `value` itself
+        unchanged when nothing needed copying.
+    """
     kind = type(value)
-    if kind is np.ndarray:
-        return value.copy(order=KEPT_ORDER) if value.size < _at_once_limit else value
-    if kind is tuple:
-        kept = tuple(_snapshot_bare(item) for item in value)
-        return kept if any(new is not old for new, old in zip(kept, value)) else value
     if kind is list:
-        kept = [_snapshot_bare(item) for item in value]
+        return [_snapshot_bare(item, include_nodes=include_nodes) for item in value]
+    if kind is tuple:
+        kept = tuple(_snapshot_bare(item, include_nodes=include_nodes) for item in value)
         return kept if any(new is not old for new, old in zip(kept, value)) else value
     if kind is dict and value:
-        kept = {k: _snapshot_bare(v) for k, v in value.items()}
+        kept = {k: _snapshot_bare(v, include_nodes=include_nodes) for k, v in value.items()}
         return kept if any(kept[k] is not value[k] for k in value) else value
+    if kind is Node:
+        if include_nodes and value.operation is None and value.failure is None:
+            if ((_bare_arrays and _at_once_limit != 0 and value.name is _BARE_INPUT)
+                    or value.rep == compressed.RepKind.SYMBOLIC):
+                return _snapshot_node(value)
+        return value
+    if kind is np.ndarray and _bare_arrays and _at_once_limit != 0:
+        return value.copy(order=KEPT_ORDER)
     return value
 
 

@@ -640,7 +640,7 @@ def test_leaf_ownership_contract_cases() -> None:
             pass
 
         tmp = _Temp()
-        owned_cell.doubtful = [weakref.ref(tmp)]
+        owned_cell.doubtful = weakref.WeakSet([tmp])
         del owned_cell
         assert array.mutable_concrete_leaf(owned) is None
         del tmp

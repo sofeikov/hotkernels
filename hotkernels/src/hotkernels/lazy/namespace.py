@@ -332,7 +332,14 @@ def _try_make_symbolic_broadcast(args: tuple, kwargs: dict, strict: bool) -> Laz
         size = _shape_size(shape)
         if size * val.dtype.itemsize < _symbolic_min_bytes:
             return None
-        return wrap_compressed(val.with_shape(shape), "np.broadcast_to", strict=arr_strict)
+        ro_const = compressed.Constant(val.fill_value, shape, val.dtype, size, read_only=True)
+        if isinstance(arr, LazyArray):
+            view_node = graph.leaf(ro_const, "np.broadcast_to", strict=arr_strict, exposed=arr._node.exposed,
+                                   rep=int(compressed.RepKind.SYMBOLIC))
+            step = array._Step(np.broadcast_to, "broadcast_to", (shape,), {}, shape, val.dtype, view_node.origin,
+                               plain=True)
+            return LazyArray(view_node, arr._cell, arr._steps + (step,))
+        return wrap_compressed(ro_const, "np.broadcast_to", strict=arr_strict)
     if type(val) is not np.ndarray:
         return None
     size = _shape_size(shape)
@@ -342,7 +349,14 @@ def _try_make_symbolic_broadcast(args: tuple, kwargs: dict, strict: bool) -> Laz
         view = np.broadcast_to(val, shape)
     except ValueError:
         return None
-    return wrap_compressed(compressed.Broadcast(val, view.shape), "np.broadcast_to", strict=arr_strict)
+    bcast = compressed.Broadcast(val, view.shape)
+    if isinstance(arr, LazyArray):
+        view_node = graph.leaf(bcast, "np.broadcast_to", strict=arr_strict, exposed=arr._node.exposed,
+                               rep=int(compressed.RepKind.SYMBOLIC))
+        step = array._Step(np.broadcast_to, "broadcast_to", (view.shape,), {}, view.shape, val.dtype, view_node.origin,
+                           plain=True)
+        return LazyArray(view_node, arr._cell, arr._steps + (step,))
+    return wrap_compressed(bcast, "np.broadcast_to", strict=arr_strict)
 
 
 def _try_make_symbolic_repeat(args: tuple, kwargs: dict, strict: bool) -> LazyArray | None:
@@ -401,7 +415,8 @@ def _try_make_symbolic_repeat(args: tuple, kwargs: dict, strict: bool) -> LazyAr
     size = _shape_size(out_shape)
     if size * val.dtype.itemsize < _symbolic_min_bytes:
         return None
-    return wrap_compressed(compressed.Repeat(val, rep_i, norm_axis, out_shape), "np.repeat", strict=arr_strict)
+    return wrap_compressed(compressed.Repeat(val.copy(order=array.KEPT_ORDER), rep_i, norm_axis, out_shape),
+                           "np.repeat", strict=arr_strict)
 
 # Functions that turn their first argument into an array and have no protocol
 # through which a lazy array could answer: NumPy would ask the lazy array for
@@ -436,12 +451,13 @@ def get_lazy(strict: bool = False) -> "LazyNumPy":
     return LazyNumPy(np, strict)
 
 
-def _lifted(arg: Any, strict: bool) -> Any:
+def _lifted(arg: Any, strict: bool, source: str = "array") -> Any:
     """Make the `ndarray`s of an argument lazy.
 
     Args:
         arg: One argument of a call made through the stand-in.
         strict: Whether an `ndarray` made lazy here is strict.
+        source: Source tag passed to `wrap` (use `array._BARE_INPUT` for bare inputs).
 
     Returns:
         A lazy array for an exact `ndarray`; a list or tuple with its
@@ -449,9 +465,12 @@ def _lifted(arg: Any, strict: bool) -> Any:
         is left alone: what NumPy does with it is NumPy's business.
     """
     if type(arg) is np.ndarray:
-        return wrap(arg, strict=strict)
+        wrapped = wrap(arg, strict=strict)
+        if source is array._BARE_INPUT:
+            wrapped._node.name = array._BARE_INPUT
+        return wrapped
     if isinstance(arg, (list, tuple)) and any(type(item) is np.ndarray for item in arg):
-        return type(arg)(_lifted(item, strict) for item in arg)
+        return type(arg)(_lifted(item, strict, source) for item in arg)
     return arg
 
 
@@ -588,6 +607,7 @@ class LazyCallable:
                 return _made_lazy(result, self._source, strict, owned)
         # Whether no array is among the arguments (`_holds_arrays`), found in the pass that makes the
         # `ndarray`s lazy (`_lifted`). The commonest arguments are told by their type, without a call.
+        bare_src = array._BARE_INPUT if array._bare_arrays else "array"
         owned = True
         lifted = []
         for arg in args:
@@ -597,15 +617,17 @@ class LazyCallable:
             elif kind is np.ndarray:
                 owned = False
                 arg = wrap(arg, strict=strict)
+                if bare_src is array._BARE_INPUT:
+                    arg._node.name = array._BARE_INPUT
             elif kind not in NO_ARRAY:
                 owned = owned and not _holds_arrays(arg)
-                arg = _lifted(arg, strict)
+                arg = _lifted(arg, strict, bare_src)
             lifted.append(arg)
         for key, arg in kwargs.items():
             kind = type(arg)
             if kind not in NO_ARRAY:
                 owned = owned and not _holds_arrays(arg)
-                lifted_one = _lifted(arg, strict)
+                lifted_one = _lifted(arg, strict, "array" if key == "out" else bare_src)
                 if lifted_one is not arg:
                     kwargs = {**kwargs, key: lifted_one}  # A dictionary of the same order; `kwargs.items()` goes on over the old one.
         result = self._function(*lifted, **kwargs)
