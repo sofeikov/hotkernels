@@ -61,8 +61,14 @@ typedef struct {
     int flags;
     // The binding's function, stored as the generic pointer type.
     PyCFunction wrapper;
+    // Optional alternate calling convention (0 / NULL when unused), for
+    // methods whose ml_flags changed across NumPy releases (e.g. NumPy 2.6).
+    int alt_flags;
+    PyCFunction alt_wrapper;
     // NumPy's table entry, set while the hook is applied.
     PyMethodDef *definition;
+    // The wrapper actually installed in definition->ml_meth.
+    PyCFunction installed;
     // NumPy's own function, kept while the hook is applied.
     PyCFunction original;
 } hk_method;
@@ -674,7 +680,7 @@ HK_NOINLINE PyObject *hk_try_flatnonzero(PyObject *mask) {
     return indices;
 }
 
-// Called with a tuple of positional arguments (METH_VARARGS).
+// Called with a tuple of positional arguments (METH_VARARGS, NumPy <= 2.5).
 static PyObject *method_nonzero(PyObject *self, PyObject *args) {
     if (PyTuple_GET_SIZE(args) == 0) {
         PyObject *result = hk_try_nonzero(self);
@@ -682,6 +688,14 @@ static PyObject *method_nonzero(PyObject *self, PyObject *args) {
     }
     hk_pass(HK_OP_NONZERO);
     return methods[M_NONZERO].original(self, args);
+}
+
+// Called with no arguments (METH_NOARGS, NumPy 2.6+).
+static PyObject *method_nonzero_noargs(PyObject *self, PyObject *ignored) {
+    PyObject *result = hk_try_nonzero(self);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_NONZERO);
+    return methods[M_NONZERO].original(self, ignored);
 }
 
 // ------------------------------------------------------------------ cumsum
@@ -822,8 +836,10 @@ static HK_NOINLINE PyObject *try_cumsum(PyObject *self, hk_kernel kernel, PyObje
 
 // x.cumsum(axis=0) on a matrix, with np.add's row loop. Below.
 static PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyObject *kwargs, bool *answered);
+static PyObject *try_cumsum_rows_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
+                                      bool *answered);
 
-// Called with a tuple and a dictionary (METH_VARARGS | METH_KEYWORDS). A
+// Called with a tuple and a dictionary (METH_VARARGS | METH_KEYWORDS, NumPy <= 2.5). A
 // float64 array of two or more dimensions called with arguments may be a
 // cumsum along the first axis, which the row loop takes here rather than at
 // ufunc.accumulate, so that the call is not counted as passed on here first.
@@ -845,6 +861,27 @@ static PyObject *method_cumsum(PyObject *self, PyObject *args, PyObject *kwargs)
     }
     hk_pass(HK_OP_CUMSUM);
     return ((PyCFunctionWithKeywords)(void (*)(void))methods[M_CUMSUM].original)(self, args, kwargs);
+}
+
+// Called with an argument array and keyword names (METH_FASTCALL | METH_KEYWORDS, NumPy 2.6+).
+static PyObject *method_cumsum_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if ((nargs != 0 || kwnames != NULL) && hk_is_flat(self, NPY_DOUBLE) &&
+        PyArray_NDIM((PyArrayObject *)self) >= 2) {
+        bool answered;
+        PyObject *result = try_cumsum_rows_fast(self, args, nargs, kwnames, &answered);
+        if (answered) return result;
+    }
+    const hk_kernel kernel = cumsum_kernel(self);
+    PyObject *bound[CUMSUM_PARAMETER_COUNT];
+    if (kernel != HK_KERNEL_COUNT &&
+        hk_bind_arguments(args, nargs, kwnames, CUMSUM_PARAMETERS, CUMSUM_PARAMETER_COUNT, CUMSUM_PARAMETER_COUNT,
+                          bound) &&
+        hk_is_absent(bound[CUMSUM_AXIS]) && hk_is_absent(bound[CUMSUM_DTYPE])) {
+        PyObject *result = try_cumsum(self, kernel, bound[CUMSUM_OUT]);
+        if (result != NULL) return result;
+    }
+    hk_pass(HK_OP_CUMSUM);
+    return ((hk_fast_keywords)(void (*)(void))methods[M_CUMSUM].original)(self, args, nargs, kwnames);
 }
 
 // ------------------------------------------------------------ searchsorted
@@ -2338,6 +2375,18 @@ static HK_NOINLINE PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyO
                     HK_OP_CUMSUM, answered);
 }
 
+static HK_NOINLINE PyObject *try_cumsum_rows_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                                  PyObject *kwnames, bool *answered) {
+    *answered = false;
+    PyObject *bound[CUMSUM_PARAMETER_COUNT];
+    if (!hk_bind_arguments(args, nargs, kwnames, CUMSUM_PARAMETERS, CUMSUM_PARAMETER_COUNT, CUMSUM_PARAMETER_COUNT,
+                           bound)) {
+        HK_DECLINE(NULL);
+    }
+    return try_rows(ROWS_ADD, self, bound[CUMSUM_AXIS], false, bound[CUMSUM_DTYPE], bound[CUMSUM_OUT], add_ufunc,
+                    HK_OP_CUMSUM, answered);
+}
+
 // ---------------------------------------------------------------- reduceat
 
 // Elements of the array read for NaNs at a time ahead of the runs that use
@@ -3159,6 +3208,17 @@ static HK_NOINLINE PyObject *try_round(PyObject *self, PyObject *args, PyObject 
     return hk_try_round(self, bound[DECIMALS]);
 }
 
+// The work of method_round_fast once the array is contiguous float64.
+static HK_NOINLINE PyObject *try_round_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                            PyObject *kwnames) {
+    enum { DECIMALS, OUT, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"decimals", "out"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(NULL);
+    if (!hk_is_absent(bound[OUT])) HK_DECLINE(NULL);
+    return hk_try_round(self, bound[DECIMALS]);
+}
+
 // x.round(decimals) on a contiguous float64 array, zero-dimensional included.
 // np.round(x, decimals) and np.around call the method as
 // x.round(decimals=d, out=o) when their own hooks pass a call on, and NumPy
@@ -3166,7 +3226,7 @@ static HK_NOINLINE PyObject *try_round(PyObject *self, PyObject *args, PyObject 
 // np.float64's own round method does, so `s.round(1)` arrives here as a
 // zero-dimensional array); all of them that are not taken are counted here,
 // once.
-// Called with a tuple and a dictionary (METH_VARARGS | METH_KEYWORDS).
+// Called with a tuple and a dictionary (METH_VARARGS | METH_KEYWORDS, NumPy <= 2.5).
 static PyObject *method_round(PyObject *self, PyObject *args, PyObject *kwargs) {
     if (hk_is_flat_or_0d(self, NPY_DOUBLE)) {
         PyObject *result = try_round(self, args, kwargs);
@@ -3174,6 +3234,16 @@ static PyObject *method_round(PyObject *self, PyObject *args, PyObject *kwargs) 
     }
     hk_pass(HK_OP_ROUND);
     return ((PyCFunctionWithKeywords)(void (*)(void))methods[M_ROUND].original)(self, args, kwargs);
+}
+
+// Called with an argument array and keyword names (METH_FASTCALL | METH_KEYWORDS, NumPy 2.6+).
+static PyObject *method_round_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_flat_or_0d(self, NPY_DOUBLE)) {
+        PyObject *result = try_round_fast(self, args, nargs, kwnames);
+        if (result != NULL) return result;
+    }
+    hk_pass(HK_OP_ROUND);
+    return ((hk_fast_keywords)(void (*)(void))methods[M_ROUND].original)(self, args, nargs, kwnames);
 }
 
 // ------------------------------------------------------------------ argsort
@@ -3561,12 +3631,22 @@ static HK_NOINLINE bool try_put(PyObject *self, PyObject *args, PyObject *kwargs
     return hk_try_scatter(self, bound[INDICES], bound[VALUES], true);
 }
 
+// The work of method_put_fast on a plain array.
+static HK_NOINLINE bool try_put_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { INDICES, VALUES, MODE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"indices", "values", "mode"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(false);
+    if (bound[INDICES] == NULL || bound[VALUES] == NULL || !put_mode_is_plain(bound[MODE])) HK_DECLINE(false);
+    return hk_try_scatter(self, bound[INDICES], bound[VALUES], true);
+}
+
 // a.put(indices, values, mode) on a plain array. np.put(a, ind, v, mode)
 // calls the method, with `mode` as a keyword. NumPy reads the target, the
 // positions and the values in C order whatever their shapes, so the loop
 // takes C-ordered arrays of any number of dimensions here. A call on a plain
 // array that is not taken is counted. NumPy's put returns None.
-// Called with a tuple and a dictionary (METH_VARARGS | METH_KEYWORDS).
+// Called with a tuple and a dictionary (METH_VARARGS | METH_KEYWORDS, NumPy <= 2.5).
 static PyObject *method_put(PyObject *self, PyObject *args, PyObject *kwargs) {
     if (hk_is_plain_array(self)) {
         if (try_put(self, args, kwargs)) Py_RETURN_NONE;
@@ -3575,12 +3655,27 @@ static PyObject *method_put(PyObject *self, PyObject *args, PyObject *kwargs) {
     return ((PyCFunctionWithKeywords)(void (*)(void))methods[M_PUT].original)(self, args, kwargs);
 }
 
+// Called with an argument array and keyword names (METH_FASTCALL | METH_KEYWORDS, NumPy 2.6+).
+static PyObject *method_put_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_plain_array(self)) {
+        if (try_put_fast(self, args, nargs, kwnames)) Py_RETURN_NONE;
+        hk_pass(HK_OP_SCATTER);
+    }
+    return ((hk_fast_keywords)(void (*)(void))methods[M_PUT].original)(self, args, nargs, kwnames);
+}
+
 // ----------------------------------------------------------------- the hook
 
 // Shorthand for one entry of `methods`: the method `name` of type `owner`,
 // called in convention `flags`, served by `wrapper` after `prepare`.
 #define HK_METHOD(name, owner, prepare, flags, wrapper) \
-    {name, owner, prepare, flags, (PyCFunction)(void (*)(void))(wrapper), NULL, NULL}
+    {name, owner, prepare, flags, (PyCFunction)(void (*)(void))(wrapper), 0, NULL, NULL, NULL, NULL}
+
+// Shorthand for a method that accepts an alternate calling convention across
+// NumPy releases.
+#define HK_METHOD_ALT(name, owner, prepare, flags, wrapper, alt_flags, alt_wrapper) \
+    {name, owner, prepare, flags, (PyCFunction)(void (*)(void))(wrapper), alt_flags, \
+     (PyCFunction)(void (*)(void))(alt_wrapper), NULL, NULL, NULL}
 
 static hk_method methods[M_COUNT] = {
     [M_ASTYPE] = HK_METHOD("astype", OWNER_NDARRAY, astype_prepare, METH_FASTCALL | METH_KEYWORDS, method_astype),
@@ -3588,8 +3683,10 @@ static hk_method methods[M_COUNT] = {
     [M_MEAN] = HK_METHOD("mean", OWNER_NDARRAY, prepare_method_no_value, METH_FASTCALL | METH_KEYWORDS, method_mean),
     [M_VAR] = HK_METHOD("var", OWNER_NDARRAY, prepare_method_no_value, METH_FASTCALL | METH_KEYWORDS, method_var),
     [M_STD] = HK_METHOD("std", OWNER_NDARRAY, prepare_method_no_value, METH_FASTCALL | METH_KEYWORDS, method_std),
-    [M_NONZERO] = HK_METHOD("nonzero", OWNER_NDARRAY, NULL, METH_VARARGS, method_nonzero),
-    [M_CUMSUM] = HK_METHOD("cumsum", OWNER_NDARRAY, accumulate_prepare, METH_VARARGS | METH_KEYWORDS, method_cumsum),
+    [M_NONZERO] = HK_METHOD_ALT("nonzero", OWNER_NDARRAY, NULL, METH_VARARGS, method_nonzero, METH_NOARGS,
+                                method_nonzero_noargs),
+    [M_CUMSUM] = HK_METHOD_ALT("cumsum", OWNER_NDARRAY, accumulate_prepare, METH_VARARGS | METH_KEYWORDS, method_cumsum,
+                               METH_FASTCALL | METH_KEYWORDS, method_cumsum_fast),
     [M_SEARCHSORTED] = HK_METHOD("searchsorted", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS,
                                  method_searchsorted),
     [M_ARGMAX] = HK_METHOD("argmax", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_argmax),
@@ -3600,11 +3697,13 @@ static hk_method methods[M_COUNT] = {
     [M_REDUCEAT] = HK_METHOD("reduceat", OWNER_UFUNC, accumulate_prepare, METH_FASTCALL | METH_KEYWORDS,
                              method_reduceat),
     [M_ANY] = HK_METHOD("any", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_any),
-    [M_ROUND] = HK_METHOD("round", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_round),
+    [M_ROUND] = HK_METHOD_ALT("round", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_round,
+                              METH_FASTCALL | METH_KEYWORDS, method_round_fast),
     [M_ARGSORT] = HK_METHOD("argsort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_argsort),
     [M_SORT] = HK_METHOD("sort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_sort),
     [M_TAKE] = HK_METHOD("take", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_take),
-    [M_PUT] = HK_METHOD("put", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_put),
+    [M_PUT] = HK_METHOD_ALT("put", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_put,
+                            METH_FASTCALL | METH_KEYWORDS, method_put_fast),
 };
 
 // The type object of `owner`, and its name for messages.
@@ -3631,23 +3730,36 @@ static int method_apply(int index) {
     // The table entry belongs to NumPy and outlives the descriptor object.
     PyMethodDef *definition = ((PyMethodDescrObject *)descriptor)->d_method;
     Py_DECREF(descriptor);
-    if (definition->ml_flags != method->flags) {
-        PyErr_Format(PyExc_TypeError, "%s.%s is called with convention %d, and the hook was written for %d",
-                     owner, method->name, definition->ml_flags, method->flags);
+    PyCFunction chosen = NULL;
+    if (definition->ml_flags == method->flags) {
+        chosen = method->wrapper;
+    } else if (method->alt_wrapper != NULL && definition->ml_flags == method->alt_flags) {
+        chosen = method->alt_wrapper;
+    } else {
+        if (method->alt_wrapper != NULL) {
+            PyErr_Format(PyExc_TypeError,
+                         "%s.%s is called with convention %d, and the hook was written for %d or %d", owner,
+                         method->name, definition->ml_flags, method->flags, method->alt_flags);
+        } else {
+            PyErr_Format(PyExc_TypeError, "%s.%s is called with convention %d, and the hook was written for %d", owner,
+                         method->name, definition->ml_flags, method->flags);
+        }
         return -1;
     }
     method->definition = definition;
+    method->installed = chosen;
     method->original = definition->ml_meth;
-    definition->ml_meth = method->wrapper;
+    definition->ml_meth = chosen;
     return 0;
 }
 
 // Put NumPy's function back. See hk_hook.remove.
 static int method_remove(int index) {
     PyMethodDef *definition = methods[index].definition;
-    if (definition == NULL || definition->ml_meth != methods[index].wrapper) return 0;
+    if (definition == NULL || definition->ml_meth != methods[index].installed) return 0;
     definition->ml_meth = methods[index].original;
     methods[index].definition = NULL;
+    methods[index].installed = NULL;
     return 1;
 }
 

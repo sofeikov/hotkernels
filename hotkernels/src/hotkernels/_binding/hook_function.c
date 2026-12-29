@@ -4074,11 +4074,40 @@ static bool quantile_lerp_f32_to_f64(float a, float b, double t, double *result)
 }
 
 // Set by prepare_quantile / prepare_percentile to match NumPy 2.3 vs 2.4+ scalar
-// q casting for float32 inputs.
+// q casting for float32 inputs, and NumPy <= 2.5 vs 2.6+ `_get_gamma`.
 static bool quantile_f32_casts_scalar_q = false;
 static bool percentile_f32_casts_weak_q = false;
+static bool quantile_gamma_uses_floor = false;
+
+// NumPy 2.6 changed `_get_gamma` from `virtual_indexes - previous_indexes`
+// (where `previous_indexes` is -1 at/past `n - 1` and integer 0 at -0.0) to
+// `virtual_indexes - np.floor(virtual_indexes)`. On `np.array([-0.0])` with
+// `q=0.0`, that flips the result of both `np.quantile` and `np.percentile`
+// from -0.0 (NumPy <= 2.5) to +0.0 (NumPy >= 2.6).
+static void probe_quantile_gamma_uses_floor(PyObject *object) {
+    quantile_gamma_uses_floor = false;
+    const npy_intp n = 1;
+    PyObject *arr = PyArray_SimpleNew(1, &n, NPY_DOUBLE);
+    PyObject *q = PyFloat_FromDouble(0.0);
+    if (arr != NULL && q != NULL) {
+        double *p = PyArray_DATA((PyArrayObject *)arr);
+        p[0] = -0.0;
+        PyObject *args[2] = {arr, q};
+        PyObject *res = PyObject_Vectorcall(object, args, 2, NULL);
+        if (res != NULL) {
+            if (Py_IS_TYPE(res, &PyDoubleArrType_Type)) {
+                quantile_gamma_uses_floor = !signbit(PyArrayScalar_VAL(res, Double));
+            }
+            Py_DECREF(res);
+        }
+    }
+    Py_XDECREF(q);
+    Py_XDECREF(arr);
+    PyErr_Clear();
+}
 
 static void prepare_quantile(PyObject *object) {
+    probe_quantile_gamma_uses_floor(object);
     quantile_f32_casts_scalar_q = false;
     const npy_intp n = 2;
     PyObject *arr = PyArray_SimpleNew(1, &n, NPY_FLOAT);
@@ -4101,6 +4130,7 @@ static void prepare_quantile(PyObject *object) {
 }
 
 static void prepare_percentile(PyObject *object) {
+    probe_quantile_gamma_uses_floor(object);
     percentile_f32_casts_weak_q = false;
     const npy_intp n = 49;
     PyObject *arr = PyArray_SimpleNew(1, &n, NPY_FLOAT);
@@ -4280,10 +4310,10 @@ static void quantile_points(const quantile_q *q, size_t n, quantile_point *point
         }
         const double virtual_index = last * q->values[i];
         // _get_indexes: at or past the last rank both neighbours are the
-        // last element, which NumPy indexes as -1; -1 is also what it
-        // subtracts for the weight. Otherwise the floor and the next, of
-        // which the floor, an intp, is what it subtracts: a virtual index of
-        // -0.0 gives a weight of -0.0 - 0.
+        // last element. For _get_gamma, NumPy <= 2.5 subtracts -1 there and
+        // intp floor otherwise (so -0.0 - 0 is -0.0); NumPy 2.6+ subtracts
+        // np.floor(virtual_index) directly (so both 0.0 - 0.0 and -0.0 - (-0.0)
+        // are +0.0).
         double previous;
         if (virtual_index >= last) {
             points[i].low = points[i].high = n - 1;
@@ -4293,7 +4323,8 @@ static void quantile_points(const quantile_q *q, size_t n, quantile_point *point
             points[i].high = points[i].low + 1;
             previous = (double)points[i].low;
         }
-        points[i].gamma = virtual_index - previous;
+        points[i].gamma = quantile_gamma_uses_floor ? virtual_index - floor(virtual_index)
+                                                    : virtual_index - previous;
     }
 }
 
@@ -4373,8 +4404,10 @@ static void quantile_points_f32(const quantile_q *q, size_t n, quantile_point *p
             points[i].high = points[i].low + 1;
             previous = (double)points[i].low;
         }
-        // NumPy's _get_gamma subtracts intp (promoting to float64) then casts back to float32.
-        points[i].gamma = (double)(float)((double)virtual_index - previous);
+        // NumPy <= 2.5 subtracts intp (promoting to float64) then casts back
+        // to float32; NumPy 2.6+ subtracts floorf(virtual_index) directly.
+        points[i].gamma = quantile_gamma_uses_floor ? (double)(virtual_index - floorf(virtual_index))
+                                                    : (double)(float)((double)virtual_index - previous);
     }
 }
 
