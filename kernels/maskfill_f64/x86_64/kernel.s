@@ -18,7 +18,7 @@
 #
 # So no path writes an element the mask does not select, and the caller need
 # not own x exclusively: another thread may write the unselected elements
-# meanwhile. (The ARM64 kernel rewrites them with their own bits.)
+# meanwhile.
 #
 # x is first brought to a 32-byte boundary, so that no masked store
 # straddles two cache lines, and in a long array each dense block prefetches

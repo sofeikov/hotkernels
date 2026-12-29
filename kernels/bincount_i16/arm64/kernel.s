@@ -6,11 +6,20 @@
 //
 // An element is in range when, read as an unsigned 16-bit number, it is
 // below min(bins, 32768): a negative element reads as 32768 or more, every
-// other one as less. Sixteen elements are tested at once with vector
-// compares; sixteen that are all in range are counted with no further
-// test, sixteen that are not go one at a time, each sign-extended and
-// compared with bins as an unsigned 64-bit number. No counter outside the
-// tables and counts is ever touched, whatever the data.
+// other one as less. The single table tests four at once in a general
+// register, the others sixteen with vector compares. Those that are all in
+// range are counted with no further test, those that are not go one at a
+// time, each sign-extended and compared with bins as an unsigned 64-bit
+// number. No counter outside the tables and counts is ever touched, whatever
+// the data.
+//
+// That holds while another thread writes x (issue 674), when an element read a
+// second time can be another number than the one tested. Into counts, the
+// value counted is the very one tested: both come from one load. In the
+// tables it is loaded again after the vector test, which is faster, and its
+// index is cut to INDEX_BITS bits. A changed element can then count in the
+// wrong place, but only inside the frame: the last table is followed by
+// INDEX_PAD bytes, which no sum takes in.
 //
 // One counter is loaded, incremented and stored per element, and an
 // element that repeats one shortly before it waits for that store. Paths,
@@ -32,8 +41,8 @@
 // data; the sample only picks the faster one.
 //
 // Stack: the pair path takes 32,768 + 256 bytes below the stack pointer,
-// the eight tables up to 32 KB (bins 1,024), the four up to 16 KB, each
-// table frame rounded up to whole pages. The stack pointer is lowered one
+// the eight tables up to 36 KB (bins 1,024), the four up to 20 KB, each
+// with INDEX_PAD and rounded up to whole pages. The stack pointer is lowered one
 // page at a time with a store into each page before the next (PROBE), so
 // that no frame steps over the guard page at the end of a thread's stack:
 // the judge's stack rule, docs/stack-probe-design.md.
@@ -42,6 +51,11 @@
 // further than this below the last stack address the kernel touched.
 .set STACK_PAGE_SHIFT, 12
 .set STACK_PAGE, 1 << STACK_PAGE_SHIFT
+
+// An index into a table keeps this many bits, enough for TABLES_MAX_BINS
+// counters, and so reaches at most INDEX_PAD bytes past the table's start.
+.set INDEX_BITS, 10
+.set INDEX_PAD, 4 << INDEX_BITS
 
 // Lower the stack pointer by \pages pages, one at a time, storing into each
 // page before the next is taken. \pages is at least 1, and is used up.
@@ -55,7 +69,7 @@ Lprobe\@:
 
 // The table paths are for at least this many counters (their sums work four
 // at a time) and at most this many: eight tables of 32-bit counters, 32 KB
-// of stack.
+// of stack and INDEX_PAD.
 .set TABLES_MIN_BINS, 4
 .set TABLES_MAX_BINS, 1024
 // It is taken from 2^TABLES_SHIFT elements per counter, where clearing and
@@ -104,10 +118,10 @@ Lprobe\@:
 // Count the four elements of the word in \w, each known to be below bins,
 // in the four tables sp, x4, x5 and x16, in that order.
 .macro TABLE4 w
-    and     x10, \w, #0xffff
-    ubfx    x11, \w, #16, #16
-    ubfx    x12, \w, #32, #16
-    lsr     x13, \w, #48
+    ubfx    x10, \w, #0, #INDEX_BITS
+    ubfx    x11, \w, #16, #INDEX_BITS
+    ubfx    x12, \w, #32, #INDEX_BITS
+    ubfx    x13, \w, #48, #INDEX_BITS
     ldr     w14, [sp, x10, lsl #2]
     add     w14, w14, #1
     str     w14, [sp, x10, lsl #2]
@@ -138,10 +152,10 @@ Lprobe\@:
 // Count the four elements of the word in \w, each known to be below bins,
 // in the tables at \b0 to \b3 (eight-table path).
 .macro TABLE8 w, b0, b1, b2, b3
-    and     x11, \w, #0xffff
-    ubfx    x12, \w, #16, #16
-    ubfx    x13, \w, #32, #16
-    lsr     x14, \w, #48
+    ubfx    x11, \w, #0, #INDEX_BITS
+    ubfx    x12, \w, #16, #INDEX_BITS
+    ubfx    x13, \w, #32, #INDEX_BITS
+    ubfx    x14, \w, #48, #INDEX_BITS
     ldr     w15, [\b0, x11, lsl #2]
     ldr     w3, [\b1, x12, lsl #2]
     add     w15, w15, #1
@@ -324,27 +338,39 @@ Lclearone:
 
 Lcount:
     cbnz    x15, Lpairs
-    // Sixteen elements per step, with one vector test of all sixteen against
-    // min(bins, 32768) as unsigned 16-bit numbers: a negative element is at
-    // least 32768, and every other element is below 32768. If all are
-    // inside, each is taken out of its word unsigned and counted with no
-    // test of its own; otherwise each is sign-extended and tested.
+    // Sixteen elements per step, in four words, tested together against
+    // min(bins, 32768) as unsigned 16-bit numbers. An element at or above
+    // 32768, which is every negative one, has its top bit set. For the others
+    // x4 holds 32768 - min(bins, 32768) in each element, and adding it sets the
+    // top bit of exactly those at or above bins; the sum of an element below
+    // 32768 never carries into the next. If no top bit is set in the words or
+    // the sums, each element is taken out of its word unsigned and counted with
+    // no test of its own; otherwise each is sign-extended and tested. The words
+    // tested are the words counted.
     subs    x2, x2, #16
     b.lo    Ltail16
-    mov     x4, #32768
-    cmp     x3, x4
-    csel    x4, x3, x4, lo
-    dup     v31.8h, w4
+    mov     x5, #32768
+    cmp     x3, x5
+    csel    x4, x3, x5, lo
+    sub     x4, x5, x4
+    mov     x5, #0x0001000100010001
+    mul     x4, x4, x5              // the same number in all four elements
 Lloop16:
-    ldp     q0, q1, [x0]
-    cmhs    v0.8h, v0.8h, v31.8h
-    cmhs    v1.8h, v1.8h, v31.8h
-    orr     v0.16b, v0.16b, v1.16b
-    umaxv   h0, v0.8h
-    fmov    w8, s0
-    cbnz    w8, Lslow1
     ldp     x6, x7, [x0]
     ldp     x8, x9, [x0, #16]
+    add     x10, x6, x4
+    add     x11, x7, x4
+    add     x12, x8, x4
+    add     x13, x9, x4
+    orr     x10, x10, x6
+    orr     x11, x11, x7
+    orr     x12, x12, x8
+    orr     x13, x13, x9
+    orr     x10, x10, x11
+    orr     x12, x12, x13
+    orr     x10, x10, x12
+    tst     x10, #0x8000800080008000
+    b.ne    Lslow1
     SINGLE4 x6
     SINGLE4 x7
     SINGLE4 x8
@@ -358,8 +384,6 @@ Ltail16:
     b.eq    Ldone
     b       Lone
 Lslow1:                             // one of the sixteen is outside
-    ldp     x6, x7, [x0]
-    ldp     x8, x9, [x0, #16]
     SINGLE4S x6
     SINGLE4S x7
     SINGLE4S x8
@@ -387,7 +411,8 @@ Ltables:
     add     x17, x3, #3
     and     x17, x17, #0xfffffffffffffffc
     lsl     x17, x17, #2            // bytes of one table, a multiple of 16
-    lsl     x9, x17, #2             // the four tables, in whole pages
+    lsl     x9, x17, #2             // the four tables and INDEX_PAD, in whole pages
+    add     x9, x9, #INDEX_PAD
     add     x9, x9, #(STACK_PAGE - 1)
     lsr     x9, x9, #STACK_PAGE_SHIFT
     PROBE   x9
@@ -408,7 +433,8 @@ Lcleartables:
     // Sixteen elements per step. One vector test says whether all sixteen
     // are below bins, read as unsigned 16-bit numbers, where a negative
     // element is at least 32768 and bins at most 1024; if they are, each is
-    // taken out of its word unsigned and counted with no test of its own.
+    // taken out of its word, cut to INDEX_BITS bits, and counted with no test
+    // of its own.
     dup     v31.8h, w3
     subs    x2, x2, #16             // at least sixteen elements: n >= 8 * bins
 Ltables16:
@@ -452,7 +478,8 @@ Lsum:
     add     x6, x6, #4
     cmp     x6, x3
     b.lo    Lsum
-    lsl     x9, x17, #2             // the frame: the four tables in whole pages
+    lsl     x9, x17, #2             // the frame, as it was made
+    add     x9, x9, #INDEX_PAD
     add     x9, x9, #(STACK_PAGE - 1)
     and     x9, x9, #-STACK_PAGE
     add     sp, sp, x9
@@ -477,9 +504,10 @@ Leight:
     and     x9, x9, #0xfffffffffffffffc
     lsl     x9, x9, #2              // bytes of one table, a multiple of 16
     lsl     x11, x9, #3             // bytes of the eight tables
-    add     x10, x11, #(STACK_PAGE - 1)
+    add     x10, x11, #INDEX_PAD
+    add     x10, x10, #(STACK_PAGE - 1)
     lsr     x10, x10, #STACK_PAGE_SHIFT
-    lsl     x12, x10, #STACK_PAGE_SHIFT // the frame: the tables in whole pages
+    lsl     x12, x10, #STACK_PAGE_SHIFT // the frame: the tables and INDEX_PAD in whole pages
     PROBE   x10
     add     x4, sp, x9              // tables 1 to 7
     add     x5, x4, x9
@@ -503,7 +531,8 @@ L8_cleartable:
     // Sixteen elements per step. One vector test says whether all sixteen
     // are below bins, read as unsigned 16-bit numbers, where a negative
     // element is at least 32768 and bins at most 1024; if they are, each is
-    // taken out of its word unsigned and counted with no test of its own.
+    // taken out of its word, cut to INDEX_BITS bits, and counted with no test
+    // of its own.
     dup     v31.8h, w3
     subs    x2, x2, #16             // at least sixteen elements: n >= 8 * bins
 L8_tables16:

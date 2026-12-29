@@ -72,7 +72,7 @@ Four kernels still ship as naive C on ARM64 while having AVX2 assembly on x86-64
 
 - `compress_u8` (`uint8`/`int8`/`bool`): NEON sparse path over 64-byte blocks (skip zero blocks with no data access, extract up to 6 or 12 indices with `rbit` + `clz`) plus a dense 8-byte `tbl` lookup path (256-entry 8-byte table in `__TEXT,__const`). Mask bytes are normalized with `umin #1` so any byte `1..255` counts as True.
 - `compress_i16` (`int16`/`uint16`): same sparse/dense layout for 2-byte elements (`ldrh`/`strh` sparse, 256-entry 16-byte `tbl` table for 8 elements per step dense). Mask bytes are normalized with `umin #1`.
-- `maskfill_f32` (`float32`/`int32`): adaptive port of `maskfill_f64/arm64/kernel.s` to 16-element (64-byte) blocks. `Lscan` skips all-zero 16-byte blocks; sparse halves (`<= 1` or `<= 2` set bits) store `s0` directly via `clz & ~7` shifted right by 1 (`lsr #1`); dense blocks blend with `cmtst`, four `tbl`s, and four `bsl`s. Because the dense path rewrites unselected elements with their own bits, the binding continues to hold the GIL on ARM64 for `maskfill_f32` (as it already does).
+- `maskfill_f32` (`float32`/`int32`): adaptive port of `maskfill_f64/arm64/kernel.s` to 16-element (64-byte) blocks. `Lscan` skips all-zero 16-byte blocks; sparse halves (`<= 1` or `<= 2` set bits) store `s0` directly via `clz & ~7` shifted right by 1 (`lsr #1`); dense blocks blended with `cmtst`, four `tbl`s, and four `bsl`s, which rewrote unselected elements with their own bits. Since [issue 674](https://github.com/sofeikov/hotkernels/issues/674) the kernel is written another way: it finds the selected positions first and stores to those alone, each once. The binding holds the GIL on ARM64 for `maskfill_f32` (as it already did).
 - `isin_i32` (`int32` membership in 8 test values): port of `isin_i64/arm64/kernel.s` to 16-element (64-byte) blocks. Uses base-0 or biased `min`-subtracted 16-bit saturating narrowing (`uqxtn`/`uqxtn2`) with 3- or 4-table nibble lookups (`tbl`), an 8-compare narrow loop for small `n`, and a `4s` compare loop when the test span exceeds `0xFFFE`.
 
 Each assembly file is kept only if `uv run judge check <kernel>` passes and `uv run judge compare <kernel> --against HEAD` reports `significantly faster` (and clears the principle-4 bar over naive C).
@@ -112,7 +112,7 @@ Add a zero-block fast path (`test eax, eax; jz .Lnext_block`) immediately after 
 |---|---:|---:|---:|---|
 | `compress_u8` | PASS (22,379 cases) | 4.02x [4.02 – 4.03] | 35.0x [34.63 – 35.45] | `half_selected` 3.22x / 54.1x; `few_selected` 5.03x / 22.7x |
 | `compress_i16` | PASS (22,379 cases) | 3.73x [3.69 – 3.77] | 33.4x [32.93 – 33.80] | `half_selected` 2.93x / 51.5x; `few_selected` 4.76x / 21.6x |
-| `maskfill_f32` | PASS (103,706 cases) | 6.38x [6.30 – 6.47] | 31.7x [31.53 – 31.79] | `half_selected` 13.0x (37.6x at 1M) / 61.0x; `few_selected` 3.13x / 16.4x |
+| `maskfill_f32`, before [issue 674](https://github.com/sofeikov/hotkernels/issues/674) | PASS (103,706 cases) | 6.38x [6.30 – 6.47] | 31.7x [31.53 – 31.79] | `half_selected` 13.0x (37.6x at 1M) / 61.0x; `few_selected` 3.13x / 16.4x. The kernel that replaced it is in [kernel-findings.md](kernel-findings.md) |
 | `isin_i32` | PASS (22,125 cases) | 1.85x [1.84 – 1.87] | 53.3x [51.32 – 55.28] | `mostly_misses` 3.50x / 188x; `wide_values` 0.98x / 15.1x |
 
 ### `np.take_along_axis` and `x[mask] = array_v` (Apple M1 Pro, NumPy 2.5.5)

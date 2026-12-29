@@ -92,7 +92,7 @@ What holds it:
 
 - **One masked store per eight elements, about 1.2 cycles each in the first-level cache,** 0.028 ns per element from 1,024 to 4,096 whatever the mask. The naive C is the same loop by the compiler, so the margin over it is small: 1.06x overall, all of it from the 32-byte alignment of attempt 3 (1.3x to 1.4x at 16,384 and 262,144), with 0.83x to 0.87x at 64 and 256 where the alignment's extra store is not paid back.
 - **Ships as assembly** because it is significantly faster than the naive C on the judge, and because the naive C reaches this speed only when built with `-march=native`; a package built for x86-64 at large is not.
-- **It never writes an element the mask does not select**, unlike `maskfill_f64` on either architecture.
+- **It never writes an element the mask does not select.**
 
 The candidates the design lists for `maskfill_f64` (`docs/x86-64-design.md`), as they came out here:
 

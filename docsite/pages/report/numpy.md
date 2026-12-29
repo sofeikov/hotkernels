@@ -157,7 +157,7 @@ The survey ended with a ranked list. Every candidate on it was tried; none was d
 | 5 | `np.interp` | The same search, then the arithmetic two points at a time |
 | 6 | `np.cumsum` | A prefix sum that does not wait on the previous element |
 | 7 | `np.histogram` | Bin numbers computed in vectors |
-| 8 | Masked assignment, `x[mask] = v` | Load, blend and store whole vectors |
+| 8 | Masked assignment, `x[mask] = v` | Find the selected positions first, then store to those alone |
 | 9 | `np.bincount` | Several count tables, so neighbours do not wait on each other |
 | 10 | `np.isin` with a small test set | All test values held in registers |
 | C | `clip`, `astype`, `sum` of bytes, `count_nonzero` | None expected: ship the compiler's output |
