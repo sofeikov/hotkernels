@@ -480,13 +480,15 @@ static vectorcallfunc *call_pointer(PyObject *object) {
 static int bottleneck_apply(int index) {
     PyObject *name = PyUnicode_FromString(BOTTLENECK_REDUCE);
     if (name == NULL) return -1;
-    // A module in sys.modules, or NULL: this never imports one.
-    PyObject *module = PyImport_GetModule(name);
+    // A plain sys.modules lookup avoids acquiring Python's per-module import
+    // lock while hotkernels' installation lock is held, and never imports.
+    PyObject *module = PyDict_GetItemWithError(PyImport_GetModuleDict(), name);
     Py_DECREF(name);
     if (module == NULL) {
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "bottleneck is not imported");
         return -1;
     }
+    Py_INCREF(module);
     PyObject *object = PyObject_GetAttrString(module, functions[index].attribute);
     Py_DECREF(module);
     if (object == NULL) return -1;

@@ -74,7 +74,7 @@ enum { UNARY_IN, UNARY_OUT, UNARY_OPERANDS };
 // One hooked loop.
 typedef struct {
     // Module that defines the ufunc, or NULL for numpy._core.umath. Non-NULL
-    // modules are looked up with PyImport_GetModule and never imported.
+    // modules are looked up directly in sys.modules and never imported.
     const char *module;
     // Name of the ufunc in `module` (or numpy._core.umath when module is NULL).
     const char *ufunc;
@@ -1639,19 +1639,22 @@ static hk_loop loops[LOOP_COUNT] = {
 };
 
 // Return the ufunc object for `loop` as a new reference, or NULL with an
-// exception set. Modules named by `loop->module` are looked up with
-// PyImport_GetModule (never imported) and type-checked as NumPy ufuncs.
+// exception set. Modules named by `loop->module` are looked up directly in
+// sys.modules (never imported, and without acquiring Python's per-module
+// import lock while hotkernels' installation lock is held) and type-checked
+// as NumPy ufuncs.
 static PyObject *get_ufunc(const hk_loop *loop) {
     if (loop->module != NULL) {
         PyObject *name = PyUnicode_FromString(loop->module);
         if (name == NULL) return NULL;
-        PyObject *mod = PyImport_GetModule(name);
+        PyObject *mod = PyDict_GetItemWithError(PyImport_GetModuleDict(), name);
         Py_DECREF(name);
         if (mod == NULL) {
             if (!PyErr_Occurred())
                 PyErr_Format(PyExc_RuntimeError, "%s is not imported", loop->module);
             return NULL;
         }
+        Py_INCREF(mod);
         PyObject *ufunc = PyObject_GetAttrString(mod, loop->ufunc);
         Py_DECREF(mod);
         if (ufunc == NULL) return NULL;

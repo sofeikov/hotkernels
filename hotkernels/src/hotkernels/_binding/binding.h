@@ -1339,8 +1339,17 @@ PyObject *hk_try_fft_ifft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
 PyObject *hk_try_fft_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
 PyObject *hk_try_fft_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
 void hk_fft_clear_caches(void);
-void hk_prepare_fft_ifft2(PyObject *object);
-void hk_prepare_fft_irfft2(PyObject *object);
+// True when the active Python exception is a normal hook/probe decline rather
+// than a signal or unexpected interrupt (such as KeyboardInterrupt, TimeoutError,
+// or a custom time-limit exception).
+static inline bool hk_is_decline_error(void) {
+    return PyErr_ExceptionMatches(PyExc_TypeError) || PyErr_ExceptionMatches(PyExc_ValueError) ||
+           PyErr_ExceptionMatches(PyExc_RuntimeError) || PyErr_ExceptionMatches(PyExc_AttributeError) ||
+           PyErr_ExceptionMatches(PyExc_NotImplementedError);
+}
+
+int hk_prepare_fft_ifft2(PyObject *object);
+int hk_prepare_fft_irfft2(PyObject *object);
 
 // The hooks of each kind, each array ended by an entry with a NULL name.
 extern hk_hook hk_slot_hooks[];

@@ -282,6 +282,28 @@ static PyObject *binding_forget(PyObject *module, PyObject *const *args, Py_ssiz
     return NULL;
 }
 
+// forget_passed(operation, calls): take `calls` off an operation's passed-on
+// counter, which then stays at zero or above. For the self-test of a hook
+// applied after install() has reset the counters, so that its probe's calls
+// left to NumPy are not reported as the program's.
+static PyObject *binding_forget_passed(PyObject *module, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "forget_passed() takes an operation name and a count");
+        return NULL;
+    }
+    const unsigned long long calls = PyLong_AsUnsignedLongLong(args[1]);
+    if (PyErr_Occurred()) return NULL;
+    for (int i = 0; i < HK_OPERATION_COUNT; i++) {
+        if (PyUnicode_CompareWithASCIIString(args[0], hk_operation_names[i]) == 0) {
+            const uint64_t now = atomic_load_explicit(&hk_passed[i], memory_order_relaxed);
+            atomic_store_explicit(&hk_passed[i], now > calls ? now - calls : 0, memory_order_relaxed);
+            Py_RETURN_NONE;
+        }
+    }
+    PyErr_SetObject(PyExc_KeyError, args[0]);
+    return NULL;
+}
+
 // set_inexact(flag): allow or forbid kernels that are not bit-identical to NumPy.
 static PyObject *binding_set_inexact(PyObject *module, PyObject *flag) {
     const int truth = PyObject_IsTrue(flag);
@@ -379,6 +401,8 @@ static PyMethodDef binding_methods[] = {
     {"counters", binding_counters, METH_NOARGS, "Return (calls taken per kernel, calls passed on per operation)."},
     {"reset_counters", binding_reset_counters, METH_NOARGS, "Set every counter to zero."},
     {"forget", (PyCFunction)(void (*)(void))binding_forget, METH_FASTCALL, "Take calls off a kernel's counter."},
+    {"forget_passed", (PyCFunction)(void (*)(void))binding_forget_passed, METH_FASTCALL,
+     "Take calls off an operation's passed-on counter."},
     {"set_inexact", binding_set_inexact, METH_O, "Allow or forbid kernels that are not bit-identical to NumPy."},
     {"set_threads", binding_set_threads, METH_O, "Configure worker threads for eager multi-core execution."},
     {"get_threads", binding_get_threads, METH_NOARGS, "Return the configured eager worker thread count."},

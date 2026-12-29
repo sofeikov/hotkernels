@@ -29,13 +29,13 @@ import importlib.metadata
 import logging
 import sys
 import threading
-from dataclasses import dataclass, field
+import weakref
 from typing import Iterator
 
 import numpy as np
 
 from . import replay
-from . import report as _report
+from ._runtime import RUNTIME as _runtime, _Config, _EnabledScope, _State
 from ._threads import DEFAULT_THREADS, resolve_threads as _resolve_threads
 from .environment import BINDING_MODULE, unsupported_reason
 from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, SCIPY_HOOKS, SCIPY_SPECIAL_MODULE, Hook, Probe, describe
@@ -49,8 +49,12 @@ from .lazy import (
     lazy_report,
     record_graphs,
 )
-from .report import Report
 from .usage import Profile, Usage
+
+# Import the submodule via importlib so `importlib.reload(hotkernels)` does not
+# pick up the `report()` function that shadows the submodule attribute.
+_report = importlib.import_module(f"{__name__}.report")
+Report = _report.Report
 
 __all__ = [
     "install", "uninstall", "enabled", "report", "profile", "replay",
@@ -70,35 +74,17 @@ except importlib.metadata.PackageNotFoundError:
 log = logging.getLogger(__name__)
 
 
-@dataclass
-class _State:
-    """What install() has done in this process."""
+# Exceptions treated as a hook failing to apply (never swallowing signals such
+# as KeyboardInterrupt, SystemExit, or custom time-limit exceptions).
+_HOOK_APPLY_ERRORS = (AttributeError, ImportError, KeyError, RuntimeError, TypeError, ValueError)
+# Exceptions treated as a single probe failing (never swallowing signals or
+# custom time-limit exceptions).
+_PROBE_ERRORS = (ArithmeticError, AttributeError, LookupError, RuntimeError, TypeError, ValueError)
 
-    # Whether install() is in effect.
-    installed: bool = False
-    # Whether kernels that are not bit-identical to NumPy were asked for.
-    inexact: bool = False
-    # Whether the hooks in bottleneck were asked for.
-    bottleneck: bool = True
-    # Whether PEP 523 replay was asked for.
-    replay: bool = False
-    # Whether install() itself enabled replay (so uninstall() disables it).
-    replay_owned: bool = False
-    # Previous `_fused` thread count to restore when replay-owned threads are released.
-    replay_prev_fused_threads: int | None = None
-    # Active worker thread count configured on `_binding`.
-    threads: int = DEFAULT_THREADS
-    # Why replay could not be enabled when requested; None otherwise.
-    replay_unsupported: str | None = None
-    # Why install() did nothing, when it did nothing.
-    unsupported: str | None = None
-    # One line per hook that could not be installed or removed cleanly.
-    problems: list[str] = field(default_factory=list)
-
-
-# The one installation state of the process, and the lock that guards it.
-_state = _State()
-_lock = threading.RLock()
+# Persistent installation state shared across reloads. Never rebind `_state`;
+# mutate it in place so callers holding a reference see updates. Always read
+# `_runtime.lock` dynamically so forked children use the reset lock.
+_state: _State = _runtime.state
 
 
 def _load_binding():
@@ -135,7 +121,7 @@ def _answer(probe: Probe) -> object | None:
     try:
         value = probe.call()
         return value if (probe.ulp is not None or probe.rel_l2 is not None) else describe(value)
-    except Exception:  # A probe that raises has failed, whatever it raised.
+    except _PROBE_ERRORS:  # A probe that raises has failed; signals and time limits propagate.
         log.debug("probe for %s raised", probe.kernel, exc_info=True)
         return None
 
@@ -169,11 +155,12 @@ def _arrays_within_rel_l2(got: object, expected: object, rel_l2: float) -> bool:
             e = np.ascontiguousarray(expected).ravel()
         if not (np.all(np.isfinite(g)) and np.all(np.isfinite(e))):
             return False
-        max_e = float(np.max(np.abs(e))) if e.size else 0.0
-        if max_e == 0.0:
-            return bool(np.all(g == 0.0))
-        err = float(np.linalg.norm((g - e) / max_e))
-        ref = float(np.linalg.norm(e / max_e))
+        with np.errstate(all="ignore"):
+            max_e = float(np.max(np.abs(e))) if e.size else 0.0
+            if max_e == 0.0:
+                return bool(np.all(g == 0.0))
+            err = float(np.linalg.norm((g - e) / max_e))
+            ref = float(np.linalg.norm(e / max_e))
         return err <= rel_l2 * ref
     return describe(got) == describe(expected)
 
@@ -202,7 +189,7 @@ def _arrays_within_ulp(got: object, expected: object, ulp: int) -> bool:
         raw_g = np.ascontiguousarray(got).view(f"u{got.dtype.itemsize}")
         raw_e = np.ascontiguousarray(expected).view(f"u{expected.dtype.itemsize}")
         exact_special = (raw_g == raw_e) | (np.isnan(got) & np.isnan(expected))
-        with np.errstate(invalid="ignore", over="ignore"):
+        with np.errstate(all="ignore"):
             mag = np.maximum(np.abs(got), np.abs(expected))
             close = np.abs(got - expected) <= ulp * np.spacing(mag)
         return bool(np.where(special | zero, exact_special, close).all())
@@ -220,7 +207,8 @@ def _expected(hook: Hook, inexact: bool) -> tuple[object | None, ...]:
         One answer per probe that install() runs, in order; None for one
         that raised.
     """
-    return tuple(_answer(probe) for probe in _active_probes(hook, inexact))
+    with np.errstate(all="ignore"):
+        return tuple(_answer(probe) for probe in _active_probes(hook, inexact))
 
 
 def _probe_passes(binding, probe: Probe, expected: object | None) -> bool:
@@ -272,21 +260,104 @@ def _apply(binding, hook: Hook, inexact: bool, expected: tuple[object | None, ..
     if not probes:
         return None
     try:
-        binding.apply(hook.name)
-    except Exception as error:  # Any failure here means NumPy is not shaped as expected.
+        with np.errstate(all="ignore"):
+            binding.apply(hook.name)
+    except _HOOK_APPLY_ERRORS as error:  # Any failure here means NumPy is not shaped as expected.
         return f"{hook.name}: could not be applied ({error})"
-    for probe, answer in zip(probes, expected):
-        if not _probe_passes(binding, probe, answer):
-            binding.remove(hook.name)
-            return f"{hook.name}: removed again, its self-test for {probe.kernel} failed"
+    with np.errstate(all="ignore"):
+        for probe, answer in zip(probes, expected):
+            if not _probe_passes(binding, probe, answer):
+                binding.remove(hook.name)
+                return f"{hook.name}: removed again, its self-test for {probe.kernel} failed"
+    return None
+
+
+# Default probe helpers, compared by identity so tests that monkeypatch them
+# bypass the process-wide verified-hook cache.
+_DEFAULT_ANSWER = _answer
+_DEFAULT_EXPECTED = _expected
+_DEFAULT_PROBE_PASSES = _probe_passes
+_DEFAULT_APPLY = _apply
+_DEFAULT_WITHIN_ULP = _arrays_within_ulp
+_DEFAULT_WITHIN_REL_L2 = _arrays_within_rel_l2
+
+
+def _probes_unpatched() -> bool:
+    """Return True when none of the probe helper functions have been monkeypatched."""
+    return (_answer is _DEFAULT_ANSWER and _expected is _DEFAULT_EXPECTED
+            and _probe_passes is _DEFAULT_PROBE_PASSES and _apply is _DEFAULT_APPLY
+            and _arrays_within_ulp is _DEFAULT_WITHIN_ULP
+            and _arrays_within_rel_l2 is _DEFAULT_WITHIN_REL_L2)
+
+
+def _is_hook_verified(hook: Hook, probes: tuple[Probe, ...]) -> bool:
+    """Return True when `hook` has already passed `probes` in this process.
+
+    For deferred hooks targeting an optional module (`bottleneck.reduce`,
+    `scipy.special`), the cached weak reference must still match the live
+    module object in `sys.modules`.
+
+    Args:
+        hook: The hook being checked.
+        probes: Active probes for the requested `inexact` mode.
+
+    Returns:
+        True if the hook's self-test can be skipped on re-apply.
+    """
+    key = (hook.name, probes)
+    if key not in _runtime.verified:
+        return False
+    if hook.module is None:
+        return True
+    ref = _runtime.verified[key]
+    mod = sys.modules.get(hook.module)
+    return mod is not None and ref is not None and ref() is mod
+
+
+def _mark_hook_verified(hook: Hook, probes: tuple[Probe, ...]) -> None:
+    """Record that `hook` passed `probes` in this process.
+
+    Args:
+        hook: The hook that passed its probes.
+        probes: Active probes for the requested `inexact` mode.
+    """
+    key = (hook.name, probes)
+    if hook.module is None:
+        _runtime.verified[key] = None
+        return
+    mod = sys.modules.get(hook.module)
+    if mod is not None:
+        try:
+            _runtime.verified[key] = weakref.ref(mod)
+        except TypeError:
+            pass
+
+
+def _apply_cached(binding, hook: Hook) -> str | None:
+    """Apply a hook whose self-test already passed in this process.
+
+    Args:
+        binding: The extension module.
+        hook: The hook to apply.
+
+    Returns:
+        None when the hook is in place, or a line saying why it could not be applied.
+    """
+    try:
+        with np.errstate(all="ignore"):
+            binding.apply(hook.name)
+    except _HOOK_APPLY_ERRORS as error:
+        return f"{hook.name}: could not be applied ({error})"
     return None
 
 
 def _apply_all(binding, hooks: list[Hook], inexact: bool) -> list[str]:
-    """Apply hooks in order, each proved by its probes against the answers given before any of them was applied.
+    """Apply hooks in order, proving each unverified hook against NumPy before any of `hooks` was applied.
 
     The probes all run first, with none of `hooks` applied, so each hook is
     compared with NumPy as it was, not with NumPy and the hooks before it.
+    Hooks already verified in this process are re-applied without re-running
+    their probes unless the probe helpers have been monkeypatched.
 
     Args:
         binding: The extension module.
@@ -296,9 +367,30 @@ def _apply_all(binding, hooks: list[Hook], inexact: bool) -> list[str]:
     Returns:
         One line per hook that is not in place.
     """
-    expected = [_expected(hook, inexact) for hook in hooks]
-    problems = (_apply(binding, hook, inexact, answers) for hook, answers in zip(hooks, expected))
-    return [problem for problem in problems if problem]
+    can_cache = _probes_unpatched()
+    expected_by_name: dict[str, tuple[object | None, ...]] = {}
+    probes_by_name: dict[str, tuple[Probe, ...]] = {}
+    for hook in hooks:
+        probes = _active_probes(hook, inexact)
+        probes_by_name[hook.name] = probes
+        if not probes:
+            continue
+        if not (can_cache and _is_hook_verified(hook, probes)):
+            expected_by_name[hook.name] = _expected(hook, inexact)
+    problems: list[str] = []
+    for hook in hooks:
+        probes = probes_by_name[hook.name]
+        if not probes:
+            continue
+        if hook.name not in expected_by_name:
+            problem = _apply_cached(binding, hook)
+        else:
+            problem = _apply(binding, hook, inexact, expected_by_name[hook.name])
+            if problem is None and can_cache:
+                _mark_hook_verified(hook, probes)
+        if problem:
+            problems.append(problem)
+    return problems
 
 
 class _DeferredModuleLoader(importlib.abc.Loader):
@@ -331,8 +423,14 @@ class _DeferredModuleLoader(importlib.abc.Loader):
         Args:
             module: The module, already in sys.modules.
         """
-        self.loader.exec_module(module)
-        _deferred_module_imported(self.fullname)
+        _begin_deferred_load(self.fullname)
+        try:
+            self.loader.exec_module(module)
+        except BaseException:
+            _finish_deferred_load(self.fullname)
+            raise
+        callback = _runtime.on_deferred_import or _deferred_module_imported
+        callback(self.fullname)
 
     def __getattr__(self, name: str):
         """Answer anything else as the module's own loader does."""
@@ -380,8 +478,43 @@ class _DeferredModuleFinder(importlib.abc.MetaPathFinder):
         return None
 
 
-# The finder that waits for optional modules, while it is in sys.meta_path.
-_finder: _DeferredModuleFinder | None = None
+def _begin_deferred_load(fullname: str) -> None:
+    """Mark `fullname` as currently executing inside its deferred loader.
+
+    Args:
+        fullname: Dotted module name starting execution.
+    """
+    with _runtime.loading_lock:
+        _runtime.loading_counts[fullname] = _runtime.loading_counts.get(fullname, 0) + 1
+
+
+def _finish_deferred_load(fullname: str) -> None:
+    """Mark one active execution of `fullname` as finished.
+
+    Args:
+        fullname: Dotted module name leaving execution.
+    """
+    with _runtime.loading_lock:
+        remaining = _runtime.loading_counts.get(fullname, 0) - 1
+        if remaining > 0:
+            _runtime.loading_counts[fullname] = remaining
+        else:
+            _runtime.loading_counts.pop(fullname, None)
+
+
+def _module_ready(fullname: str) -> bool:
+    """Return True when `fullname` is in `sys.modules` and not mid-load.
+
+    Args:
+        fullname: Dotted module name to check.
+
+    Returns:
+        False if the module is absent or currently inside `_DeferredModuleLoader.exec_module`.
+    """
+    if fullname not in sys.modules:
+        return False
+    with _runtime.loading_lock:
+        return _runtime.loading_counts.get(fullname, 0) == 0
 
 
 def _add_finder(targets: set[str]) -> None:
@@ -390,24 +523,22 @@ def _add_finder(targets: set[str]) -> None:
     Args:
         targets: Dotted module names to watch.
     """
-    global _finder
     if not targets:
         _drop_finder()
         return
-    if _finder is None:
-        _finder = _DeferredModuleFinder(targets)
-        sys.meta_path.insert(0, _finder)
+    if _runtime.finder is None:
+        _runtime.finder = _DeferredModuleFinder(targets)
+        sys.meta_path.insert(0, _runtime.finder)
     else:
-        _finder.targets = set(targets)
+        _runtime.finder.targets = set(targets)
 
 
 def _drop_finder() -> None:
     """Take the finder out of sys.meta_path, if it is there."""
-    global _finder
-    if _finder is not None:
+    if _runtime.finder is not None:
         with contextlib.suppress(ValueError):
-            sys.meta_path.remove(_finder)
-        _finder = None
+            sys.meta_path.remove(_runtime.finder)
+        _runtime.finder = None
 
 
 def _apply_bottleneck(binding) -> list[str]:
@@ -440,31 +571,37 @@ def _apply_scipy(binding) -> list[str]:
     return _apply_all(binding, [hook for hook in HOOKS if hook.name in SCIPY_HOOKS], True)
 
 
-def _forget_probe_calls(binding, before: dict[str, int]) -> None:
-    """Subtract calls recorded by deferred probes from the binding counters.
+def _forget_probe_calls(binding, before_taken: dict[str, int], before_passed: dict[str, int]) -> None:
+    """Subtract calls recorded by deferred probes from both taken and passed counters.
 
     Args:
         binding: The extension module.
-        before: Counter snapshot captured before running the deferred probes.
+        before_taken: Kernel call counter snapshot before running deferred probes.
+        before_passed: Passed-on operation counter snapshot before running deferred probes.
     """
-    after = binding.counters()[0]
-    for kernel, calls in after.items():
-        if calls > before[kernel]:
-            binding.forget(kernel, calls - before[kernel])
+    after_taken, after_passed = binding.counters()
+    for kernel, calls in after_taken.items():
+        if calls > before_taken[kernel]:
+            binding.forget(kernel, calls - before_taken[kernel])
+    for op, calls in after_passed.items():
+        if calls > before_passed[op]:
+            binding.forget_passed(op, calls - before_passed[op])
 
 
 def _deferred_module_imported(fullname: str) -> None:
     """Apply deferred hooks when a watched module is imported after `install()`.
 
-    Never raises: an import must not fail because of hotkernels.
+    Never raises for hook-application errors: an import must not fail because
+    of hotkernels.
 
     Args:
         fullname: The dotted module name that just finished loading.
     """
-    with _lock:
-        if _finder is not None:
-            _finder.targets.discard(fullname)
-            if not _finder.targets:
+    with _runtime.lock:
+        _finish_deferred_load(fullname)
+        if _runtime.finder is not None:
+            _runtime.finder.targets.discard(fullname)
+            if not _runtime.finder.targets:
                 _drop_finder()
         if not _state.installed:
             return
@@ -472,21 +609,31 @@ def _deferred_module_imported(fullname: str) -> None:
             return
         if fullname == SCIPY_SPECIAL_MODULE and not _state.inexact:
             return
+        binding = None
+        before_taken: dict[str, int] = {}
+        before_passed: dict[str, int] = {}
         try:
             binding = _load_binding()
-            before = binding.counters()[0]
+            before_taken, before_passed = binding.counters()
             if fullname == BOTTLENECK_MODULE:
-                problems = _apply_bottleneck(binding)
+                hooks = [hook for hook in HOOKS if hook.name in BOTTLENECK_HOOKS and not binding.applied(hook.name)]
+                problems = _apply_all(binding, hooks, False)
             elif fullname == SCIPY_SPECIAL_MODULE:
-                problems = _apply_scipy(binding)
+                hooks = [hook for hook in HOOKS if hook.name in SCIPY_HOOKS and not binding.applied(hook.name)]
+                problems = _apply_all(binding, hooks, True)
             else:
                 problems = []
-            _forget_probe_calls(binding, before)
-        except Exception as error:  # Never let the user's import fail.
+        except _HOOK_APPLY_ERRORS as error:  # Never let the user's import fail.
             problems = [f"{fullname} hooks: could not be applied ({error})"]
+        finally:
+            if binding is not None and before_taken:
+                _forget_probe_calls(binding, before_taken, before_passed)
         _state.problems.extend(problems)
         for problem in problems:
             log.warning("hotkernels: %s", problem)
+
+
+_runtime.on_deferred_import = _deferred_module_imported
 
 
 def _remove_all(binding) -> list[str]:
@@ -546,7 +693,7 @@ def set_threads(threads: int) -> int:
         extension is not installed or unavailable.
     """
     resolved = _resolve_threads(threads)
-    with _lock:
+    with _runtime.lock:
         if unsupported_reason():
             return DEFAULT_THREADS
         binding = _load_binding()
@@ -555,6 +702,8 @@ def set_threads(threads: int) -> int:
             _state.threads = active
             if _state.replay_owned:
                 _set_fused_threads(active)
+            if not _runtime.scopes and _runtime.base is not None:
+                _runtime.base = _Config(_runtime.base.inexact, _runtime.base.bottleneck, _runtime.base.replay, active)
         return active
 
 
@@ -565,11 +714,143 @@ def get_threads() -> int:
         The thread count configured in `_binding`, or `1` when the extension
         is unavailable.
     """
-    with _lock:
+    with _runtime.lock:
         if unsupported_reason():
             return DEFAULT_THREADS
         binding = _load_binding()
         return int(binding.get_threads())
+
+
+def _apply_install(inexact: bool, bottleneck: bool, replay: bool, resolved_threads: int) -> None:
+    """Apply installation state for the requested configuration (caller holds `_runtime.lock`).
+
+    Rolls back all hooks, finder entries, flags, and owned replay state if an
+    unexpected exception (such as `KeyboardInterrupt` or a time limit) escapes
+    before installation finishes.
+
+    Args:
+        inexact: Whether kernels that are not bit-identical to NumPy are requested.
+        bottleneck: Whether bottleneck hooks are requested.
+        replay: Whether PEP 523 replay is requested.
+        resolved_threads: Resolved positive worker thread count.
+    """
+    replay_mod = globals()["replay"]
+    if (_state.installed and _state.inexact == inexact and _state.bottleneck == bottleneck
+            and _state.replay == replay):
+        if _state.threads != resolved_threads:
+            binding = _load_binding()
+            active = int(binding.set_threads(resolved_threads))
+            _state.threads = active
+            if _state.replay_owned:
+                _set_fused_threads(active)
+        return
+    reason = unsupported_reason()
+    if reason:
+        replay_reason = replay_mod.unsupported_reason() if replay else None
+        _state.reset(replay=replay, replay_unsupported=replay_reason, unsupported=reason)
+        log.info("hotkernels is not installed: %s", reason)
+        return
+    binding = _load_binding()
+    replay_owned = _state.replay_owned
+    replay_prev_fused_threads = _state.replay_prev_fused_threads
+    prev_inexact = _state.inexact
+    replay_reason = None
+    try:
+        _remove_all(binding)
+        _drop_finder()
+        binding.set_inexact(inexact)
+        active_threads = int(binding.set_threads(resolved_threads))
+        problems = _apply_all(binding, [hook for hook in HOOKS if hook.module is None], inexact)
+        waiting_targets: set[str] = set()
+        if bottleneck and _module_ready(BOTTLENECK_MODULE):
+            problems += _apply_bottleneck(binding)
+        elif bottleneck:
+            waiting_targets.add(BOTTLENECK_MODULE)
+        if inexact and _module_ready(SCIPY_SPECIAL_MODULE):
+            problems += _apply_scipy(binding)
+        elif inexact:
+            waiting_targets.add(SCIPY_SPECIAL_MODULE)
+        if waiting_targets:
+            _add_finder(waiting_targets)
+        if replay:
+            if replay_mod.supported():
+                if not replay_mod.is_enabled():
+                    replay_prev_fused_threads = _get_fused_threads()
+                    replay_mod.enable()
+                    replay_owned = True
+                if replay_owned:
+                    _set_fused_threads(active_threads)
+            else:
+                replay_reason = replay_mod.unsupported_reason()
+        elif replay_owned:
+            replay_mod.disable()
+            if replay_prev_fused_threads is not None:
+                _set_fused_threads(replay_prev_fused_threads)
+            replay_owned = False
+            replay_prev_fused_threads = None
+        _set_fused_inexact(inexact)
+        if prev_inexact != inexact and (replay_owned or replay_mod.is_enabled()):
+            replay_mod.clear()
+        binding.reset_counters()
+        _state.set_installed(
+            inexact=inexact,
+            bottleneck=bottleneck,
+            replay=replay,
+            replay_owned=replay_owned,
+            replay_prev_fused_threads=replay_prev_fused_threads,
+            threads=active_threads,
+            replay_unsupported=replay_reason,
+            problems=problems,
+        )
+    except BaseException:
+        _drop_finder()
+        _remove_all(binding)
+        binding.set_inexact(False)
+        _set_fused_inexact(False)
+        binding.set_threads(DEFAULT_THREADS)
+        if replay_owned:
+            replay_mod.disable()
+            if replay_prev_fused_threads is not None:
+                _set_fused_threads(replay_prev_fused_threads)
+        _state.reset()
+        raise
+    for problem in problems:
+        log.warning("hotkernels: %s", problem)
+    log.info("hotkernels installed: %d of %d hooks", len(HOOKS) - len(problems), len(HOOKS))
+
+
+def _apply_uninstall() -> None:
+    """Remove all applied hooks and reset state to uninstalled (caller holds `_runtime.lock`)."""
+    replay_mod = globals()["replay"]
+    binding = sys.modules.get(BINDING_MODULE)
+    if not _state.installed and (binding is None or not any(binding.applied(hook.name) for hook in HOOKS)):
+        return
+    if binding is None:
+        binding = _load_binding()
+    _drop_finder()
+    problems = _remove_all(binding)
+    binding.set_inexact(False)
+    _set_fused_inexact(False)
+    binding.set_threads(DEFAULT_THREADS)
+    if _state.inexact and (_state.replay_owned or replay_mod.is_enabled()):
+        replay_mod.clear()
+    if _state.replay_owned:
+        replay_mod.disable()
+        if _state.replay_prev_fused_threads is not None:
+            _set_fused_threads(_state.replay_prev_fused_threads)
+    _state.reset(problems=problems)
+    for problem in problems:
+        log.warning("hotkernels: %s", problem)
+    log.info("hotkernels uninstalled")
+
+
+def _reconcile() -> None:
+    """Apply the configuration implied by active `enabled()` scopes or `base` (caller holds `_runtime.lock`)."""
+    target = _runtime.scopes[-1].config if _runtime.scopes else _runtime.base
+    if target is None:
+        _apply_uninstall()
+    else:
+        _apply_install(target.inexact, target.bottleneck, target.replay, target.threads)
 
 
 def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False,
@@ -621,72 +902,13 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
             BLAS/OpenMP env vars). None consults `HOTKERNELS_THREADS` and
             otherwise defaults to `1`.
     """
-    global _state
     resolved_threads = _resolve_threads(threads)
-    replay_mod = globals()["replay"]
-    with _lock:
-        if (_state.installed and _state.inexact == inexact and _state.bottleneck == bottleneck
-                and _state.replay == replay):
-            if _state.threads != resolved_threads:
-                binding = _load_binding()
-                active = int(binding.set_threads(resolved_threads))
-                _state.threads = active
-                if _state.replay_owned:
-                    _set_fused_threads(active)
-            return
-        reason = unsupported_reason()
-        if reason:
-            replay_reason = replay_mod.unsupported_reason() if replay else None
-            _state = _State(replay=replay, replay_unsupported=replay_reason, unsupported=reason)
-            log.info("hotkernels is not installed: %s", reason)
-            return
-        binding = _load_binding()
-        _remove_all(binding)
-        _drop_finder()
-        binding.set_inexact(inexact)
-        active_threads = int(binding.set_threads(resolved_threads))
-        problems = _apply_all(binding, [hook for hook in HOOKS if hook.module is None], inexact)
-        waiting_targets: set[str] = set()
-        if bottleneck and BOTTLENECK_MODULE in sys.modules:
-            problems += _apply_bottleneck(binding)
-        elif bottleneck:
-            waiting_targets.add(BOTTLENECK_MODULE)
-        if inexact and SCIPY_SPECIAL_MODULE in sys.modules:
-            problems += _apply_scipy(binding)
-        elif inexact:
-            waiting_targets.add(SCIPY_SPECIAL_MODULE)
-        if waiting_targets:
-            _add_finder(waiting_targets)
-        replay_owned = _state.replay_owned
-        replay_prev_fused_threads = _state.replay_prev_fused_threads
-        prev_inexact = _state.inexact
-        replay_reason = None
-        if replay:
-            if replay_mod.supported():
-                if not replay_mod.is_enabled():
-                    replay_prev_fused_threads = _get_fused_threads()
-                    replay_mod.enable()
-                    replay_owned = True
-                if replay_owned:
-                    _set_fused_threads(active_threads)
-            else:
-                replay_reason = replay_mod.unsupported_reason()
-        elif replay_owned:
-            replay_mod.disable()
-            if replay_prev_fused_threads is not None:
-                _set_fused_threads(replay_prev_fused_threads)
-            replay_owned = False
-            replay_prev_fused_threads = None
-        _set_fused_inexact(inexact)
-        if prev_inexact != inexact and (replay_owned or replay_mod.is_enabled()):
-            replay_mod.clear()
-        binding.reset_counters()
-        _state = _State(installed=True, inexact=inexact, bottleneck=bottleneck, replay=replay,
-                        replay_owned=replay_owned, replay_prev_fused_threads=replay_prev_fused_threads,
-                        threads=active_threads, replay_unsupported=replay_reason, problems=problems)
-        for problem in problems:
-            log.warning("hotkernels: %s", problem)
-        log.info("hotkernels installed: %d of %d hooks", len(HOOKS) - len(problems), len(HOOKS))
+    with _runtime.lock:
+        _apply_install(inexact, bottleneck, replay, resolved_threads)
+        if _state.installed:
+            _runtime.base = _Config(_state.inexact, _state.bottleneck, _state.replay, _state.threads)
+        else:
+            _runtime.base = None
 
 
 def uninstall() -> None:
@@ -694,27 +916,10 @@ def uninstall() -> None:
 
     Does nothing when hotkernels is not installed.
     """
-    global _state
-    replay_mod = globals()["replay"]
-    with _lock:
-        if not _state.installed:
-            return
-        binding = _load_binding()
-        _drop_finder()
-        problems = _remove_all(binding)
-        binding.set_inexact(False)
-        _set_fused_inexact(False)
-        binding.set_threads(DEFAULT_THREADS)
-        if _state.inexact and (_state.replay_owned or replay_mod.is_enabled()):
-            replay_mod.clear()
-        if _state.replay_owned:
-            replay_mod.disable()
-            if _state.replay_prev_fused_threads is not None:
-                _set_fused_threads(_state.replay_prev_fused_threads)
-        _state = _State(problems=problems)
-        for problem in problems:
-            log.warning("hotkernels: %s", problem)
-        log.info("hotkernels uninstalled")
+    with _runtime.lock:
+        _runtime.base = None
+        _runtime.scopes.clear()
+        _apply_uninstall()
 
 
 @contextlib.contextmanager
@@ -723,13 +928,14 @@ def enabled(inexact: bool = False, bottleneck: bool = True, replay: bool = False
     """Install hotkernels for the duration of a `with` block.
 
     The kernels are installed for the whole process while the block runs, not
-    only for the thread that entered it. On leaving the block hotkernels is as
-    it was on entering it: not installed if it was not, and installed with the
-    same arguments if it was. So `enabled(inexact=True)` inside an
-    `install()` turns the inexact kernels on for the block only. A block whose
-    arguments differ from the installation it finds re-applies every hook on
-    entering and on leaving, which starts `report()`'s counts again, as
-    `install()` with new arguments does.
+    only for the thread that entered it. Overlapping blocks (across threads,
+    asyncio tasks, or interleaved generators) keep hotkernels installed until
+    every open block leaves, restoring the top-level `install()` configuration
+    (or uninstalling) when the last block closes. Each hook's self-test runs
+    once per process, so re-entering `enabled()` only re-applies pointers.
+    A block whose arguments differ from the installation it finds re-applies
+    every hook on entering and on leaving, which starts `report()`'s counts
+    again, as `install()` with new arguments does.
 
     Args:
         inexact: As for `install()`.
@@ -740,17 +946,23 @@ def enabled(inexact: bool = False, bottleneck: bool = True, replay: bool = False
     Returns:
         A context manager that yields nothing.
     """
-    with _lock:
-        # The arguments of the installation the block finds, or None when it finds none.
-        found = (_state.inexact, _state.bottleneck, _state.replay, _state.threads) if _state.installed else None
-        install(inexact, bottleneck, replay, threads)
+    resolved_threads = _resolve_threads(threads)
+    scope = _EnabledScope(_Config(inexact, bottleneck, replay, resolved_threads), threading.get_ident())
+    with _runtime.lock:
+        _runtime.scopes.append(scope)
+        try:
+            _reconcile()
+        except BaseException:
+            if scope in _runtime.scopes:
+                _runtime.scopes.remove(scope)
+            raise
     try:
         yield
     finally:
-        if found is None:
-            uninstall()
-        else:
-            install(*found)
+        with _runtime.lock:
+            if scope in _runtime.scopes:
+                _runtime.scopes.remove(scope)
+            _reconcile()
 
 
 def report() -> Report:
@@ -763,7 +975,7 @@ def report() -> Report:
         reached its hook and were left to NumPy.
     """
     replay_mod = globals()["replay"]
-    with _lock:
+    with _runtime.lock:
         taken: dict[str, int] = {}
         passed: dict[str, int] = {}
         applied: frozenset[str] = frozenset()
@@ -831,8 +1043,8 @@ def _pending_hooks() -> dict[str, str]:
     pending: dict[str, str] = {}
     if not _state.bottleneck:
         pending.update(dict.fromkeys(BOTTLENECK_HOOKS, _report.LEFT_OUT))
-    elif _finder is not None and BOTTLENECK_MODULE in _finder.targets:
+    elif _runtime.finder is not None and BOTTLENECK_MODULE in _runtime.finder.targets:
         pending.update(dict.fromkeys(BOTTLENECK_HOOKS, _report.WAITING))
-    if _state.inexact and _finder is not None and SCIPY_SPECIAL_MODULE in _finder.targets:
+    if _state.inexact and _runtime.finder is not None and SCIPY_SPECIAL_MODULE in _runtime.finder.targets:
         pending.update(dict.fromkeys(SCIPY_HOOKS, _report.WAITING_SCIPY))
     return pending

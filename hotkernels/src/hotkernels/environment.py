@@ -59,6 +59,8 @@ def missing_x86_64_flags() -> list[str] | None:
     """
     try:
         lines = CPUINFO.read_text().splitlines()
+    except TimeoutError:
+        raise
     except OSError:
         return None
     for line in lines:
