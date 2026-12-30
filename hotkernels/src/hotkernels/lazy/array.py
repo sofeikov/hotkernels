@@ -1062,7 +1062,7 @@ def _rebuild_sequence(seq: list | tuple, items: Any) -> list | tuple:
     if isinstance(seq, tuple) and hasattr(kind, "_fields") and hasattr(kind, "_make"):
         return kind._make(items)
     if isinstance(seq, list):
-        return list(items)
+        return kind(items)
     return tuple(items)
 
 
@@ -2253,12 +2253,12 @@ def _is_sequence_repeat(lazy: "LazyArray", other: Any) -> bool:
         other: The peer operand of `*`.
 
     Returns:
-        True when `other` is a built-in Python sequence and `lazy` is a NumPy integer scalar.
+        True when `other` is a built-in Python sequence and `lazy` is a NumPy scalar.
     """
     if not isinstance(other, _PYTHON_SEQUENCES):
         return False
     node = lazy._node
-    return node.shape == () and _is_number(node) and node.dtype.kind in "iu"
+    return node.shape == () and _is_number(node)
 
 
 def _is_bool_pow_two(base: Any, exponent: Any) -> bool:
@@ -2280,7 +2280,7 @@ def _is_bool_pow_two(base: Any, exponent: Any) -> bool:
         return False
     if isinstance(base, LazyArray):
         node = base._node
-        return node.dtype.kind == "b" and not _is_number(node)
+        return node.dtype.kind == "b" and not (node.shape == () and _is_number(node))
     return isinstance(base, np.ndarray) and base.dtype.kind == "b"
 
 

@@ -7099,14 +7099,26 @@ is_bool_pow_two(PyObject *base, PyObject *exponent)
                 return 0;
             }
             if (Py_TYPE(node) != Node) {
+                Py_DECREF(node);
                 return 0;
             }
             PyObject *shape = SLOT(node, node_at[N_SHAPE]);
-            if (PyTuple_CheckExact(shape) && PyTuple_GET_SIZE(shape) == 0 && lazy_number(base) == 1) {
-                return 0;
+            if (PyTuple_CheckExact(shape) && PyTuple_GET_SIZE(shape) == 0) {
+                int is_num = lazy_number(base);
+                if (is_num < 0) {
+                    PyErr_Clear();
+                    Py_DECREF(node);
+                    return 0;
+                }
+                if (is_num == 1) {
+                    Py_DECREF(node);
+                    return 0;
+                }
             }
             PyObject *dtype = SLOT(node, node_at[N_DTYPE]);
-            return dtype != NULL && PyArray_DescrCheck(dtype) && ((PyArray_Descr *)dtype)->kind == 'b';
+            int is_bool = dtype != NULL && PyArray_DescrCheck(dtype) && ((PyArray_Descr *)dtype)->kind == 'b';
+            Py_DECREF(node);
+            return is_bool;
         }
         if (held != NULL && Py_TYPE(held) == Ndarray) {
             return PyArray_DESCR((PyArrayObject *)held)->kind == 'b';
@@ -8655,9 +8667,11 @@ quick_power(PyObject *base, PyObject *exponent, PyObject *modulus)
                 Py_XDECREF(held[1]);
                 return number_made(value, strict);
             }
-            PyObject *result = ufunc_on_elide(power_call, pair, 2, 1, 0, (void **)__builtin_frame_address(0));
-            if (result != Miss) {
-                return result;
+            if (!is_bool_pow_two(base, exponent)) {
+                PyObject *result = ufunc_on_elide(power_call, pair, 2, 1, 0, (void **)__builtin_frame_address(0));
+                if (result != Miss) {
+                    return result;
+                }
             }
         }
         if (power_road != NULL) {
