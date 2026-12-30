@@ -1175,7 +1175,11 @@ def test_bug9_full_like_nan_int64_and_overflow_errors(lazy_np) -> None:
         warnings.simplefilter("always")
         materialized = got.gather()
     assert not mat_ws
-    assert real_np.array_equal(materialized, real_np.zeros(LARGE_N, dtype=real_np.int64))
+    ref_base = real_np.zeros(LARGE_N, dtype=real_np.int64)
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        expected = real_np.full_like(ref_base, real_np.nan)
+    assert real_np.array_equal(materialized, expected)
 
     for bad_fill in (300, -1):
         with pytest.raises(OverflowError):
