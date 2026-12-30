@@ -70,9 +70,11 @@ hotkernels.fuse.enable()        # enables 125 fused kernels and hotkernels.insta
 lnp = hotkernels.get_lazy()     # drop-in stand-in for `import numpy as np`
 a = lnp.asarray(numpy.random.standard_normal(1_000_000))
 b = lnp.asarray(numpy.random.standard_normal(1_000_000))
-out = (a * 2.0 + b).gather()    # one kernel pass over memory, NumPy's bits
+out = hotkernels.gather(a * 2.0 + b)[0]  # one kernel pass over memory, NumPy's bits
 hotkernels.fuse.disable()
 ```
+
+Under `fuse.enable()`, results smaller than 32,768 elements are returned directly as plain `numpy.ndarray`s with no wrapper overhead, so use `hotkernels.gather(w)[0]` or real NumPy's `numpy.asarray(w)` for code that runs at any size (`w.gather()` works only on `LazyArray`s).
 
 - **Run unmodified scripts or test suites:** `python -m hotkernels script.py` (or `-m pytest`, `--replay`, `--threads 4`, `--report`, `--profile usage.json`).
 - **Opt-in multi-core execution:** `hotkernels.install(threads=4)` (or `threads=0` / `HOTKERNELS_THREADS=auto`, capped at 4 and by BLAS/OpenMP thread env vars) runs large compute-bound eager calls across a shared persistent POSIX worker pool with bit-identical results and FP exception flags. Default `threads=1` has zero pool overhead.

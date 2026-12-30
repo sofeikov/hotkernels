@@ -67,9 +67,11 @@ lnp = hotkernels.get_lazy()     # stand-in for `import numpy as np`
 weights = lnp.asarray(numpy.random.standard_normal(1_000_000))
 gradient = lnp.asarray(numpy.random.standard_normal(1_000_000))
 w = weights - 0.1 * gradient    # deferred, not computed yet
-result = w.gather()             # one kernel call, one pass, NumPy's bits
+result = hotkernels.gather(w)[0]  # one kernel call, one pass, NumPy's bits
 hotkernels.fuse.disable()
 ```
+
+Under `fuse.enable()`, results smaller than 32,768 elements are returned directly as plain `numpy.ndarray`s with no wrapper overhead. Use `hotkernels.gather(w)[0]` or real NumPy's `numpy.asarray(w)` for code that runs at any size (`w.gather()` works only on `LazyArray`s).
 
 On large array expressions where `install()` alone gains nothing, fusion speeds up `cavity_flow` (**2.80x** M1 Pro / **3.09x** i5-14600KF), `hdiff` (**2.34x** / **2.31x**), and `veros_eos` (**1.68x** / **1.69x**). On small arrays, graph construction costs more than it saves; use `hotkernels.install(replay=True)` for hot small-array loops.
 
