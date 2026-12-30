@@ -10,10 +10,10 @@ It would reverse a decision. [lazy-pep523-replay-design.md](lazy-pep523-replay-d
 
 - **The unit is a region, not an expression.** A region is a result and everything that only that result needs, including intermediates that are read many times. Loops for single expressions were tried before and did not gain. See [What was tried before](#what-was-tried-before).
 - **Few programs have such regions.** Of the corpus's programs, six have a region that today's kernels compute in more than one pass over memory. The equation of state is the extreme: 363 operations in one region, 64 passes. See [Where regions are](#where-regions-are).
-- **It pays only where it saves passes.** A loop for a region the kernels compute in one pass was as slow as 0.6 times the kernels. See [What was measured](#what-was-measured).
+- **As a rule it pays only where it saves passes.** Given to regions the kernels compute in one pass as well, loops made three programs run at about 0.6 times the kernels' speed, and helped one, `veros_tke`. See [What was measured](#what-was-measured).
 - **LLVM compiles the loop,** through `llvmlite`, which has wheels for the platforms of the package from macOS 12 and glibc 2.27 on; the package goes back to macOS 11 and glibc 2.17. It is 60 MB to download on Linux, 180 MB installed, and 40 MB to download on macOS, so it could only ever be an optional extra.
 - **The results have to be NumPy's bits.** Every operation is written as one that LLVM may not merge, reorder or drop. `np.log` and its like are NumPy's own loops, called on a block at a time. See [Why the bits are NumPy's](#why-the-bits-are-numpys).
-- **When anything is unusual, nothing changes.** What the generator does not take goes to the kernels, as today.
+- **When anything is unusual, no result changes.** What the generator does not take goes to the kernels, as today, and in the few cases seen only when a loop is about to run or has run, to NumPy's own calls.
 - **The judge cannot check these loops,** since they do not exist until a program runs. The generator is checked instead, with random graphs. See [How it is checked](#how-it-is-checked).
 
 ## What was tried before
@@ -84,11 +84,11 @@ The layer asks `evaluate.planner` for a plan before each computation. The protot
 
 **Running.** The rows, over every axis but the innermost, are divided among the threads of `hotkernels._pool`, and a single row in units of a cache line. The compiled function has the signature the pool calls, so no C is added.
 
-**Laying out the result.** NumPy chooses the order of a result's axes operation by operation, from the strides of the operands, and the order decides the bits of a later sum. A region is given a loop where the choice is certain: no operand asks for another order than C, or all of them ask for the same one along every axis. Anything else is left to the kernels.
+**Laying out the result.** NumPy chooses the order of a result's axes operation by operation, from the strides of the operands, and the order decides the bits of a later sum. A region is given a loop where the choice is certain: no operand asks for another order than C, or all of them ask for the same one along every axis. Arrays that have their values are looked at while planning, and then the kernels keep the region. An operand that is computed on the way is only known when the region is about to run: if it leaves the order open, NumPy computes the region call by call, and the line is tried again only the second, fourth, eighth time and so on until a loop runs.
 
 **Keeping it.** A compiled loop is remembered by the region's operations and by how its arrays lie. The first computation of a region pays for the compiler. A cache on disk is left out of the prototype.
 
-**Not looking twice.** A graph in which no region was worth a loop is remembered by its length, two of its lines and its shape, and one like it is searched again only the second, fourth, eighth time and so on. Such a description can be wrong about a graph, which costs a loop that could have been used and never a result.
+**Not looking twice.** A graph in which no region was given a loop is remembered by its length, two of its lines, its shape and its element type, and one like it is searched again only the second, fourth, eighth time and so on. It is forgotten once a loop is used. Such a description can be wrong about a graph, which costs a loop that could have been used and never a result.
 
 ## Why the bits are NumPy's
 
@@ -106,7 +106,7 @@ LLVM assumes by default that nobody looks at the floating-point flags and that o
 A kernel meets the judge before a program meets the kernel. A generated loop cannot, so the generator is what gets tested. Csmith [[4]](#ref-4) tests C compilers with random programs, and the same is done here, with an easier reference: NumPy itself.
 
 - **Random graphs.** Operations, sharing, shapes, broadcasting, strides and values are drawn at random, with NaN, infinities, both zeros and subnormal numbers among the values. Masks are among the inputs, with bytes other than 0 and 1, and inputs lie in C or Fortran order, at a step, reversed or repeated. Each graph is computed by NumPy and by the generated loop and compared bit for bit, except that a NaN is only compared as a NaN. Another test compares the bits of NaNs where there is one kind.
-- **It has to have run.** The tests count the loops that ran, since falling back to NumPy would pass any comparison. Where a loop may be declined, most graphs have to run one.
+- **It has to have run.** The tests count the loops that ran, since falling back to NumPy would pass any comparison. Of the random graphs in the main test more than three quarters have to run one. When every array of a graph's own shape is in Fortran order most are declined, 89 of 96, and that test asks that every result lies as NumPy's does and that at least five loops ran.
 - **Warnings.** The same warnings have to be issued, and `np.errstate(all="raise")` has to raise.
 - **Programs.** Six programs are compared with NumPy at their small size, with the number of loops each has to run. At their large size `measure.py` compares every program it times.
 - **The tests themselves.** Thirteen faults were put into the generator and the planner one at a time, such as reading one vector too far or letting threads share buffers. Every one fails a test.
@@ -183,19 +183,19 @@ The program does not change. Without the extra, `codegen=True` does nothing and 
 - Writes, reductions and views inside a region, and regions with several results.
 - ARM64. Maxima and minima, the width of a vector, the saving of the floating-point flags around a call, the exception bits and the name of the processor are x86-64's. Nothing was run on ARM64, so the generator declines there.
 - `install(replay=True)`. The prototype works for programs run with `get_lazy()`.
-- A cache on disk, compiling in the background, and any limit on the memory compiled code takes.
+- A cache on disk, compiling in the background, and any real limit on the memory compiled code takes. Only 256 loops are kept, but `llvmlite` 0.50.0 does not give back about 55 KB for each one compiled.
 
 ## Open
 
 - **Whether the dependency is acceptable** as an extra: 60 MB to download and 180 MB installed, for a package of 0.4 MB to download.
 - **Processors with AVX-512.** NumPy may there use another loop for a function on elements next to each other than on elements at a step, and the generated loop always calls it on elements next to each other. Whether the last bit can differ was not tested: the processor used here has no AVX-512.
-- **Which regions pay.** Saving a pass is the rule here, and the measurements bear it out, but it counts every pass as one whatever it costs. The regions of two operations in `black_scholes` and `attention` gain nothing on one thread. A cost model like Bohrium's would weigh them.
+- **Which regions pay.** Saving a pass is the rule here, and the measurements bear it out except on `veros_tke`, but it counts every pass as one whatever it costs. The regions of two operations in `black_scholes` and `attention` gain nothing on one thread. A cost model like Bohrium's would weigh them.
 - **How a generated loop meets the judge.** The judge's memory and register checks work on a symbol in a library, and generated code could be written out as one.
 - **Compiling while the program waits.** The kernels could serve a region until its loop is ready.
 
 ## What changed in the building
 
-- **Regions reach across functions.** The first count of regions, 296 operations and 34 passes for the equation of state, ended a region at each `np.log`. A loop can call one, so its regions are larger, and three more programs have some. The tables above are the prototype's.
+- **Regions reach across functions.** The first count of regions, 296 operations and 34 passes for the equation of state, ended a region at each `np.log`. A loop can call one, so its regions are larger, and two more programs have some, `attention` and `black_scholes`. The tables above are the prototype's.
 - **An inner operation has the shape of its region.** One of fewer elements would be computed again for each element it is spread over. The design did not say so.
 - **Masks are taken from their own groups.** Fusion computes comparisons as packed masks in groups of their own, which a region may replace as it does the kernels'.
 - **The flags are kept over calls.** NumPy's loop for `np.tanh` clears the processor's flags, so a division by zero before it was lost.

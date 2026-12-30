@@ -145,6 +145,11 @@ def same(got: np.ndarray, want: np.ndarray) -> None:
     assert np.array_equal(got[numbers].view(np.int64), want[numbers].view(np.int64))
 
 
+def same_or_float32(got: np.ndarray, want: np.ndarray) -> None:
+    """Assert that two arrays without NaN have the same bits and layout, float64 or not."""
+    assert got.dtype == want.dtype and got.strides == want.strides and got.tobytes() == want.tobytes()
+
+
 @pytest.fixture(autouse=True)
 def _fresh() -> Iterator[None]:
     """Start each test with no compiled loop and no counts."""
@@ -202,7 +207,8 @@ def test_random_graphs_in_fortran_order() -> None:
                 got = np.asarray(program(get_lazy()))
         ran += planner.STATS.ran
         same(got, want)
-    assert ran
+    # Most are declined, since a graph has operands in both orders.
+    assert ran >= 5
 
 
 def outcome(program: Callable[[Any], Any], np_: Any) -> tuple[str, Any, list[tuple[type, str]]]:
@@ -272,7 +278,7 @@ def test_each_operation_on_every_pair_of_special_values(name: str, length: int) 
 
 
 def test_a_region_of_too_many_calls_is_left_to_numpy() -> None:
-    """A loop keeps a block of each call's result on the stack, so there is a limit, and it is no error to meet it."""
+    """A loop keeps a block of each call's result in memory of its own, so there is a limit, and meeting it is no error."""
     x = np.linspace(1.0, 2.0, 50_000)
 
     def program(np_: Any) -> Any:
@@ -572,6 +578,50 @@ def test_a_nan_keeps_its_bits_when_it_is_the_only_one(nan: float) -> None:
     assert planner.STATS.ran == 1
     with np.errstate(all="ignore"):
         assert got.tobytes() == program(np).tobytes()
+
+
+def test_a_line_gets_its_loop_back() -> None:
+    """A call on another type or in mixed orders runs none, and does not take the loop from the calls after it."""
+    c_order = np.random.default_rng(5).random((300, 400)) + 1.0
+    f_order, short = np.asfortranarray(c_order), c_order.astype(np.float32)
+
+    def program(np_: Any, x: np.ndarray, y: np.ndarray) -> Any:
+        """Three passes without a generated loop, on the same lines whatever the arrays."""
+        a = np_.asarray(x) * 2.0 + 1.0
+        b = np_.log(a)
+        return (a + b) * (a - b) / (b * b + np_.asarray(y))
+
+    calls = [(c_order, c_order), (short, short), (c_order, c_order), (f_order, c_order), (c_order, c_order),
+             (short, short), (short, short), (c_order, c_order), (f_order, f_order)]
+    ran = []
+    with planner.enabled(install=False):
+        for x, y in calls:
+            before = planner.STATS.ran
+            same_or_float32(np.asarray(program(get_lazy(), x, y)), program(np, x, y))
+            ran.append(planner.STATS.ran - before)
+    assert ran == [1, 0, 1, 0, 1, 0, 0, 1, 1]
+
+
+def test_a_line_that_is_always_declined_stays_with_the_kernels() -> None:
+    """The kernels keep their groups when the arrays at hand rule a loop out before anything runs."""
+    c_order = np.random.default_rng(6).random((300, 400)) + 1.0
+    f_order = np.asfortranarray(c_order)
+    kept: list[bool] = []
+    real = planner.plan
+
+    def seen(todo: list) -> Any:
+        """Plan, and note whether the plan is the kernels' alone."""
+        planned = real(todo)
+        kept.append(planned is not None and all(type(group) is not planner.RegionGroup for group in planned.groups.values()))
+        return planned
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(planner, "plan", seen)
+        with planner.enabled(install=False):
+            for _ in range(5):
+                np_ = get_lazy()
+                np.asarray((np_.asarray(f_order) * 2.0 + np_.log(np_.asarray(c_order) * 3.0)) * np_.asarray(c_order))
+    assert planner.STATS.declined and planner.STATS.ran == 0 and all(kept) and len(kept) == 5
 
 
 def test_the_example_of_the_readme_runs_a_loop() -> None:

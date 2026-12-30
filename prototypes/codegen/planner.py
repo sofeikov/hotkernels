@@ -34,6 +34,8 @@ IGNORED = "ignore"
 MOST_LOOPS, MOST_BARREN = 256, 4096
 # The groups a generated loop may take the place of: programs of kernels, and the calls that make or read packed masks.
 REPLACED = (fuse._Group, fuse._BitmaskRangeGroup, fuse._BitmaskCmpGroup, fuse._BitmaskOpGroup)
+# Why a region is declined whose result NumPy might lay out in one order or another.
+UNCERTAIN = "the order of the result's axes is not certain"
 # What the layer's records call a group computed by a generated loop.
 NAME = "generated loop"
 
@@ -69,10 +71,11 @@ class Stats:
 STATS = Stats()
 # The compiled loops, by what their code depends on.
 _loops: dict[tuple[Body, Layout], compiler.Loop] = {}
-# Lines whose region raised an exception NumPy reports, or was declined. They are left to the kernels and NumPy from then on.
+# Lines whose region raised an exception NumPy reports. They are left to the kernels and NumPy from then on.
 _flagged: set[Any] = set()
-# For each graph in which no region was worth a loop, by `_likeness`, how many times it was met since.
-_barren: dict[tuple, int] = {}
+# For each graph in which no region was given a loop, by `_likeness`, and each line whose region was declined when it
+# was about to run, by its origin: how many times it was met since. It is forgotten when a loop is used after all.
+_barren: dict[Any, int] = {}
 # Whether a region is computed by a generated loop even where that saves no pass, for measuring.
 _always = False
 
@@ -142,18 +145,17 @@ def plan(todo: list[Node]) -> fuse.Plan | None:
                   for member in group.members}
         nodes = {node.number: node for node in todo}
         taken = sum(_consider(region, chosen, inside, nodes) for region in found)
-        if taken:
-            planned = chosen
-    if not taken:
-        if len(_barren) >= MOST_BARREN:
-            _barren.clear()
-        _barren.setdefault(likeness, 1)
+    if taken:
+        planned = chosen
+        _barren.pop(likeness, None)
+    else:
+        _note_barren(likeness)
     STATS.planning += time.perf_counter() - started
     return planned
 
 
 def _likeness(todo: list[Node]) -> tuple:
-    """Describe a graph by what is quick to read: its length, its newest and oldest lines and its newest shape.
+    """Describe a graph by what is quick to read: its length, its newest and oldest lines, and its newest shape and type.
 
     Two graphs that differ can have the same description. It decides only whether regions are looked for, never
     what is computed.
@@ -164,25 +166,36 @@ def _likeness(todo: list[Node]) -> tuple:
     Returns:
         The description.
     """
-    return _always, len(todo), todo[0].origin, todo[-1].origin, todo[0].shape
+    return _always, len(todo), todo[0].origin, todo[-1].origin, todo[0].shape, todo[0].dtype
 
 
-def _skipped(likeness: tuple) -> bool:
-    """Say whether to leave a graph alone because one like it had no region worth a loop.
+def _note_barren(key: Any) -> None:
+    """Note that a graph or a line had no use for a loop, unless that is noted already.
+
+    Args:
+        key: A key of `_barren`.
+    """
+    if len(_barren) >= MOST_BARREN:
+        _barren.clear()
+    _barren.setdefault(key, 1)
+
+
+def _skipped(key: Any) -> bool:
+    """Say whether to leave a graph or a line alone because it had no use for a loop before.
 
     Looking takes tens of microseconds, and a program that steps through time makes the same small graph hundreds
     of times. One like it is looked at again the second, fourth, eighth time and so on, in case it has changed.
 
     Args:
-        likeness: What `_likeness` says of it.
+        key: A key of `_barren`.
 
     Returns:
         True to leave it to `fuse.plan`.
     """
-    met = _barren.get(likeness)
+    met = _barren.get(key)
     if met is None:
         return False
-    _barren[likeness] = met + 1
+    _barren[key] = met + 1
     return (met + 1) & met != 0
 
 
@@ -211,8 +224,11 @@ def _consider(region: Region, planned: fuse.Plan, inside: dict[int, int], nodes:
              for number in (group_root, *(member.number for member in planned.groups[group_root].members))} - region.nodes
     if not _always and 1 + len(freed) >= len(touched):
         return False
+    if _skipped(root.origin):
+        return False
     group = RegionGroup(root, [nodes[number] for number in sorted(region.nodes)])
-    if len(group.body.buffered()) > MOST_BUFFERS:
+    # Whatever is known to stand in the way is found here, while the kernels still have their groups.
+    if len(group.body.buffered()) > MOST_BUFFERS or group.unfit():
         return False
     for group_root in touched:
         planned.groups.pop(group_root, None)
@@ -261,13 +277,11 @@ class RegionGroup:
         values = self._values()
         if values is None:
             return self._decline(node, "an operand is missing")
+        if self.unfit():
+            return self._decline(node)
         arranged = _arrange(self.shape, [value for value in values if type(value) is np.ndarray])
         if arranged is None:
-            return self._decline(node, "the order of the result's axes is not certain")
-        # A kernel that `hotkernels.install()` put in place of a function's loop may itself divide its work among the
-        # pool's threads, and would then wait for the job it is called from. By default none does for a block.
-        if self.functions and 0 < _binding.get_parallel_threshold() <= BLOCK:
-            return self._decline(node, "a function would use the worker pool")
+            return self._decline(node, UNCERTAIN)
         out, lengths, arrays = arranged
         pointers = [compiler.ufunc_loop(function) for function in self.functions]
         layout = Layout(len(lengths), tuple(_way(strides[-1], width) for _, strides, width in arrays))
@@ -277,10 +291,13 @@ class RegionGroup:
                               [value for value in values if type(value) is float], pointers, buffers)
         if compiler.run(_loop(self.body, layout), context, threads) & self.watched:
             STATS.flagged += 1
+            if len(_flagged) >= fuse.FLAGGED_LIMIT:
+                _flagged.clear()
             _flagged.add(node.origin)
             self.status, self.reason = fuse.STATUS_GIVEN_UP, fuse.REASON_EXCEPTION
             return False
         node.value = out
+        _barren.pop(node.origin, None)
         graph.settle(node)
         STATS.ran += 1
         STATS.nodes += len(self.members) + 1
@@ -289,20 +306,51 @@ class RegionGroup:
         self.sources, self.members = [], []
         return True
 
-    def _decline(self, node: Node, reason: str) -> bool:
-        """Leave the region to NumPy this time and to the kernels from then on.
+    def unfit(self) -> bool:
+        """Say whether something already known rules a loop out, and note what.
+
+        Returns:
+            True when a function would use the pool, or when the operands that have their values by now leave the
+            order of the result's axes open. Operands that get theirs later cannot settle it again.
+        """
+        reason = ""
+        # A kernel that `hotkernels.install()` put in place of a function's loop may itself divide its work among the
+        # pool's threads, and would then wait for the job it is called from. By default none does for a block.
+        if self.functions and 0 < _binding.get_parallel_threshold() <= BLOCK:
+            reason = "a function would use the worker pool"
+        else:
+            values = [source.value if type(source) is Node and source.operation is None else source
+                      for source, reads in zip(self.sources, self.body.operands) if reads != Reads.NUMBER]
+            arrays = [value for value in values if type(value) is np.ndarray]
+            if _order(self.shape, [_spread_strides(array, self.shape) for array in arrays]) is None:
+                reason = UNCERTAIN
+        if reason:
+            self._note(reason)
+        return bool(reason)
+
+    def _note(self, reason: str) -> None:
+        """Count a region that is not given a loop.
+
+        Args:
+            reason: Why, for `STATS` and the layer's records.
+        """
+        STATS.declined += 1
+        STATS.reasons[reason] = STATS.reasons.get(reason, 0) + 1
+        self.status, self.reason = fuse.STATUS_GIVEN_UP, reason
+
+    def _decline(self, node: Node, reason: str = "") -> bool:
+        """Leave the region to NumPy's calls this time, and the line to the kernels for some of the next.
 
         Args:
             node: The region's root.
-            reason: Why, for `STATS` and the layer's records.
+            reason: Why, if it is not noted already.
 
         Returns:
             False, what `run` returns for a region it did not compute.
         """
-        _flagged.add(node.origin)
-        STATS.declined += 1
-        STATS.reasons[reason] = STATS.reasons.get(reason, 0) + 1
-        self.status, self.reason = fuse.STATUS_GIVEN_UP, reason
+        if reason:
+            self._note(reason)
+        _note_barren(node.origin)
         return False
 
     def _values(self) -> list[np.ndarray | float] | None:

@@ -25,7 +25,7 @@ It runs on x86-64 Linux with AVX2, and needs `llvmlite`, which is in the `codege
 - Writes one loop for a region as LLVM code, compiles it, and runs it on the package's worker pool. The loop is kept and serves arrays of any size that lie the same way.
 - Does so where it makes fewer passes over memory than the kernels do, and leaves everything else to `fuse.plan`.
 - Gives NumPy's bits, with one exception: where two NaNs of different bits meet, which of them comes out is not promised. The kernels do not promise it either.
-- Lays the result out in memory as NumPy does, and leaves a region to the kernels where NumPy's choice depends on more than the arrays it reads.
+- Lays the result out in memory as NumPy does, and declines a region where NumPy's choice depends on more than the arrays it reads.
 - Gives NumPy's warnings and errors. A loop that raises a floating-point exception the program does not ignore is thrown away, NumPy computes the region call by call, and that line is left to the kernels from then on. As with fusion, warnings can come in another order.
 - Calls NumPy's own loops for `np.log`, `np.exp`, the trigonometric functions and their like, a block of 1,024 elements at a time.
 
