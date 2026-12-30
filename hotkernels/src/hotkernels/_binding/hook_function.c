@@ -4799,9 +4799,17 @@ static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
 // Minimum element count for the wide-range radix np.unique path.
 #define UNIQUE_RADIX_MIN_N 256
 // Evenly-spaced sample size used to gate plain/counts wide-range radix unique.
-#define UNIQUE_RADIX_SAMPLE 64
+// Calibrated on Apple Silicon (M1 Pro): NumPy's hash table beats radix sort
+// up to ~2000-3000 distinct values on 1M int64/int32 arrays, while radix sort
+// wins from ~5000+ distinct values (and up to 55x-63x on full-range random).
+// With 256 samples and threshold 248 (at most 8 duplicates), acceptance is
+// 0.00 for <= 1000 distinct, 0.01 at 2000, 0.79 at 5000, 0.99 at 10000, and
+// 1.00 for >= 50000 (or any array of size 256 with all distinct elements).
+#define UNIQUE_RADIX_SAMPLE 256
 // Minimum distinct count in the sample before plain/counts takes radix sort.
-#define UNIQUE_RADIX_MIN_DISTINCT 16
+#define UNIQUE_RADIX_MIN_DISTINCT 248
+// Open-addressed hash set capacity for unique_sample_high_* (2x sample size).
+#define UNIQUE_RADIX_HASH_SIZE 512
 
 typedef int32_t unique_i32xv __attribute__((vector_size(UNIQUE_SCAN_VECTOR_BYTES)));
 #define UNIQUE_SCAN_LANES_I32 (UNIQUE_SCAN_VECTOR_BYTES / sizeof(int32_t))
@@ -4944,21 +4952,41 @@ static HK_NOINLINE PyObject *unique_values_i32(PyArrayObject *x, int64_t smalles
 UNIQUE_RADIX_SORT_IMPL(unique_radix_sort_u64, uint64_t, 64, 8, __builtin_ctzll, __builtin_clzll)
 UNIQUE_RADIX_SORT_IMPL(unique_radix_sort_u32, uint32_t, 32, 4, __builtin_ctz, __builtin_clz)
 
+// SplitMix64 finalizer used to scatter sample values across the small
+// open-addressed set in unique_sample_high_* without clustering on strides.
+static inline uint32_t unique_sample_hash(uint64_t v) {
+    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+    return (uint32_t)(v ^ (v >> 31));
+}
+
 // Return true when an evenly-spaced sample of UNIQUE_RADIX_SAMPLE elements has
-// at least UNIQUE_RADIX_MIN_DISTINCT distinct values.
+// at least UNIQUE_RADIX_MIN_DISTINCT distinct values. Uses an open-addressed
+// set with early exit once duplicates exceed the allowed budget.
 #define UNIQUE_RADIX_SAMPLE_HIGH(fn, any_type, c_type)                                       \
     static bool fn(const any_type *x, npy_intp n) {                                          \
-        c_type sample[UNIQUE_RADIX_SAMPLE];                                                  \
         const npy_intp step = n / UNIQUE_RADIX_SAMPLE;                                       \
+        const int max_dups = UNIQUE_RADIX_SAMPLE - UNIQUE_RADIX_MIN_DISTINCT;                \
+        c_type keys[UNIQUE_RADIX_HASH_SIZE];                                                 \
+        uint8_t used[UNIQUE_RADIX_HASH_SIZE] = {0};                                          \
+        const uint32_t mask = UNIQUE_RADIX_HASH_SIZE - 1;                                    \
+        int dups = 0;                                                                        \
         for (int j = 0; j < UNIQUE_RADIX_SAMPLE; j++) {                                      \
             const c_type v = x[j * step];                                                    \
-            int k = j;                                                                       \
-            for (; k > 0 && sample[k - 1] > v; k--) sample[k] = sample[k - 1];               \
-            sample[k] = v;                                                                   \
+            uint32_t slot = unique_sample_hash((uint64_t)v) & mask;                          \
+            while (used[slot]) {                                                             \
+                if (keys[slot] == v) {                                                       \
+                    if (++dups > max_dups) return false;                                     \
+                    goto next_sample;                                                        \
+                }                                                                            \
+                slot = (slot + 1) & mask;                                                    \
+            }                                                                                \
+            used[slot] = 1;                                                                  \
+            keys[slot] = v;                                                                  \
+        next_sample:                                                                         \
+            (void)0;                                                                         \
         }                                                                                    \
-        int distinct = 1;                                                                    \
-        for (int j = 1; j < UNIQUE_RADIX_SAMPLE; j++) distinct += sample[j] != sample[j - 1];\
-        return distinct >= UNIQUE_RADIX_MIN_DISTINCT;                                        \
+        return true;                                                                         \
     }
 
 UNIQUE_RADIX_SAMPLE_HIGH(unique_sample_high_i64, hk_any_i64, int64_t)
@@ -5208,8 +5236,8 @@ static HK_NOINLINE PyObject *unique_with_parts_i32(PyArrayObject *x, unique_part
 }
 
 // Wide-range np.unique on int64 or int32 via LSD radix sort (value-only for
-// plain/return_counts when the 64-element sample has >= 16 distinct values, or
-// argsort_* for return_index/return_inverse). Copies `x` under the GIL first.
+// plain/return_counts when the 256-element sample has >= 248 distinct values,
+// or argsort_* for return_index/return_inverse). Copies `x` under the GIL first.
 static HK_NOINLINE PyObject *unique_radix(PyArrayObject *x, unique_parts parts, bool is_i32) {
     const npy_intp n = PyArray_SIZE(x);
     if (n < UNIQUE_RADIX_MIN_N || !hk_stable_fits(n)) HK_DECLINE(NULL);

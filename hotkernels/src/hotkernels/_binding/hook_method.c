@@ -32,6 +32,10 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
 // The methods that are hooked, as indices into `methods`.
 enum { M_ASTYPE, M_SUM, M_MEAN, M_VAR, M_STD, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
        M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_TAKE, M_PUT, M_COUNT };
@@ -603,50 +607,201 @@ static PyObject *pair_views(PyObject *pairs) {
     return result;
 }
 
+// Elements processed per band by try_nonzero_2d. Worst-case output is
+// 2 * NONZERO_2D_BAND_ELEMS * sizeof(int64_t) = 32 KiB (2048 pairs), fitting
+// inside L1d cache on both Apple M1 Pro (128 KiB) and Intel Raptor Lake (48 KiB).
+#define NONZERO_2D_BAND_ELEMS 2048
+
+// Copy `found` (row, column) pairs from `src` to `dst`, adding `row_off` to
+// each row index and `col_off` to each column index. Uses 128-bit NEON adds on
+// ARM64 and 256-bit AVX2 adds on x86-64 so dense bands stay bandwidth-bound.
+static HK_TARGET_KERNEL_LEVEL void nonzero_2d_copy_shift(int64_t *dst, const int64_t *src, size_t found,
+                                                         int64_t row_off, int64_t col_off) {
+    if (row_off == 0 && col_off == 0) {
+        memcpy(dst, src, found * NONZERO_2D_DIMENSIONS * sizeof(int64_t));
+        return;
+    }
+#if defined(__aarch64__)
+    const int64x2_t off = {row_off, col_off};
+    size_t i = 0;
+    for (; i + 4 <= found; i += 4) {
+        const int64x2_t p0 = vaddq_s64(vld1q_s64(src + i * 2), off);
+        const int64x2_t p1 = vaddq_s64(vld1q_s64(src + i * 2 + 2), off);
+        const int64x2_t p2 = vaddq_s64(vld1q_s64(src + i * 2 + 4), off);
+        const int64x2_t p3 = vaddq_s64(vld1q_s64(src + i * 2 + 6), off);
+        vst1q_s64(dst + i * 2, p0);
+        vst1q_s64(dst + i * 2 + 2, p1);
+        vst1q_s64(dst + i * 2 + 4, p2);
+        vst1q_s64(dst + i * 2 + 6, p3);
+    }
+    for (; i < found; i++) {
+        dst[i * 2] = src[i * 2] + row_off;
+        dst[i * 2 + 1] = src[i * 2 + 1] + col_off;
+    }
+#elif defined(__x86_64__)
+    const __m256i off = _mm256_set_epi64x(col_off, row_off, col_off, row_off);
+    size_t i = 0;
+    for (; i + 4 <= found; i += 4) {
+        const __m256i p0 = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)(src + i * 2)), off);
+        const __m256i p1 = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)(src + i * 2 + 4)), off);
+        _mm256_storeu_si256((__m256i *)(dst + i * 2), p0);
+        _mm256_storeu_si256((__m256i *)(dst + i * 2 + 4), p1);
+    }
+    for (; i < found; i++) {
+        dst[i * 2] = src[i * 2] + row_off;
+        dst[i * 2 + 1] = src[i * 2 + 1] + col_off;
+    }
+#else
+    for (size_t i = 0; i < found; i++) {
+        dst[i * 2] = src[i * 2] + row_off;
+        dst[i * 2 + 1] = src[i * 2 + 1] + col_off;
+    }
+#endif
+}
+
 // mask.nonzero() for a C-contiguous two-dimensional boolean array: the
 // nonzero_2d_bool kernel writes the (row, column) pair of each True element
 // in C order, which is the array NumPy builds and returns two views of.
 //
-// As for one dimension, the kernel's output is scratch, with room for two
-// int64 per element: it runs on a buffer of the binding's own and the
-// reported pairs are copied into an array of exactly their size. A matrix
-// with no elements is not given to the kernel, which needs a width of at
-// least 1.
-//
-// The copy is not free. Timed in C on the Apple M1 Pro, a million elements in
-// rows of 22, half True: the kernel alone 0.31 ms, with the copy 0.44 ms
-// (with 5% True, 0.081 and 0.097 ms). Running the kernel on an array of n
-// pairs and shrinking it with realloc took 0.91 ms, since macOS moves a
-// block that large. Running it straight into an array of the final size,
-// counted first, would need the kernel to promise how far past the reported
-// pairs it writes, and its spec gives it the whole 2n.
+// For tiny matrices (worst-case 2n int64 fitting in HK_STACK_SCRATCH_BYTES),
+// the kernel runs in one pass on a stack buffer. For larger matrices, True
+// elements are counted first with hk_mask_count_nonzero so the output array
+// `pairs` of exact shape (count, 2) is allocated once (matching NumPy's ~1x
+// peak RSS instead of allocating a full 2n scratch buffer alongside `pairs`).
+// The mask is then processed in row bands (or column chunks when a single row
+// exceeds NONZERO_2D_BAND_ELEMS) using a small 32 KiB L1-resident scratch
+// buffer, staying strictly inside the kernel's 2 * chunk_elems output
+// contract. If another thread mutates `mask` so a band encounters a byte
+// above 1 or the total count changes, no byte is written past `pairs` and the
+// call is declined to NumPy.
 static HK_NOINLINE PyObject *try_nonzero_2d(PyArrayObject *mask) {
     const npy_intp n = PyArray_SIZE(mask);
-    const size_t bytes = (size_t)n * NONZERO_2D_DIMENSIONS * sizeof(int64_t);
-    int64_t on_stack[HK_STACK_SCRATCH_BYTES / sizeof(int64_t)];
-    int64_t *scratch = bytes <= sizeof on_stack ? on_stack : malloc(bytes);
-    if (scratch == NULL) HK_DECLINE(NULL);
+    if (n == 0) {
+        npy_intp shape[NONZERO_2D_DIMENSIONS] = {0, NONZERO_2D_DIMENSIONS};
+        PyObject *pairs = PyArray_SimpleNew(NONZERO_2D_DIMENSIONS, shape, NPY_INTP);
+        PyObject *result = pairs != NULL ? pair_views(pairs) : NULL;
+        if (result == NULL) {
+            PyErr_Clear();
+            HK_DECLINE(NULL);
+        }
+        hk_take(HK_NONZERO_2D_BOOL);
+        return result;
+    }
 
-    npy_intp count = -1;
+    const uint8_t *mask_bytes = (const uint8_t *)PyArray_DATA(mask);
+    const size_t nrows = (size_t)PyArray_DIM(mask, 0);
+    const size_t width = (size_t)PyArray_DIM(mask, 1);
+
+    if ((size_t)n * NONZERO_2D_DIMENSIONS * sizeof(int64_t) <= HK_STACK_SCRATCH_BYTES) {
+        int64_t on_stack[HK_STACK_SCRATCH_BYTES / sizeof(int64_t)];
+        const size_t wrote = hk_fn_nonzero_2d_bool((const bool *)mask_bytes, on_stack, (size_t)n, width);
+        if (wrote == HK_KERNEL_DECLINED) HK_DECLINE(NULL);
+        const npy_intp count = (npy_intp)(wrote / NONZERO_2D_DIMENSIONS);
+        npy_intp shape[NONZERO_2D_DIMENSIONS] = {count, NONZERO_2D_DIMENSIONS};
+        PyObject *pairs = PyArray_SimpleNew(NONZERO_2D_DIMENSIONS, shape, NPY_INTP);
+        PyObject *result = NULL;
+        if (pairs != NULL) {
+            if (count > 0) {
+                memcpy(PyArray_DATA((PyArrayObject *)pairs), on_stack,
+                       (size_t)count * NONZERO_2D_DIMENSIONS * sizeof(int64_t));
+            }
+            result = pair_views(pairs);
+        }
+        if (result == NULL) {
+            PyErr_Clear();
+            HK_DECLINE(NULL);
+        }
+        hk_take(HK_NONZERO_2D_BOOL);
+        return result;
+    }
+
+    size_t count;
     {
         HK_BEGIN_NOGIL(n)
-        if (n == 0) {
-            count = 0;
+        count = hk_mask_count_nonzero(mask_bytes, (size_t)n);
+        HK_END_NOGIL
+    }
+
+    npy_intp shape[NONZERO_2D_DIMENSIONS] = {(npy_intp)count, NONZERO_2D_DIMENSIONS};
+    PyObject *pairs = PyArray_SimpleNew(NONZERO_2D_DIMENSIONS, shape, NPY_INTP);
+    if (pairs == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(NULL);
+    }
+    if (count == 0) {
+        PyObject *result = pair_views(pairs);
+        if (result == NULL) {
+            PyErr_Clear();
+            HK_DECLINE(NULL);
+        }
+        hk_take(HK_NONZERO_2D_BOOL);
+        return result;
+    }
+
+    int64_t *scratch = malloc(NONZERO_2D_BAND_ELEMS * NONZERO_2D_DIMENSIONS * sizeof(int64_t));
+    if (scratch == NULL) {
+        Py_DECREF(pairs);
+        HK_DECLINE(NULL);
+    }
+
+    int64_t *dst = (int64_t *)PyArray_DATA((PyArrayObject *)pairs);
+    size_t placed = 0;
+    bool ok = true;
+    {
+        HK_BEGIN_NOGIL(n)
+        if (width <= NONZERO_2D_BAND_ELEMS) {
+            const size_t band_rows = NONZERO_2D_BAND_ELEMS / width;
+            for (size_t r = 0; r < nrows; r += band_rows) {
+                const size_t this_rows = nrows - r < band_rows ? nrows - r : band_rows;
+                const size_t band_elems = this_rows * width;
+                const size_t wrote = hk_fn_nonzero_2d_bool((const bool *)(mask_bytes + r * width), scratch,
+                                                           band_elems, width);
+                if (wrote == HK_KERNEL_DECLINED) {
+                    ok = false;
+                    break;
+                }
+                const size_t found = wrote / NONZERO_2D_DIMENSIONS;
+                if (found > count - placed) {
+                    ok = false;
+                    break;
+                }
+                if (found > 0) {
+                    nonzero_2d_copy_shift(dst + placed * NONZERO_2D_DIMENSIONS, scratch, found, (int64_t)r, 0);
+                    placed += found;
+                }
+            }
         } else {
-            const size_t width = (size_t)PyArray_DIM(mask, 1);
-            const size_t wrote = hk_fn_nonzero_2d_bool(PyArray_DATA(mask), scratch, (size_t)n, width);
-            if (wrote != HK_KERNEL_DECLINED) count = (npy_intp)(wrote / NONZERO_2D_DIMENSIONS);
+            for (size_t r = 0; r < nrows && ok; r++) {
+                const uint8_t *row_ptr = mask_bytes + r * width;
+                for (size_t c = 0; c < width; c += NONZERO_2D_BAND_ELEMS) {
+                    const size_t chunk_elems = width - c < NONZERO_2D_BAND_ELEMS ? width - c : NONZERO_2D_BAND_ELEMS;
+                    const size_t wrote = hk_fn_nonzero_2d_bool((const bool *)(row_ptr + c), scratch, chunk_elems,
+                                                               chunk_elems);
+                    if (wrote == HK_KERNEL_DECLINED) {
+                        ok = false;
+                        break;
+                    }
+                    const size_t found = wrote / NONZERO_2D_DIMENSIONS;
+                    if (found > count - placed) {
+                        ok = false;
+                        break;
+                    }
+                    if (found > 0) {
+                        nonzero_2d_copy_shift(dst + placed * NONZERO_2D_DIMENSIONS, scratch, found, (int64_t)r,
+                                              (int64_t)c);
+                        placed += found;
+                    }
+                }
+            }
         }
         HK_END_NOGIL
     }
-    npy_intp shape[NONZERO_2D_DIMENSIONS] = {count, NONZERO_2D_DIMENSIONS};
-    PyObject *pairs = count >= 0 ? PyArray_SimpleNew(NONZERO_2D_DIMENSIONS, shape, NPY_INTP) : NULL;
-    PyObject *result = NULL;
-    if (pairs != NULL) {
-        memcpy(PyArray_DATA((PyArrayObject *)pairs), scratch, (size_t)count * NONZERO_2D_DIMENSIONS * sizeof(int64_t));
-        result = pair_views(pairs);
+    free(scratch);
+    if (!ok || placed != count) {
+        Py_DECREF(pairs);
+        HK_DECLINE(NULL);
     }
-    if (scratch != on_stack) free(scratch);
+    PyObject *result = pair_views(pairs);
     if (result == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);
