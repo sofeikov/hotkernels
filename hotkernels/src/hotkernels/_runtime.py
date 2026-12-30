@@ -146,6 +146,9 @@ class _Runtime:
         # `(hook.name, active_probes)` -> None for NumPy hooks or weakref to the module.
         self.verified: dict[tuple[str, tuple], object | None] = {}
         self.on_deferred_import: Callable[[str], None] | None = None
+        # Monotonic generation bumped on every direct user `install()` or `uninstall()` call.
+        # Used by `fuse` to avoid uninstalling or reverting an installation the program owns.
+        self.install_generation: int = 0
 
 
 # The single process-wide runtime container.

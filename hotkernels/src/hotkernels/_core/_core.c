@@ -553,6 +553,15 @@ refresh_graph_cache(void)
     graph_cache_valid = 1;
 }
 
+static int
+has_on_deferred(void)
+{
+    if (!graph_cache_valid) {
+        refresh_graph_cache();
+    }
+    return cached_on_deferred != NULL;
+}
+
 #if PY_VERSION_HEX >= 0x030C0000
 static int
 dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject *key, PyObject *new_value)
@@ -912,6 +921,33 @@ cell_of(PyObject *lazy)
         PyObject_GC_Track(lazy);
     }
     return cell;
+}
+
+/* Return a LazyArray holding `value`, preserving `exposed=True` when `target` is exposed.
+ * Steals the reference to `value`. Returns a new reference, or NULL on error. */
+static PyObject *
+lazy_view_holding(PyObject *target, PyObject *value, int strict)
+{
+    int target_exposed = 0;
+    PyObject *t_held = SLOT(target, lazy_at[L_HELD]);
+    if (t_held != NULL && Py_TYPE(t_held) == Cell) {
+        PyObject *t_node = SLOT(t_held, cell_at[C_NODE]);
+        if (t_node != NULL && Py_TYPE(t_node) == Node && SLOT(t_node, node_at[N_EXPOSED]) == Py_True) {
+            target_exposed = 1;
+        }
+    }
+    PyObject *lazy = lazy_holding(value, 1, strict);
+    if (lazy == NULL || !target_exposed) {
+        return lazy;
+    }
+    PyObject *cell = cell_of(lazy);
+    if (cell == NULL) {
+        Py_DECREF(lazy);
+        return NULL;
+    }
+    PyObject *node = SLOT(cell, cell_at[C_NODE]);
+    Py_SETREF(SLOT(node, node_at[N_EXPOSED]), Py_NewRef(Py_True));
+    return lazy;
 }
 
 /* `array._Step(...)`, with every field given. */
@@ -1592,7 +1628,17 @@ ready_now(PyObject *operation, PyObject *args, PyObject *kwargs, PyObject *shape
             return 0;
         }
     }
-    if (kind != view_kind) {
+    if (kind == view_kind) {
+        if (nargs >= 1 && has_on_deferred()) {
+            PyObject *arg0 = PyTuple_GET_ITEM(args, 0);
+            if (Py_TYPE(arg0) == Node && has_value(arg0)) {
+                PyObject *mem = SLOT(arg0, node_at[N_VALUE]);
+                if (Py_TYPE(mem) == Ndarray && !PyArray_ISWRITEABLE((PyArrayObject *)mem)) {
+                    return 0;
+                }
+            }
+        }
+    } else {
         int small = 1;
         Py_ssize_t size = 1;
         for (Py_ssize_t axis = 0; small && axis < PyTuple_GET_SIZE(shape); axis++) {
@@ -5225,6 +5271,12 @@ item_now(PyObject *target, PyObject *index, PyFrameObject *frame)
     if (Py_TYPE(memory) != Ndarray || !value_admissible(memory)) {
         goto done;
     }
+    /* When async background dispatch is active, an exposed array's WRITEABLE flag may be
+     * temporarily cleared while a worker reads it. Defer slicing instead of snapping a view
+     * that would permanently inherit writeable=False. */
+    if (!PyArray_ISWRITEABLE((PyArrayObject *)memory) && has_on_deferred()) {
+        goto done;
+    }
     value = element_read(memory, index);
     if (value == NULL) {
         goto fail;
@@ -5244,7 +5296,7 @@ item_now(PyObject *target, PyObject *index, PyFrameObject *frame)
             goto fail;
         }
         if (!watched) {
-            result = lazy_holding(value, 1, strict);
+            result = lazy_view_holding(target, value, strict);
             value = NULL; /* Stolen. */
             goto done;
         }
@@ -5281,7 +5333,7 @@ item_now(PyObject *target, PyObject *index, PyFrameObject *frame)
         goto fail;
     }
     if (!observed) {
-        result = lazy_holding(value, 1, strict);
+        result = lazy_view_holding(target, value, strict);
         value = NULL; /* Stolen. */
         goto done;
     }
@@ -5341,6 +5393,10 @@ view_now(PyObject *target, PyObject *operation, PyObject *name, PyFrameObject *f
     if (Py_TYPE(memory) != Ndarray || !value_admissible(memory)) {
         goto done;
     }
+    /* Defer views of temporarily write-guarded arrays while async dispatch is active. */
+    if (!PyArray_ISWRITEABLE((PyArrayObject *)memory) && has_on_deferred()) {
+        goto done;
+    }
     /* `np.transpose(x)` with no axes is `x.transpose()`, which NumPy's function reaches through two more calls. */
     value = PyObject_CallMethodNoArgs(memory, s_transpose);
     if (value == NULL) {
@@ -5354,7 +5410,7 @@ view_now(PyObject *target, PyObject *operation, PyObject *name, PyFrameObject *f
         goto fail;
     }
     if (!observed) {
-        result = lazy_holding(value, 1, strict); /* As for `x[index]`: see `item_now`. */
+        result = lazy_view_holding(target, value, strict); /* As for `x[index]`: see `item_now`. */
         value = NULL; /* Stolen. */
         goto done;
     }

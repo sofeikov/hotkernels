@@ -27,6 +27,7 @@ import importlib
 import importlib.abc
 import importlib.metadata
 import logging
+import os
 import sys
 import threading
 import weakref
@@ -36,7 +37,7 @@ import numpy as np
 
 from . import replay
 from ._runtime import RUNTIME as _runtime, _Config, _EnabledScope, _State
-from ._threads import DEFAULT_THREADS, resolve_threads as _resolve_threads
+from ._threads import DEFAULT_THREADS, THREADS_ENV, resolve_threads as _resolve_threads
 from .environment import BINDING_MODULE, unsupported_reason
 from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, SCIPY_HOOKS, SCIPY_SPECIAL_MODULE, Hook, Probe, describe
 from .lazy import (
@@ -909,6 +910,7 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
             _runtime.base = _Config(_state.inexact, _state.bottleneck, _state.replay, _state.threads)
         else:
             _runtime.base = None
+        _runtime.install_generation += 1
 
 
 def uninstall() -> None:
@@ -920,6 +922,108 @@ def uninstall() -> None:
         _runtime.base = None
         _runtime.scopes.clear()
         _apply_uninstall()
+        _runtime.install_generation += 1
+
+
+def _fuse_configure_install(
+    inexact: bool,
+    threads: int | None,
+    owner_gen: int | None,
+    installed_here: bool,
+    prev_config: _Config | None,
+) -> tuple[int | None, bool, _Config | None]:
+    """Install or update package settings on behalf of `fuse.enable()` without claiming user installs.
+
+    Does not increment `_runtime.install_generation`, so a later direct user call to
+    `install()` or `uninstall()` supersedes `fuse`'s ownership cleanly. When hotkernels
+    is already installed by user code, preserves the user's `bottleneck` and `replay`
+    settings (and their `threads` when `threads is None` and `HOTKERNELS_THREADS` is unset)
+    and returns their prior `_Config` so `fuse.disable()` can restore it without uninstalling.
+
+    Args:
+        inexact: Desired `inexact` mode for eager hooks.
+        threads: Explicit `threads` passed to `fuse.enable()`, or None.
+        owner_gen: Generation previously owned by `fuse`, or None.
+        installed_here: Whether `fuse` originally installed the package for `owner_gen`.
+        prev_config: User `_Config` saved before `fuse` modified an existing install, or None.
+
+    Returns:
+        Updated `(owner_gen, installed_here, prev_config)` tuple for `fuse` to store.
+    """
+    with _runtime.lock:
+        gen = _runtime.install_generation
+        still_owned = owner_gen is not None and owner_gen == gen
+        if not _state.installed:
+            resolved = _resolve_threads(threads)
+            _apply_install(inexact, True, False, resolved)
+            if _state.installed:
+                if not _runtime.scopes:
+                    _runtime.base = _Config(_state.inexact, _state.bottleneck, _state.replay, _state.threads)
+                return gen, True, None
+            if not _runtime.scopes:
+                _runtime.base = None
+            return None, False, None
+        if still_owned:
+            next_installed_here = installed_here
+            next_prev = prev_config
+        else:
+            next_installed_here = False
+            next_prev = (
+                _runtime.base
+                if _runtime.base is not None
+                else _Config(_state.inexact, _state.bottleneck, _state.replay, _state.threads)
+            )
+        if threads is not None or os.environ.get(THREADS_ENV):
+            target_threads = _resolve_threads(threads)
+        elif still_owned and installed_here:
+            target_threads = _resolve_threads(None)
+        else:
+            target_threads = _state.threads
+        _apply_install(inexact, _state.bottleneck, _state.replay, target_threads)
+        if _state.installed and not _runtime.scopes:
+            _runtime.base = _Config(_state.inexact, _state.bottleneck, _state.replay, _state.threads)
+        return gen, next_installed_here, next_prev
+
+
+def _fuse_release_install(
+    owner_gen: int | None,
+    installed_here: bool,
+    prev_config: _Config | None,
+) -> None:
+    """Undo package changes made by `fuse.enable()` if the program has not taken ownership.
+
+    Args:
+        owner_gen: Generation recorded when `fuse.enable()` configured the package, or None.
+        installed_here: True when `fuse.enable()` installed the package itself.
+        prev_config: Prior user `_Config` to restore when `fuse.enable()` modified a user install.
+    """
+    with _runtime.lock:
+        if owner_gen is None or _runtime.install_generation != owner_gen:
+            return
+        if installed_here:
+            _runtime.base = None
+            if not _runtime.scopes:
+                _apply_uninstall()
+        elif prev_config is not None:
+            _runtime.base = prev_config
+            if not _runtime.scopes:
+                _apply_install(
+                    prev_config.inexact,
+                    prev_config.bottleneck,
+                    prev_config.replay,
+                    prev_config.threads,
+                )
+
+
+def _fuse_record_unsupported() -> None:
+    """Record an unsupported-environment reason on package state without installing hooks."""
+    with _runtime.lock:
+        if _state.installed:
+            return
+        reason = unsupported_reason()
+        if reason:
+            _state.reset(unsupported=reason)
+            log.info("hotkernels is not installed: %s", reason)
 
 
 @contextlib.contextmanager

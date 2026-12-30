@@ -13,6 +13,8 @@ from typing import Any
 
 import numpy as np
 
+from .. import environment
+
 log = logging.getLogger(__name__)
 
 # Maximum dynamic affine index terms supported per axis in C TapeOp / BufSpec.
@@ -29,7 +31,10 @@ _FREE_THREADED_VAR = "Py_GIL_DISABLED"
 _replay: Any = None
 _fused: Any = None
 _REPLAY_UNSUPPORTED_REASON: str | None = None
-if sys.implementation.name != "cpython":
+_ENV_UNSUPPORTED = environment.unsupported_reason()
+if _ENV_UNSUPPORTED is not None:
+    _REPLAY_UNSUPPORTED_REASON = _ENV_UNSUPPORTED
+elif sys.implementation.name != "cpython":
     _REPLAY_UNSUPPORTED_REASON = f"needs CPython, and this is {sys.implementation.name}"
 elif sysconfig.get_config_var(_FREE_THREADED_VAR):
     _REPLAY_UNSUPPORTED_REASON = "free-threaded Python is not supported"

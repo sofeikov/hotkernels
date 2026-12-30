@@ -26,6 +26,7 @@ from typing import Any
 
 import numpy as np
 
+from . import environment
 from .lazy import array as lazy_array
 from .lazy import graph as lazy_graph
 from .lazy import replay_admission
@@ -901,13 +902,18 @@ def _compile(
 
 def unsupported_reason() -> str | None:
     """Say why PEP 523 replay is unavailable in this interpreter, or None when supported."""
-    if supported():
+    env_reason = environment.unsupported_reason()
+    if env_reason is not None:
+        return env_reason
+    if _replay is not None and bool(_replay.supported()):
         return None
     return _REPLAY_UNSUPPORTED_REASON or "the replay extension module is not available"
 
 
 def supported() -> bool:
-    """Return True if PEP 523 replay is supported on this CPython build."""
+    """Return True if PEP 523 replay is supported on this CPython build and processor."""
+    if environment.unsupported_reason() is not None:
+        return False
     return _replay is not None and bool(_replay.supported())
 
 
@@ -918,9 +924,9 @@ def enable(warmup: int = DEFAULT_WARMUP) -> bool:
         warmup: Number of calls before tracing a hot function (default 2).
 
     Returns:
-        True if enabled, False if unsupported on this Python version.
+        True if enabled, False if unsupported on this Python version or processor.
     """
-    if _replay is None:
+    if not supported():
         return False
     return bool(_replay.enable(_trace_and_compile, warmup))
 

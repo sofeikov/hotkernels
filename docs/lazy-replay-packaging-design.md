@@ -31,9 +31,9 @@ Power users and diagnostics can call `hotkernels.replay` directly without touchi
 
 | Function | Purpose |
 |---|---|
-| `supported() -> bool` | Return `True` when `_replay` is built and active for this Python build. |
-| `unsupported_reason() -> str \| None` | Return why replay is unavailable, or `None` when supported. |
-| `enable(warmup: int = 2) -> bool` | Install the PEP 523 frame hook. Return `False` on unsupported builds. |
+| `supported() -> bool` | Return `True` when `_replay` is built and active for this Python build and processor (`environment.unsupported_reason()` is `None`). |
+| `unsupported_reason() -> str \| None` | Return why replay is unavailable (processor, platform, Python, NumPy, or extension), or `None` when supported. |
+| `enable(warmup: int = 2) -> bool` | Install the PEP 523 frame hook. Return `False` on unsupported builds or processors. |
 | `disable() -> None` | Restore the previous frame-evaluation function. |
 | `is_enabled() -> bool` | Return whether replay is active in this interpreter. |
 | `clear() -> None` | Drop all cached tapes and code-object metadata. |

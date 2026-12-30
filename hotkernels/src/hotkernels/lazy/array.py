@@ -1691,6 +1691,8 @@ def _write(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict, 
         lazies = _lazies_in((args, kwargs))
         for lazy in lazies:
             _ = lazy._node
+        if evaluate.before_write is not None:
+            evaluate.before_write()
         evaluate.compute_pending(trigger)
         for target in targets:
             _materialize_cell_for_write(target, trigger)
@@ -3262,6 +3264,8 @@ def _in_place_now(apply: Callable[[Any, Any], Any], symbol: str, target: "LazyAr
     for lazy in other_lazies:
         _ = lazy._node
     _ = target._node
+    if evaluate.before_write is not None:
+        evaluate.before_write()
     evaluate.compute_pending(trigger)
     _materialize_cell_for_write(target, trigger)
     needed = [target._node] + [lazy._node for lazy in other_lazies]
@@ -3463,9 +3467,13 @@ class LazyArray:
     def _expose(self) -> None:
         """Note that the array's memory is known outside the layer from now on, so a write into it is made at once."""
         cell_node = self._cell.node
+        if evaluate.before_expose is not None and cell_node.operation is None and cell_node.failure is None:
+            evaluate.before_expose(cell_node.value)
         compressed.materialize_node(cell_node, expose=True)
         seen = self._seen
         if type(seen) is tuple and seen[1] is not cell_node:
+            if evaluate.before_expose is not None and seen[1].operation is None and seen[1].failure is None:
+                evaluate.before_expose(seen[1].value)
             compressed.materialize_node(seen[1], expose=True)
 
     # ---- Known without computing.
