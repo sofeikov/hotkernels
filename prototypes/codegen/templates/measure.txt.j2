@@ -1,0 +1,13 @@
+{{ processor }}, {{ size }} inputs, {{ threads }} thread{{ "" if threads == 1 else "s" }}. Quickest of {{ rounds }} rounds, in ms.
+
+{{ "%-18s %9s %9s %9s %9s | %8s %8s | %5s %7s | %8s %8s"|format("program", "NumPy", "kernels", "loops", "every", "loops x", "every x", "loops", "nodes", "first", "pays in") }}
+{% for row in rows -%}
+{{ "%-18s %9.3f %9.3f %9.3f %9.3f | %8.2f %8.2f | %5d %7d | %8.1f %8s"|format(row.name, row.ms.numpy, row.ms.kernels, row.ms.loops, row.ms.every, row.ms.kernels / row.ms.loops, row.ms.kernels / row.ms.every, row.ran, row.nodes, row.first, row.pays_in) }}
+{% endfor %}
+kernels  the lazy run with fusion, as it is without generated loops
+loops    generated loops for the regions that take more than one pass without them
+every    generated loops for every region of two operations or more
+x        how many times faster than "kernels"
+loops    how many generated loops ran in one run of the program, and the operations computed in them
+first    the first run with "loops", which compiles them
+pays in  runs after which compiling has cost less than it saved
