@@ -3570,7 +3570,8 @@ def _errstate_flags(errstate: dict | None) -> tuple[int, int]:
             bits |= bit
             if action != WARNED:
                 hard |= bit
-    _watched[id(errstate)] = (errstate, bits, hard)
+    if getattr(errstate, "call", None) is None:
+        _watched[id(errstate)] = (errstate, bits, hard)
     return bits, hard
 
 
