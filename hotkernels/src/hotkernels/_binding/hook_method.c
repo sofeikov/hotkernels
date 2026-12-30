@@ -32,10 +32,6 @@
 #include <immintrin.h>
 #endif
 
-#if defined(__x86_64__)
-#include <immintrin.h>
-#endif
-
 // The methods that are hooked, as indices into `methods`.
 enum { M_ASTYPE, M_SUM, M_MEAN, M_VAR, M_STD, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
        M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_TAKE, M_PUT, M_COUNT };

@@ -9937,8 +9937,8 @@ def argext_rows_cases(name: str) -> Iterator[Case]:
 UNIQUE_FREE_SPAN = 256
 # Wide-range radix deduplication thresholds (UNIQUE_RADIX_* in hook_function.c).
 UNIQUE_RADIX_MIN_N = 256
-UNIQUE_RADIX_SAMPLE = 64
-UNIQUE_RADIX_MIN_DISTINCT = 16
+UNIQUE_RADIX_SAMPLE = 256
+UNIQUE_RADIX_MIN_DISTINCT = 248
 # Element counts of the sweep over ranges: either side of the free range, of
 # the size from which the lock is released, and of the kernel's chunk of 64.
 UNIQUE_SIZES = (1, 2, 16, 63, 64, 65, 255, 256, 257, 1000, 8191, 8192, 8193, 100003)
