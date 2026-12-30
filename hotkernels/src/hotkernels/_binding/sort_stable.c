@@ -363,9 +363,16 @@ hk_sort_keys hk_argsort_keys_of(int type_num) {
     return type_num == NPY_DATETIME || type_num == NPY_TIMEDELTA ? HK_KEYS_TIME : hk_sort_keys_of(type_num);
 }
 
+// True when `keys` is a floating-point key kind whose integer bit ordering
+// diverges from float comparisons when FTZ/DAZ flushes subnormals to zero.
+static inline bool stable_is_float(hk_sort_keys keys) {
+    return keys == HK_KEYS_F64 || keys == HK_KEYS_F32;
+}
+
 hk_stable_plan hk_stable_look_spread(hk_sort_keys keys, const void *data, npy_intp n, bool *spread) {
     stable_run run;
     *spread = false;
+    if (stable_is_float(keys) && hk_ftz_enabled()) return HK_STABLE_LEAVE;
     const stable_order ascending = keys == HK_KEYS_F64    ? stable_ascending_f64(data, n, &run)
                                    : keys == HK_KEYS_I64  ? stable_ascending_i64(data, n, &run)
                                    : keys == HK_KEYS_U64  ? stable_ascending_u64(data, n, &run)
@@ -1222,7 +1229,7 @@ static bool sort_stable_writes(PyArrayObject *x, size_t elem) {
 
 PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys) {
     npy_intp n = PyArray_SIZE(x);
-    if (n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n)) return NULL;
+    if ((stable_is_float(keys) && hk_ftz_enabled()) || n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n)) return NULL;
     const size_t elem = hk_sort_elem_size(keys);
     const char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
@@ -1302,7 +1309,8 @@ PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys) {
 int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys) {
     const npy_intp n = PyArray_SIZE(x);
     const size_t elem = hk_sort_elem_size(keys);
-    if (n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n) || !sort_stable_writes(x, elem)) return 0;
+    if ((stable_is_float(keys) && hk_ftz_enabled()) || n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n) ||
+        !sort_stable_writes(x, elem)) return 0;
     char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
     const bool in_place = stride == (npy_intp)elem && PyArray_ISALIGNED(x);
@@ -1375,7 +1383,7 @@ int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys) {
 // ---------------------------------------------------------------- lexsort
 
 bool hk_lexsort_key(hk_sort_keys keys, const void *v, npy_intp *tosort, npy_intp n) {
-    if (n < LEXSORT_MIN_N || !hk_stable_fits(n)) return false;
+    if ((stable_is_float(keys) && hk_ftz_enabled()) || n < LEXSORT_MIN_N || !hk_stable_fits(n)) return false;
     uint64_t *memory = hk_stable_memory(keys, n);
     if (memory == NULL) return false;
     const bool is_32 = hk_sort_keys_is_32(keys);

@@ -472,7 +472,7 @@ static sort_rows_type sort_rows_type_of(PyObject *array) {
     const npy_intp rows = PyArray_DIM(a, 0), cols = PyArray_DIM(a, 1);
     if (rows < 1 || cols < 1 || cols > SORT_ROWS_MAX_COLS) return SORT_ROWS_NONE;
     switch (PyArray_TYPE(a)) {
-    case NPY_DOUBLE: return SORT_ROWS_F64;
+    case NPY_DOUBLE: return hk_ftz_enabled() ? SORT_ROWS_NONE : SORT_ROWS_F64;
 #if NPY_SIZEOF_LONG == 8
     case NPY_LONG: return SORT_ROWS_I64;
 #endif

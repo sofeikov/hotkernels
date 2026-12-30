@@ -624,6 +624,27 @@ static inline bool hk_float_flags_reported(void) {
 #endif
 }
 
+// True when the calling thread has flush-to-zero or denormals-are-zero mode
+// enabled: MXCSR.FTZ (bit 15, 0x8000) or MXCSR.DAZ (bit 6, 0x0040) on x86-64,
+// or FPCR.FZ (bit 24) on ARM64. Hooks and helpers that inspect float bits with
+// integer instructions, rely on exact -0.0 bit checks, or otherwise diverge
+// from NumPy on subnormals fall back to NumPy when this returns true. One
+// control-register read (~1 cycle) on the normal path.
+#ifndef HK_FTZ_ENABLED_DEFINED
+#define HK_FTZ_ENABLED_DEFINED
+static inline bool hk_ftz_enabled(void) {
+#if defined(__x86_64__)
+    return __builtin_expect((_mm_getcsr() & 0x8040u) != 0, 0);
+#elif defined(__aarch64__)
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return __builtin_expect((fpcr & (1ULL << 24)) != 0, 0);
+#else
+    return false;
+#endif
+}
+#endif
+
 // Convert a Python float or a Python int to a double, as NumPy does when such
 // a value is stored into a float64 array: an int is rounded to the nearest
 // double. Returns false, with no exception set, for anything else, including
