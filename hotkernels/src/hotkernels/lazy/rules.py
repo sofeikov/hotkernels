@@ -1359,8 +1359,8 @@ def _element_type(kind: str, operation: Callable[..., Any], args: tuple, kwargs:
             return resolved
     if kind == NONZERO:
         return np.flatnonzero(probe(args[0])).dtype  # The three answer with one type, and `np.nonzero` with a tuple.
-    with np.errstate(all="ignore"), warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # A probe holds zeros: 0 / 0 is not the user's doing.
+    with np.errstate(all="ignore"), graph.suppress_warnings():
+        # A probe holds zeros: 0 / 0 is not the user's doing.
         operands = len(_array_operands(kind, operation, args))
         return np.result_type(operation(*(probe(arg) for arg in args[:operands]), *args[operands:], **kwargs))
 
