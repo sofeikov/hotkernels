@@ -94,6 +94,19 @@ PyObject *hk_scalar(int type_num, void *value) {
     return scalar;
 }
 
+// Allocate a C-contiguous array of `ndim` dimensions `dims`, preserving `src`'s
+// dtype metadata when it carries any. Plain dtypes (metadata == NULL) take the
+// PyArray_SimpleNew fast path.
+static inline PyObject *new_array_like_dtype(int ndim, const npy_intp *dims,
+                                             PyArrayObject *src, int type_num) {
+    PyArray_Descr *descr = PyArray_DESCR(src);
+    if (__builtin_expect(PyDataType_METADATA(descr) != NULL, 0)) {
+        Py_INCREF(descr);
+        return PyArray_NewFromDescr(&PyArray_Type, descr, ndim, (npy_intp *)dims, NULL, NULL, 0, NULL);
+    }
+    return PyArray_SimpleNew(ndim, dims, type_num);
+}
+
 bool hk_bind_arguments(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
                        const char *const *names, Py_ssize_t count,
                        Py_ssize_t max_positional, PyObject **bound) {
@@ -342,7 +355,7 @@ static PyObject *call_argmin(HK_VECTORCALL_PARAMETERS) {
 static HK_NOINLINE PyObject *try_count_nonzero(PyObject *array) {
     hk_kernel kernel;
     if (hk_is_flat(array, NPY_INT64)) kernel = HK_COUNT_NONZERO_I64;
-    else if (hk_is_flat(array, NPY_DOUBLE)) kernel = HK_COUNT_NONZERO_F64;
+    else if (hk_is_flat(array, NPY_DOUBLE) && !hk_ftz_enabled()) kernel = HK_COUNT_NONZERO_F64;
     else HK_DECLINE(NULL);
     PyArrayObject *a = (PyArrayObject *)array;
     const npy_intp n = PyArray_SIZE(a);
@@ -551,20 +564,19 @@ static PyObject *call_sum(HK_VECTORCALL_PARAMETERS) {
 // --------------------------------------------------------------- histogram
 
 // Fetch numpy.linspace and build the keywords it is called with. Returns
-// false with no exception set if either fails.
+// false with the Python exception still set if any call fails.
 static bool prepare_linspace(void) {
     if (numpy_linspace != NULL) return true;
     PyObject *numpy = PyImport_ImportModule("numpy");
     PyObject *linspace = numpy ? PyObject_GetAttrString(numpy, "linspace") : NULL;
-    PyObject *keywords = PyDict_New();
-    PyObject *float64 = (PyObject *)PyArray_DescrFromType(NPY_DOUBLE);
+    PyObject *keywords = linspace ? PyDict_New() : NULL;
+    PyObject *float64 = keywords ? (PyObject *)PyArray_DescrFromType(NPY_DOUBLE) : NULL;
     Py_XDECREF(numpy);
-    if (linspace == NULL || keywords == NULL || PyDict_SetItemString(keywords, "dtype", float64) != 0) {
-        PyErr_Clear();
+    if (float64 == NULL || PyDict_SetItemString(keywords, "dtype", float64) != 0) {
         Py_XDECREF(linspace);
         Py_XDECREF(keywords);
-        Py_DECREF(float64);
-        HK_DECLINE(false);
+        Py_XDECREF(float64);
+        return false;
     }
     Py_DECREF(float64);
     numpy_linspace = linspace;
@@ -575,21 +587,35 @@ static bool prepare_linspace(void) {
 // Work out the two outer bin edges of a histogram call, as new references to
 // the objects NumPy itself would use: the caller's `range` values, or the
 // array's minimum and maximum when no range was given. `lo` and `hi` receive
-// them as doubles. Returns false, with no exception set, when the range is
-// one NumPy treats specially: not a tuple of two plain numbers, not finite,
-// empty, reversed, or wider than a double can hold. NumPy then widens it,
-// warns or raises, and the call is its own.
+// them as doubles. Returns false with no exception set when the range is one
+// NumPy treats specially (not a tuple of two plain numbers, not finite, empty,
+// reversed, or wider than a double can hold). Propagates any Python exception
+// raised while finding the minimum or maximum (such as KeyboardInterrupt or a
+// signal handler exception).
 static bool histogram_range(PyObject *array, PyObject *range, PyObject **first, PyObject **last,
                             double *lo, double *hi) {
     *first = *last = NULL;
     if (hk_is_absent(range)) {
         if (PyArray_SIZE((PyArrayObject *)array) == 0) HK_DECLINE(false);
         *first = PyObject_CallMethod(array, "min", NULL);
+        if (*first == NULL) return false;
         *last = PyObject_CallMethod(array, "max", NULL);
-        if (*first == NULL || *last == NULL) goto fail;
+        if (*last == NULL) {
+            Py_CLEAR(*first);
+            return false;
+        }
         *lo = PyFloat_AsDouble(*first);
+        if (*lo == -1.0 && PyErr_Occurred()) {
+            Py_CLEAR(*first);
+            Py_CLEAR(*last);
+            return false;
+        }
         *hi = PyFloat_AsDouble(*last);
-        if (PyErr_Occurred()) goto fail;
+        if (*hi == -1.0 && PyErr_Occurred()) {
+            Py_CLEAR(*first);
+            Py_CLEAR(*last);
+            return false;
+        }
     } else {
         if (!PyTuple_CheckExact(range) || PyTuple_GET_SIZE(range) != 2) HK_DECLINE(false);
         if (!hk_as_exact_double(PyTuple_GET_ITEM(range, 0), lo) || !hk_as_exact_double(PyTuple_GET_ITEM(range, 1), hi)) HK_DECLINE(false);
@@ -600,31 +626,24 @@ static bool histogram_range(PyObject *array, PyObject *range, PyObject **first, 
     // is left to NumPy before anything here has computed with the range, so
     // that each warning is issued once.
     if (isfinite(*lo) && isfinite(*hi) && *lo < *hi && isfinite(*hi - *lo)) return true;
-fail:
-    PyErr_Clear();
     Py_CLEAR(*first);
     Py_CLEAR(*last);
     HK_DECLINE(false);
 }
 
 // Build the bin edges exactly as np.histogram does, with the same call to
-// np.linspace, so they are identical by construction. Returns NULL with no
-// exception set if that fails or if the edges are not strictly increasing:
-// NumPy raises "Too many bins for data range" then, and the kernel would
-// return counts (issue 9).
+// np.linspace, so they are identical by construction. Propagates any Python
+// exception from np.linspace (including signal handler exceptions) and raises
+// NumPy's ValueError directly when the edges are not strictly increasing so
+// that np.linspace is never called a second time (which would emit any
+// floating-point warnings twice).
 static PyObject *histogram_edges(PyObject *first, PyObject *last, Py_ssize_t bins) {
-    if (!prepare_linspace()) HK_DECLINE(NULL);
+    if (!prepare_linspace()) return NULL;
     PyObject *positional = Py_BuildValue("(OOn)", first, last, bins + 1);
-    if (positional == NULL) {
-        PyErr_Clear();
-        HK_DECLINE(NULL);
-    }
+    if (positional == NULL) return NULL;
     PyObject *edges = PyObject_Call(numpy_linspace, positional, linspace_keywords);
     Py_DECREF(positional);
-    if (edges == NULL) {
-        PyErr_Clear();
-        HK_DECLINE(NULL);
-    }
+    if (edges == NULL) return NULL;
     if (!hk_is_flat_1d(edges, NPY_DOUBLE) || PyArray_SIZE((PyArrayObject *)edges) != bins + 1) {
         Py_DECREF(edges);
         HK_DECLINE(NULL);
@@ -633,7 +652,10 @@ static PyObject *histogram_edges(PyObject *first, PyObject *last, Py_ssize_t bin
     for (Py_ssize_t i = 0; i < bins; i++) {
         if (!(e[i] < e[i + 1])) {
             Py_DECREF(edges);
-            HK_DECLINE(NULL);
+            PyErr_Format(PyExc_ValueError,
+                         "Too many bins for data range. Cannot create %zd finite-sized bins.",
+                         bins);
+            return NULL;
         }
     }
     return edges;
@@ -659,17 +681,14 @@ static HK_NOINLINE PyObject *try_histogram(PyObject *const *args, Py_ssize_t nar
             HK_DECLINE(NULL);
         }
     }
-    if (bins < 1) HK_DECLINE(NULL);
+    if (bins < 1 || bins == PY_SSIZE_T_MAX) HK_DECLINE(NULL);
 
     // NumPy makes this view before anything else, and takes the minimum, the
     // maximum and the counts from it. So it reads the array as it is now, even
     // when Python code that runs meanwhile gives `a` another type or shape.
     PyArrayObject *a = (PyArrayObject *)bound[A];
     PyArrayObject *view = (PyArrayObject *)PyArray_Ravel(a, NPY_CORDER);
-    if (view == NULL) {
-        PyErr_Clear();
-        HK_DECLINE(NULL);
-    }
+    if (view == NULL) return NULL;
     const npy_intp n = PyArray_SIZE(view);
     const void *const data = PyArray_DATA(view);
 
@@ -677,23 +696,24 @@ static HK_NOINLINE PyObject *try_histogram(PyObject *const *args, Py_ssize_t nar
     double lo, hi;
     if (!histogram_range((PyObject *)view, bound[RANGE], &first, &last, &lo, &hi)) {
         Py_DECREF(view);
+        if (PyErr_Occurred()) return NULL;
         HK_DECLINE(NULL);
     }
     PyObject *edges = histogram_edges(first, last, bins);
     Py_DECREF(view);    // kept until here, as NumPy keeps its own
     Py_DECREF(first);
     Py_DECREF(last);
-    if (edges == NULL) HK_DECLINE(NULL);
+    if (edges == NULL) {
+        if (PyErr_Occurred()) return NULL;
+        HK_DECLINE(NULL);
+    }
 
     npy_intp shape = bins;
     PyObject *counts = PyArray_SimpleNew(1, &shape, NPY_INTP);
     PyObject *result = counts ? PyTuple_Pack(2, counts, edges) : NULL;
     Py_DECREF(edges);
     Py_XDECREF(counts);
-    if (result == NULL) {
-        PyErr_Clear();
-        HK_DECLINE(NULL);
-    }
+    if (result == NULL) return NULL;
     // That Python code, a signal handler or the handler of a floating-point
     // error, may also have resized `a`: its memory may have moved or shrunk. The
     // call is then NumPy's. Nothing from here to the kernel runs Python code.
@@ -712,7 +732,7 @@ static HK_NOINLINE PyObject *try_histogram(PyObject *const *args, Py_ssize_t nar
 
 static PyObject *call_histogram(HK_VECTORCALL_PARAMETERS) {
     PyObject *result = try_histogram(args, PyVectorcall_NARGS(nargsf), kwnames);
-    if (result != NULL) return result;
+    if (result != NULL || PyErr_Occurred()) return result;
     hk_pass(HK_OP_HISTOGRAM);
     return functions[F_HISTOGRAM].original(callable, args, nargsf, kwnames);
 }
@@ -1011,6 +1031,24 @@ static HK_NOINLINE PyObject *bincount_codes(PyArrayObject *x, npy_intp minimum) 
     return result;
 }
 
+// Add `a + b` keeping `a` as the first operand of the hardware add instruction
+// so that when both operands are NaN, `a`'s NaN (sign and payload) wins,
+// matching NumPy's `ans[idx] += w[i]`. Plain C `a += b` allows the compiler to
+// commute the operands into `b + a`, which flips the NaN sign bit when a bin
+// mixes NaNs of both signs.
+static inline double hk_add_f64_ordered(double a, double b) {
+#if defined(__aarch64__)
+    double r;
+    __asm__("fadd %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#elif defined(__x86_64__)
+    __asm__("addsd %1, %0" : "+x"(a) : "xm"(b));
+    return a;
+#else
+    return a != a ? a : a + b;
+#endif
+}
+
 // Strict left-to-right weighted bincount accumulation for one index type.
 // Concurrent writes to `x` by another thread cannot write past `out[bins - 1]`
 // because every index is checked against `ubins` as an unsigned integer.
@@ -1021,7 +1059,7 @@ static HK_NOINLINE PyObject *bincount_codes(PyArrayObject *x, npy_intp minimum) 
         if (bins == 1) {                                                                \
             double acc = 0.0;                                                           \
             for (size_t i = 0; i < n; i++) {                                            \
-                if ((utype)x[i] == 0) acc += w[i];                                      \
+                if ((utype)x[i] == 0) acc = hk_add_f64_ordered(acc, w[i]);              \
             }                                                                           \
             out[0] = acc;                                                               \
             return;                                                                     \
@@ -1033,14 +1071,14 @@ static HK_NOINLINE PyObject *bincount_codes(PyArrayObject *x, npy_intp minimum) 
             const uint64_t i2 = (uint64_t)(utype)x[i + 2];                              \
             const uint64_t i3 = (uint64_t)(utype)x[i + 3];                              \
             const double w0 = w[i], w1 = w[i + 1], w2 = w[i + 2], w3 = w[i + 3];        \
-            if (i0 < ubins) out[i0] += w0;                                              \
-            if (i1 < ubins) out[i1] += w1;                                              \
-            if (i2 < ubins) out[i2] += w2;                                              \
-            if (i3 < ubins) out[i3] += w3;                                              \
+            if (i0 < ubins) out[i0] = hk_add_f64_ordered(out[i0], w0);                  \
+            if (i1 < ubins) out[i1] = hk_add_f64_ordered(out[i1], w1);                  \
+            if (i2 < ubins) out[i2] = hk_add_f64_ordered(out[i2], w2);                  \
+            if (i3 < ubins) out[i3] = hk_add_f64_ordered(out[i3], w3);                  \
         }                                                                               \
         for (; i < n; i++) {                                                            \
             const uint64_t idx = (uint64_t)(utype)x[i];                                 \
-            if (idx < ubins) out[idx] += w[i];                                          \
+            if (idx < ubins) out[idx] = hk_add_f64_ordered(out[idx], w[i]);             \
         }                                                                               \
     }
 
@@ -1172,7 +1210,7 @@ static bool isin_test_values(PyObject *test, int type, int64_t values[ISIN_TEST_
         if (count < 1 || count > ISIN_TEST_VALUES) HK_DECLINE(false);
         const void *data = PyArray_DATA((PyArrayObject *)test);
         for (Py_ssize_t i = 0; i < count; i++) {
-            values[i] = type == NPY_INT64 ? ((const int64_t *)data)[i] : ((const int32_t *)data)[i];
+            values[i] = type == NPY_INT64 ? ((const hk_any_i64 *)data)[i] : ((const hk_any_i32 *)data)[i];
         }
     } else if (PyList_CheckExact(test) || PyTuple_CheckExact(test)) {
         count = PySequence_Fast_GET_SIZE(test);
@@ -1203,12 +1241,22 @@ static HK_NOINLINE PyObject *try_isin(PyObject *element, PyObject *test) {
     int64_t values[ISIN_TEST_VALUES];
     if (!isin_test_values(test, type, values)) HK_DECLINE(NULL);
     PyArrayObject *x = (PyArrayObject *)element;
-    PyObject *result = PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_BOOL);
+    const npy_intp n = PyArray_SIZE(x);
+    // NumPy's np.isin calls _isin(...).reshape(element.shape), returning a view
+    // over a 1-D bool array of length `n` (owndata == False, base is that 1-D
+    // ndarray). Matching that keeps .flags.owndata, .base and .resize() exact.
+    PyObject *flat = PyArray_SimpleNew(1, &n, NPY_BOOL);
+    if (flat == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(NULL);
+    }
+    PyArray_Dims dims = {PyArray_DIMS(x), PyArray_NDIM(x)};
+    PyObject *result = PyArray_Newshape((PyArrayObject *)flat, &dims, NPY_CORDER);
+    Py_DECREF(flat);
     if (result == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);
     }
-    const npy_intp n = PyArray_SIZE(x);
     if (type == NPY_INT64) {
         HK_BEGIN_NOGIL(n)
         isin_i64(PyArray_DATA(x), values, PyArray_DATA((PyArrayObject *)result), (size_t)n);
@@ -1651,7 +1699,7 @@ static PyObject *run_clip(PyArrayObject *x, hk_kernel kernel, double lo, double 
     if (in_place) {
         result = Py_NewRef((PyObject *)x);
     } else {
-        result = PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), PyArray_TYPE(x));
+        result = new_array_like_dtype(PyArray_NDIM(x), PyArray_DIMS(x), x, PyArray_TYPE(x));
         if (result == NULL) {
             PyErr_Clear();
             HK_DECLINE(NULL);
@@ -1715,7 +1763,7 @@ static HK_NOINLINE PyObject *try_clip_i64(PyArrayObject *x, PyObject *lo, PyObje
     const npy_intp n = PyArray_SIZE(x);
     int64_t lo64, hi64;
     if (n > CLIP_I64_MAX_N || !hk_as_int64(lo, &lo64) || !hk_as_int64(hi, &hi64) || lo64 > hi64) HK_DECLINE(NULL);
-    PyObject *result = PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_INT64);
+    PyObject *result = new_array_like_dtype(PyArray_NDIM(x), PyArray_DIMS(x), x, NPY_INT64);
     if (result == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);
@@ -1724,6 +1772,14 @@ static HK_NOINLINE PyObject *try_clip_i64(PyArrayObject *x, PyObject *lo, PyObje
     hk_take(HK_CLIP_I64);
     return result;
 }
+
+// Public array flag bits in NumPy's ndarraytypes.h occupy bits 0..14
+// (up to NPY_ARRAY_ENSURENOCOPY = 0x4000). Internal flags such as
+// NPY_ARRAY_WARN_ON_WRITE (1u << 31, set on np.broadcast_arrays views) start
+// at bit 31 and work down. Declining in-place writes when any internal flag is
+// set hands the call to NumPy so PyArray_FailUnlessWriteable emits (or raises
+// under error filters) its DeprecationWarning and clears the flag.
+#define HK_ARRAY_INTERNAL_FLAGS (~0x7FFFu)
 
 // The bounds are compared with islessequal, which raises no flag for a NaN:
 // a NaN bound fails the comparison, as does lo > hi, and both are NumPy's.
@@ -1738,17 +1794,23 @@ HK_NOINLINE PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, P
     if (!hk_is_plain_array(array)) HK_DECLINE(NULL);
     PyArrayObject *x = (PyArrayObject *)array;
     const bool in_place = !hk_is_absent(out);
-    if (in_place && (out != array || !PyArray_ISWRITEABLE(x))) HK_DECLINE(NULL);
+    if (in_place &&
+        (out != array || !PyArray_ISWRITEABLE(x) ||
+         ((unsigned int)PyArray_FLAGS(x) & HK_ARRAY_INTERNAL_FLAGS) != 0)) {
+        HK_DECLINE(NULL);
+    }
     // NumPy returns an empty array without calling the loop; the kernels are
     // never called with n = 0.
     if (PyArray_SIZE(x) < 1) HK_DECLINE(NULL);
     if (hk_is_flat(array, NPY_INT64)) return in_place ? NULL : try_clip_i64(x, lo, hi);
     if (hk_is_flat(array, NPY_FLOAT)) {
+        if (hk_ftz_enabled()) HK_DECLINE(NULL);
         float lo32, hi32;
         if (!clip_bound_f32(lo, &lo32) || !clip_bound_f32(hi, &hi32) || !islessequal(lo32, hi32)) HK_DECLINE(NULL);
         return run_clip(x, HK_CLIP_F32, lo32, hi32, in_place);
     }
     if (hk_is_flat(array, NPY_DOUBLE)) {
+        if (hk_ftz_enabled()) HK_DECLINE(NULL);
         double lo64, hi64;
         if (!clip_bound_f64(lo, &lo64) || !clip_bound_f64(hi, &hi64) || !islessequal(lo64, hi64)) HK_DECLINE(NULL);
         return run_clip(x, HK_CLIP_F64, lo64, hi64, in_place);
@@ -2904,6 +2966,7 @@ static bool median_middle_by_select(const hk_any_f64 *data, size_t n, double mid
 // type. Returns the np.float64 NumPy returns, or NULL with no exception set
 // for a call that is NumPy's.
 static HK_NOINLINE PyObject *try_median(PyArrayObject *x) {
+    if (hk_ftz_enabled()) HK_DECLINE(NULL);
     const npy_intp n = PyArray_SIZE(x);
     // NumPy warns and answers NaN for an empty array.
     if (n < 1 || n > MEDIAN_F64_MAX_N) HK_DECLINE(NULL);
@@ -3445,6 +3508,7 @@ static bool median_middle_by_select_f32(const hk_any_f32 *data, size_t n, float 
 }
 
 static HK_NOINLINE PyObject *try_median_f32(PyArrayObject *x) {
+    if (hk_ftz_enabled()) HK_DECLINE(NULL);
     const npy_intp n = PyArray_SIZE(x);
     if (n < 1 || n > MEDIAN_F64_MAX_N) HK_DECLINE(NULL);
     const hk_any_f32 *data = PyArray_DATA(x);
@@ -4087,8 +4151,10 @@ static bool quantile_lerp_f32_to_f64(float a, float b, double t, double *result)
 }
 
 // Set by prepare_quantile / prepare_percentile to match NumPy 2.3 vs 2.4+ scalar
-// q casting for float32 inputs, and NumPy <= 2.5 vs 2.6+ `_get_gamma`.
+// q casting for float32 inputs, NumPy 2.3 scalar Python int q interpolation,
+// and NumPy <= 2.5 vs 2.6+ `_get_gamma`.
 static bool quantile_f32_casts_scalar_q = false;
+static bool quantile_int_q_interpolates = false;
 static bool percentile_f32_casts_weak_q = false;
 static bool quantile_gamma_uses_floor = false;
 
@@ -4160,9 +4226,38 @@ static int prepare_quantile(PyObject *object) {
     }
     Py_XDECREF(q);
     Py_XDECREF(arr);
+    // NumPy 2.3 converts a scalar Python int q (0 or 1) to float and
+    // interpolates rather than taking the endpoint directly as NumPy 2.4+ does.
+    // On [-1.0, -0.0] at q=1, interpolating yields +0.0 whereas taking the
+    // endpoint yields -0.0 (with no warning emitted).
+    bool int_interpolates = false;
+    if (status == 0) {
+        PyObject *arr2 = PyArray_SimpleNew(1, &n, NPY_DOUBLE);
+        PyObject *q_int = PyLong_FromLong(1);
+        if (arr2 != NULL && q_int != NULL) {
+            double *p2 = PyArray_DATA((PyArrayObject *)arr2);
+            p2[0] = -1.0;
+            p2[1] = -0.0;
+            PyObject *args2[2] = {arr2, q_int};
+            PyObject *res2 = PyObject_Vectorcall(object, args2, 2, NULL);
+            if (res2 != NULL) {
+                if (Py_IS_TYPE(res2, &PyDoubleArrType_Type)) {
+                    int_interpolates = !signbit(PyArrayScalar_VAL(res2, Double));
+                }
+                Py_DECREF(res2);
+            } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+                status = -1;
+            }
+        } else if (PyErr_Occurred() && !hk_is_decline_error()) {
+            status = -1;
+        }
+        Py_XDECREF(q_int);
+        Py_XDECREF(arr2);
+    }
     if (status == 0) {
         PyErr_Clear();
         quantile_f32_casts_scalar_q = casts;
+        quantile_int_q_interpolates = int_interpolates;
         quantile_prepared = true;
     }
     return status;
@@ -4206,8 +4301,8 @@ static int prepare_percentile(PyObject *object) {
 static bool quantile_read(PyObject *given, bool percent, bool input_f32, quantile_q *q) {
     const long whole_max = percent ? PERCENTILE_WHOLE_MAX : QUANTILE_WHOLE_MAX;
     PyObject *const *items = NULL;
-    const double *numbers = NULL;
-    const float *f32_numbers = NULL;
+    const hk_any_f64 *numbers = NULL;
+    const hk_any_f32 *f32_numbers = NULL;
     float f32_scalar = 0.0f;
     size_t count;
     q->weak_q = false;
@@ -4301,7 +4396,7 @@ static bool quantile_read(PyObject *given, bool percent, bool input_f32, quantil
         free(q->values);
         HK_DECLINE(false);
     }
-    q->whole = all_whole && !percent;
+    q->whole = all_whole && !percent && !(quantile_int_q_interpolates && q->dims == 0 && q->weak_q);
     return true;
 }
 
@@ -4512,6 +4607,7 @@ static bool quantile_values_f32(const float *data, size_t n, const quantile_q *q
 }
 
 static HK_NOINLINE PyObject *try_quantile(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool percent) {
+    if (hk_ftz_enabled()) HK_DECLINE(NULL);
     PyObject *bound[Q_PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, QUANTILE_PARAMETER_NAMES, Q_PARAMETERS, QUANTILE_MAX_POSITIONAL,
                            bound)) {
@@ -4552,7 +4648,9 @@ static HK_NOINLINE PyObject *try_quantile(PyObject *const *args, Py_ssize_t narg
             int dims = 0;
             if (q.dims == 1) shape[dims++] = (npy_intp)q.count;
             for (int d = 0; d < ones; d++) shape[dims++] = 1;
-            result = PyArray_SimpleNew(dims, shape, out_type);
+            result = out_type == PyArray_TYPE(x)
+                ? new_array_like_dtype(dims, shape, x, out_type)
+                : PyArray_SimpleNew(dims, shape, out_type);
             if (result == NULL) PyErr_Clear();
             else memcpy(PyArray_DATA((PyArrayObject *)result), results, q.count * out_elem);
         }
@@ -4636,6 +4734,7 @@ static median_outcome nanmedian_select(const hk_any_u64 *x, size_t n, size_t *co
 }
 
 bool hk_nanmedian_f64(const double *data, size_t n, double *median) {
+    if (hk_ftz_enabled()) HK_DECLINE(false);
     if (n < 1 || n > (size_t)MEDIAN_F64_MAX_N) HK_DECLINE(false);
     size_t ranks[2] = {(n - 1) / 2, n / 2};
     uint64_t keys[2];
@@ -4785,7 +4884,7 @@ static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
         count = (npy_intp)unique_i64((const int64_t *)data, table, (size_t)n, smallest, (size_t)span);
         HK_END_NOGIL
     }
-    PyObject *result = PyArray_SimpleNew(1, &count, PyArray_TYPE(x));
+    PyObject *result = new_array_like_dtype(1, &count, x, PyArray_TYPE(x));
     if (result != NULL) memcpy(PyArray_DATA((PyArrayObject *)result), table, (size_t)count * sizeof(int64_t));
     if (table != on_stack) free(table);
     if (result == NULL) {
@@ -4878,7 +4977,7 @@ static HK_NOINLINE PyObject *unique_values_i32(PyArrayObject *x, int64_t smalles
         count = (npy_intp)unique_i32((const int32_t *)data, table, (size_t)n, smallest, (size_t)span);
         HK_END_NOGIL
     }
-    PyObject *result = PyArray_SimpleNew(1, &count, NPY_INT32);
+    PyObject *result = new_array_like_dtype(1, &count, x, NPY_INT32);
     if (result != NULL) memcpy(PyArray_DATA((PyArrayObject *)result), table, (size_t)count * sizeof(int32_t));
     if (table != on_stack) free(table);
     if (result == NULL) {
@@ -5100,7 +5199,7 @@ static HK_NOINLINE PyObject *unique_with_parts(PyArrayObject *x, unique_parts pa
     for (npy_intp j = 0; j < span; j++) count += table[j] != 0;
 
     // The tuple's arrays: the values, then the parts asked for.
-    PyObject *values = PyArray_SimpleNew(1, &count, PyArray_TYPE(x));
+    PyObject *values = new_array_like_dtype(1, &count, x, PyArray_TYPE(x));
     PyObject *index = parts.index ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
     PyObject *inverse = parts.inverse ? PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_INTP) : NULL;
     PyObject *counts = parts.counts ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
@@ -5186,7 +5285,7 @@ static HK_NOINLINE PyObject *unique_with_parts_i32(PyArrayObject *x, unique_part
     npy_intp count = 0;
     for (npy_intp j = 0; j < span; j++) count += table[j] != 0;
 
-    PyObject *values = PyArray_SimpleNew(1, &count, NPY_INT32);
+    PyObject *values = new_array_like_dtype(1, &count, x, NPY_INT32);
     PyObject *index = parts.index ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
     PyObject *inverse = parts.inverse ? PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_INTP) : NULL;
     PyObject *counts = parts.counts ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
@@ -5316,7 +5415,7 @@ static HK_NOINLINE PyObject *unique_radix(PyArrayObject *x, unique_parts parts, 
             distinct = w + 1;
             HK_END_NOGIL
         }
-        PyObject *values = PyArray_SimpleNew(1, &distinct, elem_type);
+        PyObject *values = new_array_like_dtype(1, &distinct, x, elem_type);
         if (values == NULL) {
             free(cnt_tmp);
             free(buf);
@@ -5386,7 +5485,7 @@ static HK_NOINLINE PyObject *unique_radix(PyArrayObject *x, unique_parts parts, 
         }
         HK_END_NOGIL
     }
-    PyObject *values = PyArray_SimpleNew(1, &distinct, elem_type);
+    PyObject *values = new_array_like_dtype(1, &distinct, x, elem_type);
     PyObject *index = parts.index ? PyArray_SimpleNew(1, &distinct, NPY_INTP) : NULL;
     PyObject *inverse = parts.inverse ? PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_INTP) : NULL;
     PyObject *counts = parts.counts ? PyArray_SimpleNew(1, &distinct, NPY_INTP) : NULL;

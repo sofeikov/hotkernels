@@ -140,7 +140,7 @@ static hk_loop loops[LOOP_COUNT];
         const npy_intp n = dimensions[0];                                                     \
         const npy_intp size = (npy_intp)sizeof(c_type);                                       \
         if (n > 0 && steps[CLIP_X] == size && steps[CLIP_OUT] == size &&                      \
-            steps[CLIP_LO] == 0 && steps[CLIP_HI] == 0) {                                     \
+            steps[CLIP_LO] == 0 && steps[CLIP_HI] == 0 && !hk_ftz_enabled()) {                \
             c_type lo, hi;                                                                    \
             memcpy(&lo, args[CLIP_LO], sizeof lo);                                            \
             memcpy(&hi, args[CLIP_HI], sizeof hi);                                            \
@@ -715,7 +715,8 @@ HK_COMPARE_LOOP(not_equal, vector_equal, one_not_equal, true, LOOP_NOT_EQUAL_F64
 static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
     const npy_intp n = dimensions[0];
     const npy_intp size = (npy_intp)sizeof(double);
-    if (n > 0 && steps[BINARY_IN1] == size && steps[BINARY_OUT] == size && steps[BINARY_IN2] == 0) {
+    if (n > 0 && steps[BINARY_IN1] == size && steps[BINARY_OUT] == size && steps[BINARY_IN2] == 0 &&
+        !hk_ftz_enabled()) {
         const size_t bytes = (size_t)n * sizeof(double);
         double c;
         uint64_t c_bits;

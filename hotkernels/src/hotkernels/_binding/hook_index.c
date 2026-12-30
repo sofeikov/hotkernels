@@ -25,6 +25,27 @@
 static binaryfunc original_get;
 static objobjargproc original_set;
 
+// NumPy's internal NPY_ARRAY_WARN_ON_WRITE flag (bit 31): set on writeable
+// views returned by np.broadcast_arrays so the first write emits a
+// DeprecationWarning. Declining such arrays hands the call to NumPy, which
+// emits the warning (or raises if warnings are errors) and clears the flag.
+#define INDEX_WARN_ON_WRITE 0x80000000U
+
+static inline bool index_writeable_clean(PyArrayObject *a) {
+    return ((unsigned int)PyArray_FLAGS(a) & (NPY_ARRAY_WRITEABLE | INDEX_WARN_ON_WRITE)) == NPY_ARRAY_WRITEABLE;
+}
+
+// Allocate a new array of `src`'s dtype, preserving dtype metadata when
+// present and using PyArray_SimpleNew on the common metadata-free path.
+static inline PyObject *index_new_like_dtype(PyArrayObject *src, int ndim, npy_intp *dims, int type_num) {
+    PyArray_Descr *descr = PyArray_DESCR(src);
+    if (__builtin_expect(PyDataType_METADATA(descr) != NULL, 0)) {
+        Py_INCREF(descr);
+        return PyArray_NewFromDescr(&PyArray_Type, descr, ndim, dims, NULL, NULL, 0, NULL);
+    }
+    return PyArray_SimpleNew(ndim, dims, type_num);
+}
+
 // True when `index` is a plain boolean ndarray. Tested first, on every index
 // assignment: for an integer or a slice it fails on the first comparison.
 static inline bool is_mask(PyObject *index) {
@@ -492,7 +513,7 @@ static PyObject *compress_small(hk_kernel kernel, int type_num, PyArrayObject *x
     const size_t selected = compress_block(kernel, PyArray_DATA(x), PyArray_DATA(mask), (char *)on_stack, (size_t)n);
     if (selected == HK_KERNEL_DECLINED) HK_DECLINE(NULL);
     npy_intp count = (npy_intp)selected;
-    PyObject *result = PyArray_SimpleNew(1, &count, type_num);
+    PyObject *result = index_new_like_dtype(x, 1, &count, type_num);
     if (result == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);
@@ -546,7 +567,7 @@ HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
     if (!ok) HK_DECLINE(NULL);
 
     npy_intp total = (npy_intp)(placed + rest_count);
-    PyObject *result = PyArray_SimpleNew(1, &total, type_num);
+    PyObject *result = index_new_like_dtype(x, 1, &total, type_num);
     if (result == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);
@@ -657,7 +678,7 @@ HK_NOINLINE bool hk_try_maskfill(PyObject *array, PyObject *selector, PyObject *
     if (!hk_is_flat(selector, NPY_BOOL)) HK_DECLINE(false);
     PyArrayObject *x = (PyArrayObject *)array, *mask = (PyArrayObject *)selector;
     const npy_intp n = PyArray_SIZE(x);
-    if (n != PyArray_SIZE(mask) || !PyArray_ISWRITEABLE(x)) HK_DECLINE(false);
+    if (n != PyArray_SIZE(mask) || !index_writeable_clean(x)) HK_DECLINE(false);
     // A boolean view of x's own memory would be read while it is written.
     if (!hk_disjoint(PyArray_DATA(x), (size_t)n * element, PyArray_DATA(mask), (size_t)n)) HK_DECLINE(false);
 #if defined(__x86_64__)
@@ -746,7 +767,7 @@ static HK_NOINLINE bool try_mask_scatter(PyObject *self, PyObject *index, PyObje
     PyArrayObject *x = (PyArrayObject *)self, *mask = (PyArrayObject *)index, *v = (PyArrayObject *)value;
     const int type_num = PyArray_TYPE(x);
     const size_t width = scatter_width(type_num);
-    if (width == 0 || !hk_is_flat(self, type_num) || !PyArray_ISWRITEABLE(x)) HK_DECLINE(false);
+    if (width == 0 || !hk_is_flat(self, type_num) || !index_writeable_clean(x)) HK_DECLINE(false);
     if (!hk_is_flat(index, NPY_BOOL)) HK_DECLINE(false);
     if (!hk_is_flat(value, type_num) || PyArray_NDIM(v) != 1) HK_DECLINE(false);
     const size_t n = (size_t)PyArray_SIZE(x);
@@ -942,7 +963,7 @@ HK_NOINLINE bool hk_try_scatter(PyObject *target, PyObject *index, PyObject *val
     PyArrayObject *out = (PyArrayObject *)target, *positions = (PyArrayObject *)index;
     const int type_num = PyArray_TYPE(out);
     const size_t width = scatter_width(type_num);
-    if (width == 0 || !scatter_layout(target, type_num, flat) || !PyArray_ISWRITEABLE(out)) HK_DECLINE(false);
+    if (width == 0 || !scatter_layout(target, type_num, flat) || !index_writeable_clean(out)) HK_DECLINE(false);
     const size_t n = (size_t)PyArray_SIZE(out), m = (size_t)PyArray_SIZE(positions);
     char *data = PyArray_DATA(out);
     // NumPy reads an index or a value array that shares memory with the

@@ -927,7 +927,14 @@ static PyObject *try_reduce_axis(PyObject *array, PyObject *axis, PyObject *ddof
         return result;
     }
 
-    PyObject *result = PyArray_SimpleNew(plan.out_ndim, plan.out_dims, type_num);
+    PyArray_Descr *descr = PyArray_DESCR(a);
+    PyObject *result;
+    if (__builtin_expect(PyDataType_METADATA(descr) != NULL, 0)) {
+        Py_INCREF(descr);
+        result = PyArray_NewFromDescr(&PyArray_Type, descr, plan.out_ndim, plan.out_dims, NULL, NULL, 0, NULL);
+    } else {
+        result = PyArray_SimpleNew(plan.out_ndim, plan.out_dims, type_num);
+    }
     if (result == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);

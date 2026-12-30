@@ -361,10 +361,33 @@ static inline __attribute__((always_inline)) HK_REMAINDER_TARGET void hk_remaind
 }
 #endif
 
+#ifndef HK_FTZ_ENABLED_DEFINED
+#define HK_FTZ_ENABLED_DEFINED
+// Standalone definition matching binding.h when remainder_f64.h is compiled
+// without binding.h.
+static inline bool hk_ftz_enabled(void) {
+#if defined(__x86_64__)
+    return __builtin_expect((_mm_getcsr() & 0x8040u) != 0, 0);
+#elif defined(__aarch64__)
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return __builtin_expect((fpcr & (1ULL << 24)) != 0, 0);
+#else
+    return false;
+#endif
+}
+#endif
+
 // out[i] = x[i] % c for i < n, as NumPy's float64 remainder loop computes it,
 // with the same floating-point flags. c is finite and not zero; `out` is `x`
-// or shares no byte with it.
+// or shares no byte with it. Under FTZ/DAZ the fast path's bit-level range
+// tests and FMA arithmetic diverge from NumPy on subnormal inputs, divisors
+// and remainders, so every element goes through hk_remainder_numpy.
 static HK_REMAINDER_TARGET void hk_remainder_f64(const double *x, double *out, size_t n, double c) {
+    if (hk_ftz_enabled()) {
+        for (size_t i = 0; i < n; i++) out[i] = hk_remainder_numpy(x[i], c);
+        return;
+    }
     const hk_remainder_divisor d = hk_remainder_prepare(c);
     if (d.negative) {
         if (d.by_reciprocal) hk_remainder_run(x, out, n, c, &d, true, true);

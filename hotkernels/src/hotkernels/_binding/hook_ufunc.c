@@ -63,6 +63,10 @@
 // Bytes of the buffer a number is converted into: one element of the widest
 // type the lane takes.
 #define LANE_SCALAR_BYTES 8
+// NumPy's internal NPY_ARRAY_WARN_ON_WRITE flag (bit 31): set on writeable
+// views returned by np.broadcast_arrays so the first write emits a
+// DeprecationWarning. Declining such outputs lets NumPy warn and clear it.
+#define LANE_WARN_ON_WRITE 0x80000000U
 
 // Operand kinds beyond an array's type number. A NumPy number of type t is
 // KIND_NUMPY_SCALAR + t; a Python float and int have a kind each. An array's
@@ -194,7 +198,6 @@ static PyObject *positional_deprecated[LANE_POSITIONAL_DEPRECATED];
 #define ELIDE_MAX_FRAME_STEP 65536U
 #define ELIDE_SCAN_BYTES 256
 #define ELIDE_BT_MAX 20
-#define LANE_WARN_ON_WRITE 0x80000000U
 
 typedef struct {
     int depth;
@@ -901,7 +904,9 @@ static inline bool lane_array_fits(PyArrayObject *array) {
     if ((PyArray_FLAGS(array) & needed) != needed || PyArray_NDIM(array) < 1) HK_DECLINE(false);
     const npy_intp n = PyArray_SIZE(array);
     if (n < 1 || n > LANE_MAX_ELEMENTS) HK_DECLINE(false);
-    return lane_type(PyArray_TYPE(array)) && PyArray_ISNBO(PyArray_DESCR(array)->byteorder);
+    PyArray_Descr *descr = PyArray_DESCR(array);
+    return lane_type(descr->type_num) && PyArray_ISNBO(descr->byteorder) &&
+           PyDataType_METADATA(descr) == NULL;
 }
 
 // The same for any object: false for anything but an exact ndarray.
@@ -1287,7 +1292,11 @@ static PyObject *given_output(PyObject *callable, PyObject *const *args, Py_ssiz
         }
     }
     if (out == NULL || out == Py_None) HK_DECLINE(NULL);
-    if (!lane_array(out) || !PyArray_ISWRITEABLE((PyArrayObject *)out)) *declined = true;
+    if (!lane_array(out) ||
+        ((unsigned int)PyArray_FLAGS((PyArrayObject *)out) & (NPY_ARRAY_WRITEABLE | LANE_WARN_ON_WRITE)) !=
+            NPY_ARRAY_WRITEABLE) {
+        *declined = true;
+    }
     return out;
 }
 
