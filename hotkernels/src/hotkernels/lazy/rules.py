@@ -856,6 +856,8 @@ def _kind(operation: Callable[..., Any], args: tuple, kwargs: dict) -> str | Non
         of_a_node = bool(args) and isinstance(args[0], Node) and not any(isinstance(item, Node) for item in rest)
         if operation is np.ravel and (len(args) != 1 or kwargs):
             return None  # `order=` chooses another arrangement; NumPy's to handle.
+        if operation is np.reshape and kwargs.get("copy") is not None:
+            return None  # `copy=True` is not a view; `copy=False` depends on memory layout.
         return VIEW if of_a_node else None
     return None
 

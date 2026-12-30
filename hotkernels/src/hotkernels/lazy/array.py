@@ -94,7 +94,9 @@ SHAPED_LIKE = frozenset({np.zeros_like, np.ones_like, np.empty_like, np.full_lik
 # function NumPy dispatches to `__array_function__` that answers None (docs/lazy-design.md, "Every road out").
 WRITING_FUNCTIONS = frozenset({np.copyto, np.putmask, np.place, np.put, np.fill_diagonal, np.put_along_axis})
 # Methods of `ndarray` that write into the array they are called on.
-WRITING_METHODS = frozenset({"sort", "fill", "put", "partition", "resize", "itemset", "setfield", "byteswap"})
+# `byteswap` is handled explicitly because `byteswap(inplace=False)` returns a new array.
+# `resize` is overridden explicitly on `LazyArray` while staying listed here for `ndarray` method classification.
+WRITING_METHODS = frozenset({"sort", "fill", "put", "partition", "resize", "itemset", "setfield"})
 # Methods of `ndarray` that give the values as Python data, or send them out of the program, and return nothing
 # NumPy could make an array of: a value leaves by each. With `__reduce__`, `__reduce_ex__`, the conversions
 # and the methods that write, they are the methods of `ndarray` whose answer is not an array (`methods.c`).
@@ -263,6 +265,8 @@ NUMBER_OPERATORS = {np.add: operator.add, np.subtract: operator.sub, np.multiply
 OPERATOR_FUNCTIONS = frozenset(NUMBER_OPERATORS.values())
 # What an operand written in the program is when it is a number: Python's, and NumPy's scalars.
 PLAIN_NUMBERS = (int, float, complex, np.generic)
+# Built-in Python sequences that repeat when multiplied by a NumPy integer scalar via `sq_repeat`.
+_PYTHON_SEQUENCES = (list, tuple, str, bytes, bytearray)
 # The element type whose scalar is a Python `float`, which Python's complex combines with itself (`_binary`).
 PYTHON_FLOAT = np.dtype(np.float64)
 
@@ -1039,6 +1043,29 @@ def _lazies_in(obj: Any) -> list["LazyArray"]:
     return []
 
 
+def _rebuild_sequence(seq: list | tuple, items: Any) -> list | tuple:
+    """Rebuild a list, tuple, or namedtuple holding transformed elements.
+
+    Args:
+        seq: Original sequence whose container type should be preserved.
+        items: Iterable of transformed elements matching `seq` in order.
+
+    Returns:
+        A `list` for lists, an exact `tuple` for plain tuples, `type(seq)._make(items)`
+        for namedtuples, or a plain `tuple` for other tuple subclasses.
+    """
+    kind = type(seq)
+    if kind is list:
+        return list(items)
+    if kind is tuple:
+        return tuple(items)
+    if isinstance(seq, tuple) and hasattr(kind, "_fields") and hasattr(kind, "_make"):
+        return kind._make(items)
+    if isinstance(seq, list):
+        return list(items)
+    return tuple(items)
+
+
 def _valued(obj: Any) -> Any:
     """Replace every lazy array in an argument by its dense value, which must be computed.
 
@@ -1055,7 +1082,7 @@ def _valued(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {key: _valued(item) for key, item in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return type(obj)(_valued(item) for item in obj)
+        return _rebuild_sequence(obj, (_valued(item) for item in obj))
     return obj
 
 
@@ -1557,7 +1584,7 @@ def _at_once(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict
         if isinstance(obj, dict):
             return {key: replace_valued(item) for key, item in obj.items()}
         if isinstance(obj, (list, tuple)):
-            return type(obj)(replace_valued(item) for item in obj)
+            return _rebuild_sequence(obj, (replace_valued(item) for item in obj))
         return obj
 
     if materialized_views:
@@ -1629,7 +1656,7 @@ def _made_lazy(result: Any, name: str, strict: bool, exposed: bool = False) -> A
     if isinstance(result, (list, tuple)) and all(isinstance(item, (np.ndarray, np.generic)) for item in result):
         items = [item if (not exposed and _hand_bare_array(item, strict))
                  else LazyArray(graph.leaf(item, name, graph.AT_ONCE, strict, exposed)) for item in result]
-        return type(result)(*items) if hasattr(result, "_fields") else type(result)(items)
+        return _rebuild_sequence(result, items)
     if strict:
         raise NotGathered(f"{name} gives a plain Python value ({type(result).__name__}) and its arguments are lazy: "
                           "call .gather() on them first")
@@ -2029,7 +2056,7 @@ def _ghosted(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {key: _ghosted(item) for key, item in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return type(obj)(_ghosted(item) for item in obj)
+        return _rebuild_sequence(obj, (_ghosted(item) for item in obj))
     return obj
 
 
@@ -2214,6 +2241,49 @@ def _foreign_array_function(func: Callable[..., Any], args: tuple, kwargs: dict)
     return func(*_valued(args), **_valued(kwargs))
 
 
+def _is_sequence_repeat(lazy: "LazyArray", other: Any) -> bool:
+    """Say whether multiplying `lazy` and `other` should fall back to Python sequence repetition.
+
+    NumPy integer scalars (`int*`, `uint*`, excluding `bool_` and 0-D `ndarray`)
+    implement `__index__`, so multiplying them with a built-in Python sequence
+    repeats the sequence instead of calling `np.multiply`.
+
+    Args:
+        lazy: The `LazyArray` operand.
+        other: The peer operand of `*`.
+
+    Returns:
+        True when `other` is a built-in Python sequence and `lazy` is a NumPy integer scalar.
+    """
+    if not isinstance(other, _PYTHON_SEQUENCES):
+        return False
+    node = lazy._node
+    return node.shape == () and _is_number(node) and node.dtype.kind in "iu"
+
+
+def _is_bool_pow_two(base: Any, exponent: Any) -> bool:
+    """Say whether `base ** exponent` is a boolean array squared by Python `int(2)`.
+
+    NumPy's `ndarray.__pow__` routes `bool_array ** 2` through `np.square`, returning
+    `int8`, whereas `np.power(bool_array, 2)` returns `int64`. Scalars (`np.bool_`)
+    still return `int64`.
+
+    Args:
+        base: Left operand of `**`.
+        exponent: Right operand of `**`.
+
+    Returns:
+        True when `exponent` is exact Python `int` equal to `2` and `base` is a
+        non-scalar boolean array (lazy or `ndarray`).
+    """
+    if type(exponent) is not int or exponent != 2:
+        return False
+    if isinstance(base, LazyArray):
+        node = base._node
+        return node.dtype.kind == "b" and not _is_number(node)
+    return isinstance(base, np.ndarray) and base.dtype.kind == "b"
+
+
 def _binary(ufunc: np.ufunc, reflected: bool = False, written: Callable[..., Any] | None = None) -> Callable[..., Any]:
     """Build the method for a binary operator.
 
@@ -2236,9 +2306,14 @@ def _binary(ufunc: np.ufunc, reflected: bool = False, written: Callable[..., Any
     # None where the ufunc stands for no operator of Python's: `@`.
     on_numbers = NUMBER_OPERATORS.get(ufunc)
     foreign_op = _BINARY_OPERATORS.get(ufunc)
+    is_mul = ufunc is np.multiply
+    is_pow = written is operator.pow
+    comparison_op = operator.eq if ufunc is np.equal else operator.ne if ufunc is np.not_equal else None
 
     def apply(self, other):
         """Defer the operator's call on the two operands, in the order written."""
+        if is_mul and _is_sequence_repeat(self, other):
+            return NotImplemented
         if foreign_op is not None and _is_foreign_operand(other):
             return _foreign_binary(foreign_op, call, self, other, reflected)
         args = (other, self) if reflected else (self, other)
@@ -2249,6 +2324,14 @@ def _binary(ufunc: np.ufunc, reflected: bool = False, written: Callable[..., Any
                 # say complex128, where Python's complex combines with an array as a number of the program's.
                 return _at_once(on_numbers, call, args, {})
             return _on_numbers(on_numbers, ufunc, args, sys._getframe(1))
+        if is_pow and _is_bool_pow_two(args[0], args[1]):
+            return _at_once(operation, call, args, {})
+        if comparison_op is not None:
+            try:
+                deferred = _try_defer(operation, name, args, {}, ruled_as, sys._getframe(1))
+            except TypeError:
+                deferred = None
+            return deferred if deferred is not None else _at_once(comparison_op, call, args, {})
         deferred = _try_defer(operation, name, args, {}, ruled_as, sys._getframe(1))
         # Not `deferred or ...`: a truth test of a lazy array would compute it.
         return deferred if deferred is not None else _at_once(operation, call, args, {})
@@ -3595,6 +3678,77 @@ class LazyArray:
         """The transpose, deferred."""
         return _view(np.transpose, (self,), sys._getframe(1))
 
+    def _get_value_attribute(self, name: str) -> Any:
+        """Read a value-bearing `ndarray` attribute such as `.real`, `.imag`, or `.flat`.
+
+        Args:
+            name: The attribute name to read on the materialized value.
+
+        Returns:
+            The attribute returned by NumPy on the materialized, exposed value.
+
+        Raises:
+            NotGathered: On a strict array, without computing.
+        """
+        what = f"The attribute .{name}"
+        _hand_out(what, self._node.strict, True, [self._node],
+                  f"{what} needs the values of a lazy array: call .gather() first")
+        self._expose()
+        node = self._node
+        if node.pending:
+            evaluate.compute([node], Trigger(graph.NEEDED, what))
+        return getattr(compressed.materialize_node(node, expose=True), name)
+
+    def _set_value_attribute(self, name: str, value: Any) -> None:
+        """Write to a writable `ndarray` attribute such as `.real`, `.imag`, or `.flat`.
+
+        Args:
+            name: The attribute name to assign on the dense backing array.
+            value: The value to assign; any lazy arrays inside it are computed first.
+        """
+        call = f"x.{name} = v"
+        graph.fallback(graph.WRITE, call)
+        trigger = Trigger(graph.WRITE, call)
+        val_lazies = _lazies_in(value)
+        for lazy in val_lazies:
+            _ = lazy._node
+        if evaluate.before_write is not None:
+            evaluate.before_write()
+        evaluate.compute_pending(trigger)
+        _materialize_cell_for_write(self, trigger)
+        evaluate.compute([self._node, *(lazy._node for lazy in val_lazies)], trigger)
+        setattr(self._node.value, name, _valued(value))
+
+    @property
+    def real(self) -> Any:
+        """The real part of the array, materialized and exposed."""
+        return self._get_value_attribute("real")
+
+    @real.setter
+    def real(self, value: Any) -> None:
+        """Assign into the real part of the array in place."""
+        self._set_value_attribute("real", value)
+
+    @property
+    def imag(self) -> Any:
+        """The imaginary part of the array, materialized and exposed."""
+        return self._get_value_attribute("imag")
+
+    @imag.setter
+    def imag(self, value: Any) -> None:
+        """Assign into the imaginary part of the array in place."""
+        self._set_value_attribute("imag", value)
+
+    @property
+    def flat(self) -> Any:
+        """A 1-D iterator over the array, materialized and exposed."""
+        return self._get_value_attribute("flat")
+
+    @flat.setter
+    def flat(self, value: Any) -> None:
+        """Assign through the array's 1-D flat iterator in place."""
+        self._set_value_attribute("flat", value)
+
     def __len__(self) -> int:
         """Return the length of the first dimension, as for an `ndarray`."""
         if not self._node.shape:
@@ -4036,9 +4190,11 @@ class LazyArray:
             if made is not None:
                 return made
         parts = _index_parts(index)
-        if parts is None or not parts[1]:
-            settled = index if parts is None else parts[0](())
-            element = None if parts is None else _element(self, settled)
+        if parts is None:
+            return _at_once(operator.getitem, "x[index]", (self, index), {})
+        if not parts[1]:
+            settled = parts[0](())
+            element = _element(self, settled)
             # Not `element or ...`: a truth test of a lazy array would ask for its value.
             return element if element is not None else _defer_or_call(operator.getitem, "getitem", "x[index]", (self, settled))
         selected = _select(self, parts, sys._getframe(1))
@@ -4201,16 +4357,22 @@ class LazyArray:
         """
         return np.ravel(self, *args, **kwargs)
 
-    def reshape(self, *shape: Any) -> "LazyArray":
-        """Give the array a new shape, deferred.
+    def reshape(self, *shape: Any, **kwargs: Any) -> "LazyArray":
+        """Give the array a new shape, deferred when no keyword arguments are given.
 
         Args:
             *shape: The new shape, as one tuple or as separate integers.
+            **kwargs: Keyword arguments such as `order` or `copy`.
 
         Returns:
-            A pending lazy array of that shape.
+            A lazy array of that shape.
         """
-        return _view(np.reshape, (self, shape[0] if len(shape) == 1 else shape), sys._getframe(1))
+        if not kwargs:
+            return _view(np.reshape, (self, shape[0] if len(shape) == 1 else shape), sys._getframe(1))
+        if shape:
+            shape_arg = shape[0] if len(shape) == 1 else shape
+            return np.reshape(self, shape_arg, **kwargs)
+        return _method_at_once(_method("reshape"), "ndarray.reshape", None, (self,), kwargs)
 
     def transpose(self, *axes: Any) -> "LazyArray":
         """Permute the axes, deferred.
@@ -4262,6 +4424,58 @@ class LazyArray:
             A pending lazy array.
         """
         return _view(np.swapaxes, (self, first, second), sys._getframe(1))
+
+    def byteswap(self, inplace: bool = False) -> "LazyArray":
+        """Toggle byte order of the array elements.
+
+        When `inplace` is False, computes the array without mutating it and
+        returns a new lazy array with swapped bytes. When `inplace` is True,
+        flushes pending work, swaps bytes in place, and returns `self`.
+
+        Args:
+            inplace: Whether to swap bytes in place instead of returning a new array.
+
+        Returns:
+            A new lazy array when `inplace` is False, or `self` when `inplace` is True.
+        """
+        if not inplace:
+            return _at_once(_method("byteswap"), "ndarray.byteswap", (self, False), {})
+        call = "ndarray.byteswap"
+        graph.fallback(graph.WRITE, call)
+        trigger = Trigger(graph.WRITE, call)
+        if evaluate.before_write is not None:
+            evaluate.before_write()
+        evaluate.compute_pending(trigger)
+        _materialize_cell_for_write(self, trigger)
+        evaluate.compute([self._node], trigger)
+        self._node.value.byteswap(True)
+        return self
+
+    def resize(self, *new_shape: Any, **kwargs: Any) -> None:
+        """Change the shape and size of the array in place.
+
+        Flushes pending work, materializes the backing array if compressed,
+        calls `ndarray.resize`, and replaces the backing cell's node so `shape`,
+        `size`, and `spec` reflect the resized array.
+
+        Args:
+            *new_shape: New shape dimensions, matching `ndarray.resize`.
+            **kwargs: Keyword arguments such as `refcheck`.
+        """
+        call = "ndarray.resize"
+        graph.fallback(graph.WRITE, call)
+        trigger = Trigger(graph.WRITE, call)
+        if evaluate.before_write is not None:
+            evaluate.before_write()
+        evaluate.compute_pending(trigger)
+        _materialize_cell_for_write(self, trigger)
+        evaluate.compute([self._node], trigger)
+        node = self._node
+        arr = node.value
+        old_strict = node.strict
+        old_exposed = node.exposed
+        arr.resize(*new_shape, **kwargs)
+        self._cell.node = graph.leaf(arr, call, graph.WRITE, strict=old_strict, exposed=old_exposed)
 
     # ---- Operators.
 
