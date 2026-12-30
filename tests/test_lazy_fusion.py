@@ -1932,7 +1932,8 @@ def _read_both_ways(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     find, reading = fuse.find, fuse._reading_core
     compared: list[int] = []
 
-    def both(todo: list, fewest: int = 1, alone: bool = False, share: bool = False, in_one_run: bool = True) -> tuple:
+    def both(todo: list, fewest: int = 1, alone: bool = False, share: bool = False, in_one_run: bool = True,
+             most_paths: int | None = None) -> tuple:
         """Read a computation's expressions in Python, then in C, and hand on the second after comparing them.
 
         What the first reading found is written down and dropped before the second: an expression refers to
@@ -1940,12 +1941,12 @@ def _read_both_ways(monkeypatch: pytest.MonkeyPatch) -> list[int]:
         """
         fuse._reading_core = lambda: None
         try:
-            found, inside = find(todo, fewest, alone, share, in_one_run)
+            found, inside = find(todo, fewest, alone, share, in_one_run, most_paths)
         finally:
             fuse._reading_core = reading
         theirs = (_described(found), sorted(inside))
         del found, inside
-        found, inside = find(todo, fewest, alone, share, in_one_run)
+        found, inside = find(todo, fewest, alone, share, in_one_run, most_paths)
         assert (_described(found), sorted(inside)) == theirs
         for expression in found:
             # What the core's reader writes down for planning is what planning works out from the tree.
@@ -3081,6 +3082,94 @@ def test_two_readers_can_be_switched_off_and_respects_in_one_run(monkeypatch: py
     res_s2 = (lga[part] + s) * (lga[part] - s)
     del s
     assert same(want_slice, res_s2.gather()) and fuse.STATS.shared == 1
+
+
+def _doubled(np_: Any, x: Any, levels: int) -> Any:
+    """Read each level twice by the next: the paths from the top double with every level."""
+    t = x * 0.5
+    for _ in range(levels):
+        t = (t + 0.25) * (t - 0.75)
+    return t
+
+
+def _read_often(np_: Any, x: Any, y: Any, reads: int, others: int) -> Any:
+    """Read one intermediate a number of times in an expression of about a given number of other operations."""
+    t = x * 0.1
+    s = y + 1.0
+    for each in range(others // 4):
+        s = s + (y + each) * (y - each)
+    for each in range(reads):
+        s = s + t * (0.1 + each)
+    return s
+
+
+def _all_alive(np_: Any, given: list) -> Any:
+    """Read many intermediates twice, all of them waiting between the first reads and the last."""
+    parts = [first * second + 0.5 for first, second in zip(given, given[1:])]
+    s = parts[0] * 2.0
+    for part in parts[1:]:
+        s = s + part
+    for part in reversed(parts):
+        s = s * part
+    return s
+
+
+def test_an_expression_grows_past_the_lower_limit_of_paths():
+    """Nine levels have some 2,000 paths and are one program, where a limit of 256 made more than one."""
+    (x,) = arrays(1, (5000,))
+    fuse._RECIPES.clear()
+    fuse.STATS.reset()
+    want = _doubled(numpy, x, 9)
+    assert same(want, _doubled(lazy, lazy.asarray(x), 9).gather())
+    assert fuse.STATS.shared == 9 and len(fuse._RECIPES) == 1 and fuse.STATS.fused_nodes == 27
+
+
+@pytest.mark.parametrize(("reads", "others", "shared"), [
+    (fuse.MOST_SHARED_READS, 300, 1), (fuse.MOST_SHARED_READS + 1, 300, 0), (fuse.MOST_SHARED_READS + 1, 100, 1)])
+def test_an_intermediate_read_often_is_put_only_into_a_short_expression(reads: int, others: int, shared: int):
+    """Past `FEW_SHARED_PATHS` an intermediate with more readers than `MOST_SHARED_READS` stays an array."""
+    x, y = arrays(2, (5000,))
+    want = _read_often(numpy, x, y, reads, others)
+    pending = _read_often(lazy, lazy.asarray(x), lazy.asarray(y), reads, others)
+    fuse.STATS.reset()
+    assert same(want, pending.gather())
+    assert fuse.STATS.shared == shared
+
+
+def test_a_program_that_would_be_too_large_is_read_again(monkeypatch: pytest.MonkeyPatch):
+    """Seventy intermediates alive at once need more buffers than there are: the graph is planned as with 256 paths."""
+    given = [numpy.clip(each, 0.5, 1.1) for each in arrays(71, (5000,))]
+    want = _all_alive(numpy, given)
+    fuse._TOO_LARGE.clear()
+    seen = []
+    for most in (fuse.FEW_SHARED_PATHS, fuse.MOST_SHARED_PATHS, fuse.MOST_SHARED_PATHS):
+        monkeypatch.setattr(fuse, "MOST_SHARED_PATHS", most)
+        fuse.STATS.reset()
+        assert same(want, _all_alive(lazy, [lazy.asarray(each) for each in given]).gather())
+        seen.append((fuse.STATS.shared, fuse.STATS.fused_nodes, fuse.STATS.calls))
+    assert seen[0] == seen[1] == seen[2] and seen[0][0] > 0 and seen[0][1] > 0
+    assert list(fuse._TOO_LARGE.values()).count(True) == 1
+
+
+def test_planning_does_not_walk_every_path(monkeypatch: pytest.MonkeyPatch):
+    """Forty levels have a million million paths, and planning them visits each operation a few times."""
+    (x,) = arrays(1, (5000,))
+    monkeypatch.setattr(fuse, "MOST_SHARED_PATHS", 2 ** 60)
+    fuse._RECIPES.clear()
+    visits = [0]
+    collect = fuse._collect
+
+    def counted(*given: Any) -> None:
+        """Count a visit."""
+        visits[0] += 1
+        assert visits[0] < 10_000
+        collect(*given)
+
+    monkeypatch.setattr(fuse, "_collect", counted)
+    want = _doubled(numpy, x, 40)
+    fuse.STATS.reset()
+    assert same(want, _doubled(lazy, lazy.asarray(x), 40).gather())
+    assert fuse.STATS.shared == 40 and visits[0] > 0
 
 
 def test_shared_dag_signature_differs_from_unshared_tree():

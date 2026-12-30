@@ -117,6 +117,10 @@ class Limit(enum.StrEnum):
     MOST_DEPTH = enum.auto()
     # The most operations along every path from the top of an expression with a shared intermediate.
     MOST_SHARED_PATHS = enum.auto()
+    # The same, up to which it does not matter how often the intermediate is read.
+    FEW_SHARED_PATHS = enum.auto()
+    # The most times an intermediate may be read by an expression longer than that.
+    MOST_SHARED_READS = enum.auto()
     # The elements of a block, which a program of kernels is run at a time.
     BLOCK_ELEMENTS = enum.auto()
     # The operations a program has for each array it copies or fills.
@@ -639,7 +643,7 @@ LAWS: tuple[Law, ...] = (
     Law(name="two-readers", kind=Kind.FUSION,
         statement="an intermediate read twice by one expression is computed inside it",
         condition="every reader in the one expression; nothing else holds the intermediate; one shape; operands in one run",
-        limits=(Limit.MIN_ELEMENTS, Limit.MOST_SHARED_PATHS, Limit.MOST_DEPTH),
+        limits=(Limit.MIN_ELEMENTS, Limit.MOST_SHARED_PATHS, Limit.FEW_SHARED_PATHS, Limit.MOST_SHARED_READS, Limit.MOST_DEPTH),
         programs=(
             Program("a product one expression reads twice", _shared, 2, 1,
                     tuple(((length,),) * 2 for length in AROUND_BLOCKS), True),
