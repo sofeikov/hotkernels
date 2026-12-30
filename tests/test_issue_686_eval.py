@@ -253,6 +253,59 @@ def _run_momentum(mod: Any, start: numpy.ndarray) -> Any:
     return w
 
 
+def _run_interrupt_trials(lnp: Any, seed: int) -> tuple[int, int]:
+    """Run momentum gather trials interrupted by a gated `SIGALRM` handler.
+
+    Uses a gated `armed` flag so a late macOS/Linux timer signal can never
+    escape `try:` and crash a `pytest-xdist` worker.
+
+    Args:
+        lnp: Lazy NumPy namespace.
+        seed: Random seed for initial weights.
+
+    Returns:
+        `(interrupted_count, wrong_count)`.
+    """
+    start = numpy.random.default_rng(seed).random((MOMENTUM_SIDE, MOMENTUM_SIDE)) + 1.0
+    want = _run_momentum(numpy, start)
+    armed = [False]
+
+    def on_alarm(signum: int, frame: Any) -> None:
+        """Raise `KeyboardInterrupt` only while a trial gather is armed."""
+        if armed[0]:
+            armed[0] = False
+            raise KeyboardInterrupt
+
+    old_handler = signal.getsignal(signal.SIGALRM)
+    signal.signal(signal.SIGALRM, on_alarm)
+    interrupted = 0
+    wrong = 0
+    try:
+        for trial in range(INTERRUPT_TRIALS):
+            w = _run_momentum(lnp, start)
+            armed[0] = True
+            try:
+                signal.setitimer(signal.ITIMER_REAL, INTERRUPT_STEP_S * (trial + 1))
+                got = w.gather()
+                armed[0] = False
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+            except KeyboardInterrupt:
+                armed[0] = False
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+                interrupted += 1
+                got = w.gather()
+            finally:
+                armed[0] = False
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+            if not numpy.array_equal(got, want):
+                wrong += 1
+    finally:
+        armed[0] = False
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, old_handler)
+    return interrupted, wrong
+
+
 def test_bug2_keyboard_interrupt_momentum_fused(fused_env: tuple[Any, str]) -> None:
     """Interrupting a fused momentum gather with `KeyboardInterrupt` never corrupts a retry gather.
 
@@ -260,32 +313,7 @@ def test_bug2_keyboard_interrupt_momentum_fused(fused_env: tuple[Any, str]) -> N
         fused_env: Fused lazy namespace and core mode.
     """
     lnp, _ = fused_env
-    start = numpy.random.default_rng(0).random((MOMENTUM_SIDE, MOMENTUM_SIDE)) + 1.0
-    want = _run_momentum(numpy, start)
-    old_handler = signal.getsignal(signal.SIGALRM)
-    signal.signal(signal.SIGALRM, signal.default_int_handler)
-    interrupted = 0
-    wrong = 0
-    try:
-        for trial in range(INTERRUPT_TRIALS):
-            w = _run_momentum(lnp, start)
-            signal.signal(signal.SIGALRM, signal.default_int_handler)
-            try:
-                signal.setitimer(signal.ITIMER_REAL, INTERRUPT_STEP_S * (trial + 1))
-                got = w.gather()
-                signal.setitimer(signal.ITIMER_REAL, 0.0)
-                signal.signal(signal.SIGALRM, signal.SIG_IGN)
-            except KeyboardInterrupt:
-                signal.setitimer(signal.ITIMER_REAL, 0.0)
-                signal.signal(signal.SIGALRM, signal.SIG_IGN)
-                interrupted += 1
-                got = w.gather()
-            if not numpy.array_equal(got, want):
-                wrong += 1
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0.0)
-        signal.signal(signal.SIGALRM, old_handler)
-
+    interrupted, wrong = _run_interrupt_trials(lnp, seed=0)
     assert wrong == 0, f"{wrong} of {interrupted} interrupted gathers returned silently wrong values"
     assert interrupted > 0
 
@@ -297,32 +325,30 @@ def test_bug2_keyboard_interrupt_momentum_plain(plain_env: tuple[Any, str]) -> N
         plain_env: Plain lazy namespace and core mode.
     """
     lnp, _ = plain_env
-    start = numpy.random.default_rng(1).random((MOMENTUM_SIDE, MOMENTUM_SIDE)) + 1.0
-    want = _run_momentum(numpy, start)
-    old_handler = signal.getsignal(signal.SIGALRM)
-    signal.signal(signal.SIGALRM, signal.default_int_handler)
-    interrupted = 0
-    wrong = 0
-    try:
-        for trial in range(INTERRUPT_TRIALS):
-            w = _run_momentum(lnp, start)
-            signal.signal(signal.SIGALRM, signal.default_int_handler)
-            try:
-                signal.setitimer(signal.ITIMER_REAL, INTERRUPT_STEP_S * (trial + 1))
-                got = w.gather()
-                signal.setitimer(signal.ITIMER_REAL, 0.0)
-                signal.signal(signal.SIGALRM, signal.SIG_IGN)
-            except KeyboardInterrupt:
-                signal.setitimer(signal.ITIMER_REAL, 0.0)
-                signal.signal(signal.SIGALRM, signal.SIG_IGN)
-                interrupted += 1
-                got = w.gather()
-            if not numpy.array_equal(got, want):
-                wrong += 1
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0.0)
-        signal.signal(signal.SIGALRM, old_handler)
+    interrupted, wrong = _run_interrupt_trials(lnp, seed=1)
+    assert wrong == 0, f"{wrong} of {interrupted} interrupted gathers returned silently wrong values"
+    assert interrupted > 0
 
+
+def test_bug2_keyboard_interrupt_with_background_thread(fused_env: tuple[Any, str]) -> None:
+    """Interrupting a fused gather while a background thread is alive never corrupts values.
+
+    When any background thread exists (e.g. `pytest-xdist` or a thread pool),
+    POSIX can deliver `SIGALRM` to the background thread instead of the main
+    thread, bypassing per-thread `pthread_sigmask`.
+
+    Args:
+        fused_env: Fused lazy namespace and core mode.
+    """
+    lnp, _ = fused_env
+    stop = threading.Event()
+    bg = threading.Thread(target=stop.wait, daemon=True)
+    bg.start()
+    try:
+        interrupted, wrong = _run_interrupt_trials(lnp, seed=2)
+    finally:
+        stop.set()
+        bg.join(timeout=5.0)
     assert wrong == 0, f"{wrong} of {interrupted} interrupted gathers returned silently wrong values"
     assert interrupted > 0
 

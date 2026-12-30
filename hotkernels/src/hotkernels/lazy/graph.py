@@ -93,75 +93,172 @@ _in_progress: set[int] = set()
 _ERR_CALL_MODES = frozenset(("call", "log"))
 # Thread identifier of the main thread, the only thread that runs Python signal handlers.
 _MAIN_THREAD_ID = threading.main_thread().ident
-# Async signals deferred across in-place buffer mutations + node settlement on POSIX.
-_DEFER_SIGNALS: frozenset[int] = frozenset(
+# Async signals deferred across in-place buffer mutations + node settlement and `finally:` teardown.
+_DEFER_SIGNALS: tuple[int, ...] = tuple(
     getattr(signal, name)
     for name in ("SIGINT", "SIGALRM", "SIGVTALRM", "SIGPROF", "SIGTERM", "SIGHUP", "SIGUSR1", "SIGUSR2")
     if hasattr(signal, name)
 )
-_HAS_SIGMASK = hasattr(signal, "pthread_sigmask") and bool(_DEFER_SIGNALS)
+# Ref-counted depth of active `enter_signal_guard()` scopes on the main thread.
+_signal_guard_depth = 0
+# Ref-counted depth of active `defer_signals()` critical sections on the main thread.
+_signal_defer_depth = 0
+# Original Python signal handlers `{signum: handler}` saved while `_signal_guard_depth > 0`.
+_saved_signal_handlers: dict[int, Any] = {}
+# Signals caught by `_deferred_signal_handler` while `_signal_defer_depth > 0`.
+_deferred_signals: list[int] = []
 
 
-def defer_signals() -> Any:
-    """Block deliverable async signals on the main thread until `restore_signals` is called.
+def _deferred_signal_handler(signum: int, frame: FrameType | None) -> None:
+    """Queue `signum` during an atomic commit or teardown, else dispatch immediately.
+
+    Unlike `signal.pthread_sigmask` (which only masks the calling thread and
+    breaks whenever any background thread exists to receive process signals),
+    intercepting at the Python signal-handler layer works with any number of
+    threads and on every platform.
+
+    Args:
+        signum: Signal number delivered by CPython.
+        frame: Interrupted Python frame.
+    """
+    if _signal_defer_depth > 0:
+        _deferred_signals.append(signum)
+        return
+    orig = _saved_signal_handlers.get(signum)
+    if callable(orig):
+        orig(signum, frame)
+
+
+def _replay_signal_pairs(pairs: list[tuple[int, Any]], frame: FrameType | None) -> None:
+    """Invoke saved signal handlers for queued signals in arrival order.
+
+    Args:
+        pairs: `(signum, handler)` entries captured while signals were deferred.
+        frame: Python frame passed to each handler.
+    """
+    for signum, handler in pairs:
+        if callable(handler):
+            handler(signum, frame)
+
+
+def enter_signal_guard() -> bool:
+    """Install `_deferred_signal_handler` for callable async signals on the main thread.
+
+    Entered once per `compute()` / `compute_pending()` (ref-counted for
+    re-entrancy) so inner `defer_signals()` / `restore_signals()` pairs are
+    plain integer counter updates with zero syscalls.
+
+    Returns:
+        True when this call incremented `_signal_guard_depth`, False on worker threads.
+    """
+    global _signal_guard_depth
+    if threading.get_ident() != _MAIN_THREAD_ID:
+        return False
+    if _signal_guard_depth > 0:
+        _signal_guard_depth += 1
+        return True
+    installed: list[tuple[int, Any]] = []
+    try:
+        for sig in _DEFER_SIGNALS:
+            handler = signal.getsignal(sig)
+            if callable(handler) and handler is not _deferred_signal_handler:
+                _saved_signal_handlers[sig] = handler
+                signal.signal(sig, _deferred_signal_handler)
+                installed.append((sig, handler))
+    except BaseException:
+        for sig, handler in installed:
+            if signal.getsignal(sig) is _deferred_signal_handler:
+                signal.signal(sig, handler)
+            _saved_signal_handlers.pop(sig, None)
+        raise
+    _signal_guard_depth = 1
+    return True
+
+
+def leave_signal_guard(suppressing_error: bool = False, *, collect: bool = False) -> list[tuple[int, Any]]:
+    """Decrement `_signal_guard_depth`, restoring original signal handlers when it reaches 0.
+
+    Args:
+        suppressing_error: When True, queued signals are not replayed as exceptions.
+        collect: When True, return queued `(signum, handler)` pairs instead of
+            replaying them immediately so the caller can finish warning reissue first.
+
+    Returns:
+        Queued `(signum, handler)` pairs when `collect=True`, else an empty list.
+    """
+    global _signal_guard_depth, _signal_defer_depth
+    if threading.get_ident() != _MAIN_THREAD_ID or _signal_guard_depth <= 0:
+        return []
+    _signal_guard_depth -= 1
+    if _signal_guard_depth > 0:
+        return []
+    saved = list(_saved_signal_handlers.items())
+    _saved_signal_handlers.clear()
+    _signal_defer_depth += 1
+    try:
+        for sig, handler in saved:
+            if signal.getsignal(sig) is _deferred_signal_handler:
+                signal.signal(sig, handler)
+    finally:
+        _signal_defer_depth -= 1
+    if not _deferred_signals or _signal_defer_depth > 0:
+        return []
+    queued_sigs = list(_deferred_signals)
+    _deferred_signals.clear()
+    saved_map = dict(saved)
+    pairs = [(sig, saved_map.get(sig)) for sig in queued_sigs]
+    if collect:
+        return pairs
+    if not suppressing_error:
+        _replay_signal_pairs(pairs, sys._getframe(1))
+    return []
+
+
+def defer_signals() -> int:
+    """Defer Python signal handler execution on the main thread until `restore_signals`.
 
     Prevents a pending `KeyboardInterrupt` (or other signal handler) from firing
     between an in-place C buffer mutation (`operator.imul`, `ufunc(..., out=...)`,
-    `_fused.run_compiled`) and settling the node, which would otherwise leave the
-    node pending over an already-mutated buffer.
+    `_fused.run_compiled`) and settling the node, even when background threads
+    are present in the process.
 
     Returns:
-        The previous signal mask to pass to `restore_signals`, or None when not
-        on the main thread or on platforms without `signal.pthread_sigmask`.
+        Token to pass to `restore_signals()`: `0` on worker threads (no-op),
+        `1` when inside an active `enter_signal_guard()`, or `2` when this call
+        installed a temporary guard.
     """
-    if not _HAS_SIGMASK or threading.get_ident() != _MAIN_THREAD_ID:
-        return None
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
-    try:
-        signal.pthread_sigmask(signal.SIG_BLOCK, _DEFER_SIGNALS)
-    except BaseException:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-        raise
-    return old_mask
+    global _signal_defer_depth
+    if threading.get_ident() != _MAIN_THREAD_ID:
+        return 0
+    if _signal_guard_depth == 0:
+        enter_signal_guard()
+        _signal_defer_depth += 1
+        return 2
+    _signal_defer_depth += 1
+    return 1
 
 
-def restore_signals(old_mask: Any) -> None:
-    """Restore a signal mask previously returned by `defer_signals`.
+def restore_signals(token: int, suppressing_error: bool = False) -> None:
+    """End a `defer_signals()` critical section and replay any queued signals at depth 0.
 
     Args:
-        old_mask: Return value of `defer_signals`, or None (no-op).
+        token: Token returned by `defer_signals()`.
+        suppressing_error: When True, do not replay queued signals (an exception
+            is already propagating or the caller will replay after leaving the guard).
     """
-    if old_mask is not None:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-
-
-def defer_signals_for_cleanup() -> tuple[Any, BaseException | None]:
-    """Block async signals for `finally:` teardown even if a signal is already pending.
-
-    Unlike `defer_signals()`, any `BaseException` (such as `KeyboardInterrupt`)
-    raised by an already-pending signal while blocking is captured and returned
-    so teardown always runs to completion with signals blocked. Callers must
-    pass the returned mask to `restore_signals()` and re-raise the captured
-    exception afterward when not already unwinding an exception.
-
-    Returns:
-        `(old_mask, pending_exc)` where `old_mask` is None when unavailable or
-        not on the main thread, and `pending_exc` is any captured signal exception.
-    """
-    if not _HAS_SIGMASK or threading.get_ident() != _MAIN_THREAD_ID:
-        return None, None
-    pending_exc: BaseException | None = None
-    while True:
-        try:
-            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
-            break
-        except BaseException as exc:
-            pending_exc = exc
-    try:
-        signal.pthread_sigmask(signal.SIG_BLOCK, _DEFER_SIGNALS)
-    except BaseException as exc:
-        pending_exc = exc
-    return old_mask, pending_exc
+    global _signal_defer_depth
+    if not token:
+        return
+    if _signal_defer_depth > 0:
+        _signal_defer_depth -= 1
+    if token == 2:
+        leave_signal_guard(suppressing_error=suppressing_error)
+        return
+    if _signal_defer_depth == 0 and _deferred_signals and not suppressing_error:
+        queued_sigs = list(_deferred_signals)
+        _deferred_signals.clear()
+        pairs = [(sig, _saved_signal_handlers.get(sig)) for sig in queued_sigs]
+        _replay_signal_pairs(pairs, sys._getframe(1))
 # Optional C-core fork reset callback registered by `array.use_core`, or None.
 reset_core_after_fork: Callable[[], None] | None = None
 # Additional child-process reset hooks registered by sibling modules (e.g. `evaluate.py`).
@@ -382,7 +479,7 @@ class _WarningCapture:
     def stop(self) -> None:
         """Stop capturing and uninstall the thread-scoped filter and dispatcher hook."""
         global _ORIG_SHOWWARNMSG
-        sig_mask, pending_exc = defer_signals_for_cleanup()
+        sig_token = defer_signals()
         try:
             self.active = False
             self._matcher.active = False
@@ -408,9 +505,7 @@ class _WarningCapture:
                         warnings._showwarnmsg = _ORIG_SHOWWARNMSG
                         _ORIG_SHOWWARNMSG = None
         finally:
-            restore_signals(sig_mask)
-        if pending_exc is not None:
-            raise pending_exc
+            restore_signals(sig_token)
 
     def __enter__(self) -> list[warnings.WarningMessage]:
         """Start capturing warnings and return the list of captured messages."""
@@ -1617,8 +1712,17 @@ def _atfork_parent() -> None:
 def _atfork_child() -> None:
     """Reset inherited locks and dead-thread state in the child after `fork()`."""
     global LOCK, _WARN_HOOK_LOCK, _flush_armed, _ORIG_SHOWWARNMSG, _MAIN_THREAD_ID
+    global _signal_guard_depth, _signal_defer_depth
     current_tid = threading.get_ident()
     _MAIN_THREAD_ID = current_tid
+    # Restore any signal handler replaced by the parent's guard if the child is starting fresh.
+    for sig, handler in list(_saved_signal_handlers.items()):
+        if signal.getsignal(sig) is _deferred_signal_handler:
+            signal.signal(sig, handler)
+    _saved_signal_handlers.clear()
+    _deferred_signals.clear()
+    _signal_guard_depth = 0
+    _signal_defer_depth = 0
     # Keep only any active warning capturer belonging to the surviving thread.
     surviving = _WARN_CAPTURERS.get(current_tid)
     _WARN_CAPTURERS.clear()
