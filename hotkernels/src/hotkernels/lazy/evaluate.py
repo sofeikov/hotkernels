@@ -512,16 +512,20 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
         sig_token = 0
         try:
             graph.enter_signal_guard()
-            started = CLOCK.enter(len(todo))
-            placed = place_enter() if PLACE and place_enter is not None else False
+            setup_token = graph.defer_signals()
+            try:
+                started = CLOCK.enter(len(todo))
+                placed = place_enter() if PLACE and place_enter is not None else False
+                quiet = _Quiet()
+                quiet.__enter__()
+            finally:
+                graph.restore_signals(setup_token)
             plan = planner(todo) if planner is not None else None
             if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
                 plan.snapshot(todo)
             has_unknown = plan is not None and getattr(plan, "has_unknown", False)
             known: dict[int, int] | None = {} if has_unknown else None
             names: dict[str, int] | None = {} if has_unknown else None
-            quiet = _Quiet()
-            quiet.__enter__()
             take = _taker(plan, progress, quiet, todo, known, names)
             if run_nodes is not None and meter is None:
                 run_nodes(todo, None if plan is None else plan.inner, None if plan is None else plan.groups, quiet,
@@ -625,8 +629,14 @@ def compute_pending(trigger: Trigger) -> None:
         sig_token = 0
         try:
             graph.enter_signal_guard()
-            started = CLOCK.enter(len(todo))
-            placed = place_enter() if PLACE and place_enter is not None else False
+            setup_token = graph.defer_signals()
+            try:
+                started = CLOCK.enter(len(todo))
+                placed = place_enter() if PLACE and place_enter is not None else False
+                quiet = _Quiet()
+                quiet.__enter__()
+            finally:
+                graph.restore_signals(setup_token)
             plan = planner(todo) if planner is not None else None
             if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
                 plan.snapshot(todo)
@@ -637,8 +647,6 @@ def compute_pending(trigger: Trigger) -> None:
             has_unknown = plan is not None and getattr(plan, "has_unknown", False)
             known: dict[int, int] | None = {} if has_unknown else None
             names: dict[str, int] | None = {} if has_unknown else None
-            quiet = _Quiet()
-            quiet.__enter__()
             take = _pending_taker(plan, progress, quiet, todo, skipped, known, names)
             if run_nodes is not None and meter is None:
                 run_nodes(todo, None if plan is None else plan.inner, None if plan is None else plan.groups, quiet,
