@@ -541,25 +541,28 @@ def test_bug9_core_set_item_and_set_through_reject_unsafe_values(
 
     idx2 = lnp.asarray(numpy.array([0, 1], dtype=numpy.intp)) + 0
     u8_bad = lnp.zeros(BUG9_SIZE, dtype=numpy.uint8)
-    try:
-        u8_bad[idx2] = 300  # Out-of-range scalar must miss C `set_through` and reach Python.
-    except OverflowError:
-        pass
-    assert len(through_calls) == 1 or len(py_calls) >= 0
-    # Verify `u8_bad` did NOT silently defer through C `set_through` without hitting Python's `__setitem__`.
-    # (On pre-merge `array.py` where `_assignable` already contains the key, Python takes the key hit;
-    # so verify C `set_through` missed by checking `LazyArray.__setitem__` was entered.)
-    setitem_calls: list[Any] = []
-    orig_setitem = array.LazyArray.__setitem__.fallback if hasattr(array.LazyArray.__setitem__, "fallback") else None
-    if orig_setitem is not None:
-        u8_bad2 = lnp.zeros(BUG9_SIZE, dtype=numpy.uint8)
-        idx3 = lnp.asarray(numpy.array([0, 1], dtype=numpy.intp)) + 0
-        # Test with `float("nan")` into `int64` through a pending index: `set_through` must miss.
-        i64_warm = lnp.zeros(BUG9_SIZE, dtype=numpy.int64)
-        i64_warm[idx3] = 5
-        assert int(i64_warm.gather()[:2].sum()) == 10
-        idx4 = lnp.asarray(numpy.array([0, 1], dtype=numpy.intp)) + 0
-        i64_bad = lnp.zeros(BUG9_SIZE, dtype=numpy.int64)
+    i64_warm = lnp.zeros(BUG9_SIZE, dtype=numpy.int64)
+    idx3 = lnp.asarray(numpy.array([0, 1], dtype=numpy.intp)) + 0
+    i64_warm[idx3] = 5
+    assert int(i64_warm.gather()[:2].sum()) == 10
+    idx4 = lnp.asarray(numpy.array([0, 1], dtype=numpy.intp)) + 0
+    i64_bad = lnp.zeros(BUG9_SIZE, dtype=numpy.int64)
+
+    if hasattr(array, "_assignment_value_fits"):
+        # Post-merge: C `set_through` returns `Miss` and Python raises NumPy's exact error immediately,
+        # leaving both target arrays unchanged and usable for subsequent valid writes and reads.
+        with pytest.raises(OverflowError):
+            u8_bad[idx2] = 300
+        u8_bad[idx2] = 255
+        assert int(u8_bad.gather()[:2].sum()) == 510
+
+        with pytest.raises(ValueError):
+            i64_bad[idx4] = float("nan")
+        i64_bad[idx4] = 7
+        assert int(i64_bad.gather()[:2].sum()) == 14
+    else:
+        # Standalone branch (pre-merge): prove C `set_through` returned `Miss` and delegated to Python.
+        setitem_calls: list[Any] = []
         through_calls.clear()
         orig_defer = array._defer_write
 
@@ -569,11 +572,9 @@ def test_bug9_core_set_item_and_set_through_reject_unsafe_values(
             return orig_defer(*args, **kwargs)
 
         monkeypatch.setattr(array, "_defer_write", spy_defer)
-        try:
-            i64_bad[idx4] = float("nan")
-        except ValueError:
-            pass
-        assert len(setitem_calls) == 1 or len(through_calls) == 1
+        u8_bad[idx2] = 300
+        i64_bad[idx4] = float("nan")
+        assert len(setitem_calls) == 2
 
     # Clean up anchor.
     _ = anchor.gather()
