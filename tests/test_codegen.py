@@ -1,16 +1,18 @@
 """Holds the generated loops of `prototypes/codegen` to NumPy: its bits, its layout, its warnings and its errors.
 
 A graph is drawn at random, computed by NumPy and by a generated loop, and
-compared. Every test asserts that a generated loop did the computing: a
-planner that gave everything back to NumPy would otherwise pass them all.
+compared. A planner that gave everything back to NumPy would pass such a
+comparison, so the tests assert how many generated loops ran as well.
 """
 from __future__ import annotations
 
 import ctypes
 import gc
 import mmap
+import threading
 import warnings
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -18,7 +20,8 @@ import pytest
 
 pytest.importorskip("llvmlite")
 
-from hotkernels.lazy import get_lazy
+from hotkernels import _binding
+from hotkernels.lazy import fuse, get_lazy
 from prototypes.codegen import compiler, emit, planner, regions
 from prototypes.lazy.programs import corpus
 
@@ -62,6 +65,18 @@ def operand(rng: np.random.Generator, shape: tuple[int, ...], special: bool, ord
     return np.asfortranarray(drawn) if order == "F" and kind in (0, 5) else drawn
 
 
+def mask_input(rng: np.random.Generator, shape: tuple[int, ...]) -> np.ndarray:
+    """Draw a mask whose bytes for True are not all 1, in C or Fortran order, at a step, reversed or repeated."""
+    kind = rng.integers(0, 5)
+    drawn_shape = {1: (*shape[:-1], shape[-1] * 2), 2: (*shape[:-1], 1)}.get(int(kind), shape)
+    mask = (rng.integers(0, 2, drawn_shape) * rng.integers(1, 256, drawn_shape)).astype(np.uint8).view(np.bool_)
+    if kind == 1:
+        return mask[..., ::2]
+    if kind == 3:
+        return mask[::-1]
+    return np.asfortranarray(mask) if kind == 4 else mask
+
+
 def graph(seed: int, shape: tuple[int, ...], special: bool = True, functions: bool = True,
           order: str = "C") -> tuple[Callable[[Any], Any], list[np.ndarray]]:
     """Draw a graph with one result, intermediates that are read several times, masks and numbers.
@@ -79,14 +94,15 @@ def graph(seed: int, shape: tuple[int, ...], special: bool = True, functions: bo
     rng = np.random.default_rng([seed, *shape])
     inputs = [np.asfortranarray(data(rng, shape, special)) if order == "F" else data(rng, shape, special)]
     inputs += [operand(rng, shape, special, order) for _ in range(rng.integers(1, 5))]
+    given = mask_input(rng, shape)
     count, plan = int(rng.integers(3, 40)), []
     for _ in range(count):
-        kinds = ["binary", "binary", "binary", "unary", "where", "logic", "number", "power"] + ["called"] * functions
+        kinds = ["binary", "binary", "binary", "unary", "where", "logic", "given", "number", "power"] + ["called"] * functions
         plan.append((rng.choice(kinds), rng.integers(0, 2 ** 31, 6), float(rng.choice([0.0, 2.0, -1.5, 1e-3, 1e10]))))
 
     def program(np_: Any) -> Any:
         """Run the drawn operations. Only the result outlives the call."""
-        values = [np_.asarray(array) for array in inputs]
+        values, given_mask = [np_.asarray(array) for array in inputs], np_.asarray(given)
         # The first operation has the whole shape, so what follows can.
         whole = [np_.add(values[0], values[-1])]
         for kind, draw, number in plan:
@@ -109,6 +125,8 @@ def graph(seed: int, shape: tuple[int, ...], special: bool = True, functions: bo
                 if kind == "logic":
                     other = getattr(np_, COMPARISONS[draw[4] % len(COMPARISONS)])(a, number)
                     mask = [mask & other, mask | ~other, np_.logical_and(mask, other)][draw[4] % 3]
+                elif kind == "given":
+                    mask = [given_mask, ~given_mask, mask | given_mask][draw[4] % 3]
                 made = np_.where(mask, c, number if draw[4] % 4 == 0 else a)
             whole.append(made)
         result = whole[0]
@@ -134,10 +152,31 @@ def _fresh() -> Iterator[None]:
     yield
 
 
+@pytest.fixture
+def threads_used(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Divide work among threads whatever its size, and note how many each loop is run on."""
+    used: list[int] = []
+    run = compiler.run
+
+    def noted(loop: compiler.Loop, context: bytes, threads: int) -> int:
+        """Run a loop and note its threads."""
+        used.append(threads)
+        return run(loop, context, threads)
+
+    monkeypatch.setattr(fuse, "_parallel_eligible", lambda shape: fuse.get_threads() > 1)
+    monkeypatch.setattr(compiler, "run", noted)
+    return used
+
+
 @pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("shape", SHAPES, ids=str)
-def test_random_graphs_have_numpys_bits(shape: tuple[int, ...], threads: int) -> None:
-    """Random graphs on special values, with every floating-point exception ignored."""
+def test_random_graphs_have_numpys_bits(shape: tuple[int, ...], threads: int, threads_used: list[int]) -> None:
+    """Random graphs on special values, with every floating-point exception ignored.
+
+    A graph is drawn that lies in C order or not. Where the order of the result is not certain no loop runs, so
+    most graphs have to run one, and not all.
+    """
+    ran = 0
     for seed in SEEDS:
         program, _ = graph(seed, shape)
         planner.reset()
@@ -145,14 +184,16 @@ def test_random_graphs_have_numpys_bits(shape: tuple[int, ...], threads: int) ->
             want = program(np)
             with planner.enabled(threads=threads, always=True, install=False):
                 got = np.asarray(program(get_lazy()))
-        assert planner.STATS.ran == 1 and planner.STATS.flagged == 0, (seed, planner.STATS)
+        assert planner.STATS.ran + planner.STATS.declined == 1 and planner.STATS.flagged == 0, (seed, planner.STATS)
+        ran += planner.STATS.ran
         same(got, want)
+    assert ran > len(SEEDS) * 3 // 4 and set(threads_used) == {threads}
 
 
 def test_random_graphs_in_fortran_order() -> None:
     """The result lies as NumPy's does, whether a loop made it or declined to."""
     ran = 0
-    for seed in SEEDS:
+    for seed in range(4 * len(SEEDS)):
         program, _ = graph(seed, (181, 190), order="F")
         planner.reset()
         with np.errstate(all="ignore"):
@@ -182,7 +223,7 @@ def test_warnings_and_errors_are_numpys(action: str) -> None:
     Their order is not compared, nor which of several errors comes first: with fusion on, the layer makes calls on
     small arrays while the graph is still being written, so those warn before anything a loop or a kernel computes.
     """
-    raised = 0
+    raised = tried = 0
     for seed in SEEDS:
         program, _ = graph(seed, (181, 190), special=bool(seed % 2))
         # A failed program leaves its later nodes pending until they are collected, and they would raise in this one.
@@ -192,12 +233,14 @@ def test_warnings_and_errors_are_numpys(action: str) -> None:
             want = outcome(program, np)
             with planner.enabled(threads=1, always=True, install=False):
                 got = outcome(program, get_lazy())
-        assert planner.STATS.ran + planner.STATS.flagged or want[0], seed
+        tried += planner.STATS.ran + planner.STATS.flagged > 0
         assert bool(got[0]) == bool(want[0]) and sorted(map(str, got[2])) == sorted(map(str, want[2])), seed
         if want[1] is not None:
             same(got[1], want[1])
         raised += bool(want[0] or want[2])
-    assert 0 < raised < len(SEEDS)
+    # Fewer loops than graphs: some orders are not certain, and where errors are raised a call made while the graph is
+    # written can raise first.
+    assert 0 < raised < len(SEEDS) and tried > len(SEEDS) // 2
 
 
 def one_operation(name: str) -> Callable[[Any, Any, Any], Any]:
@@ -350,16 +393,21 @@ def test_nothing_is_read_or_written_outside_the_arrays(length: int, at_end: bool
     loop = compiler.compile_loop(emit.write(body, layout))
     for threads in (1, 3):
         out[:] = -1.0
+        memory, buffers = planner.buffers_for(body, threads)
         compiler.run(loop, layout.pack([length], [(array.ctypes.data, [array.itemsize]) for array in (out, a, b, mask)],
-                                       [], [compiler.ufunc_loop(np.log)]), threads)
+                                       [], [compiler.ufunc_loop(np.log)], buffers), threads)
         same(out.copy(), np.where(mask, np.log(a * b), a) + b)
 
 
-@pytest.mark.parametrize("name", ["veros_eos", "veros_tke", "veros_isoneutral", "hdiff", "black_scholes", "gray_scott", "wave",
-                                  "cavity_flow"])
+# Programs of the corpus whose arrays are long enough at their small size, and how many generated loops they run.
+# In the last two every region is one pass of the kernels already.
+LOOPS_RUN = {"veros_eos": 1, "veros_tke": 4, "veros_isoneutral": 17, "hdiff": 2, "gray_scott": 0, "wave": 0}
+
+
+@pytest.mark.parametrize("name", LOOPS_RUN)
 @pytest.mark.parametrize("always", [False, True])
 def test_programs_have_numpys_bits(name: str, always: bool) -> None:
-    """Whole programs of the corpus at their small size."""
+    """Whole programs of the corpus at their small size, with the loops the planner chooses and with all it could."""
     program, = corpus.by_name([name])
 
     def values(result: Any) -> list[np.ndarray]:
@@ -369,6 +417,7 @@ def test_programs_have_numpys_bits(name: str, always: bool) -> None:
     want = values(program.run(np, program.make("small")))
     with planner.enabled(threads=4, always=always, install=False):
         got = values(program.run(get_lazy(), program.make("small")))
+    assert planner.STATS.ran > LOOPS_RUN[name] if always and name != "veros_eos" else planner.STATS.ran == LOOPS_RUN[name]
     assert len(got) == len(want)
     for one, other in zip(got, want):
         assert one.tobytes() == other.tobytes()
@@ -391,3 +440,142 @@ def test_a_graph_without_regions_is_not_searched_each_time() -> None:
         for _ in range(100):
             np.asarray(np_.asarray(x) * 2.0)
     assert len(searches) == 7
+
+
+def test_a_mask_in_fortran_order_does_not_decide_the_type() -> None:
+    """The result is laid out like the first operand, which can be a mask, and holds float64 all the same."""
+    x = np.asfortranarray(np.random.default_rng(1).random((300, 400)))
+
+    def program(np_: Any) -> tuple[Any, Any]:
+        """Keep a mask, so that it is an operand of the region that reads it."""
+        mask = np_.asarray(x) * 1.0 > 0.5
+        weight = np_.where(mask, 1.0, 0.0) * 2.0
+        return np.asarray(weight), np.asarray(mask)
+
+    with planner.enabled(threads=1, always=True, install=False):
+        got = program(get_lazy())
+    assert planner.STATS.ran
+    same(got[0], program(np)[0])
+
+
+ROW, COLUMN = np.random.default_rng(2).random(400), np.random.default_rng(3).random((300, 1))
+SQUARE = np.random.default_rng(4).random((300, 400))
+
+
+@pytest.mark.parametrize("program", [
+    lambda np_: np_.log(np_.asarray(np.broadcast_to(ROW, SQUARE.shape)) * 1.7 + 0.1) * 2.0 + 1.0,
+    lambda np_: np_.log(np_.asarray(np.asfortranarray(SQUARE)) * 1.5 + 2.0)
+    + np_.asarray(np.broadcast_to(COLUMN, SQUARE.shape)) * np_.asarray(np.broadcast_to(ROW, SQUARE.shape)),
+    lambda np_: (np_.asarray(np.asfortranarray(SQUARE)) + 1.0) * np_.asarray(SQUARE) - 2.0,
+    lambda np_: np_.sqrt(np_.asarray(SQUARE.reshape(100, 30, 40).transpose(2, 0, 1)) * 2.0) + 1.0,
+], ids=["a repeated row", "an intermediate in another order", "both orders", "axes in turn"])
+def test_the_result_lies_as_numpys_does(program: Callable[[Any], Any]) -> None:
+    """The layout decides the order of later sums, and so their bits. Where it is not certain no loop is used."""
+    with planner.enabled(always=True, install=False):
+        first, second = (np.asarray(program(get_lazy())) for _ in range(2))
+    assert planner.STATS.ran + planner.STATS.declined
+    same(first, program(np))
+    same(second, program(np))
+
+
+def test_a_thread_with_a_small_stack_is_enough() -> None:
+    """Many calls of functions on a thread of 256 KiB, on which NumPy runs the program too."""
+    x, results = np.linspace(1.0, 2.0, 50_000), []
+
+    def program(np_: Any) -> Any:
+        """Call a function thirty times, whose results all need a buffer."""
+        a = np_.asarray(x)
+        total = a * 1.0
+        for turn in range(30):
+            total = total + np_.log(a + float(turn))
+        return np.asarray(total)
+
+    before = threading.stack_size(256 * 1024)
+    try:
+        with planner.enabled(threads=1, always=True, install=False):
+            thread = threading.Thread(target=lambda: results.append(program(get_lazy())))
+            thread.start()
+            thread.join()
+    finally:
+        threading.stack_size(before)
+    assert planner.STATS.ran == 1
+    same(results[0], program(np))
+
+
+def test_a_function_that_would_wait_for_the_pool_is_not_called_from_it() -> None:
+    """A kernel that divides a block among threads would wait for the job it is part of. Nothing is run then."""
+    x = np.linspace(1.0, 2.0, 50_000)
+    with planner.enabled(threads=4, always=True, install=False):
+        _binding.set_parallel_threshold(512)
+        try:
+            got = np.asarray(get_lazy().exp(get_lazy().asarray(x) * 2.0) + 1.0)
+        finally:
+            _binding.set_parallel_threshold(0)
+    assert planner.STATS.ran == 0 and planner.STATS.declined == 1
+    same(got, np.exp(x * 2.0) + 1.0)
+
+
+def shared(np_: Any, x: np.ndarray) -> Any:
+    """Read two intermediates several times, one of them given by a function: three passes without a generated loop."""
+    a = np_.asarray(x) * 2.0 + 1.0
+    b = np_.log(a)
+    return (a + b) * (a - b) / (b * b + 1.0)
+
+
+def test_a_loop_is_chosen_only_where_it_saves_a_pass() -> None:
+    """Without `always`, a region of three passes gets a loop, and one the kernels compute in one pass does not."""
+    x = np.linspace(1.0, 2.0, 50_000)
+    with planner.enabled(install=False):
+        got = np.asarray(shared(get_lazy(), x))
+        assert planner.STATS.ran == 1
+        np.asarray(get_lazy().asarray(x) * 2.0 + 1.0)
+        assert planner.STATS.found == 2 and planner.STATS.ran == 1
+    same(got, shared(np, x))
+
+
+def test_a_compiled_loop_serves_every_size() -> None:
+    """One loop is compiled for a region, and runs on arrays of any length that lie the same way."""
+    with planner.enabled(install=False):
+        for length in (50_000, 70_001, 300_003):
+            x = np.linspace(1.0, 2.0, length)
+            same(np.asarray(shared(get_lazy(), x)), shared(np, x))
+    assert planner.STATS.compiled == 1 and planner.STATS.ran == 3
+
+
+def test_a_line_that_warns_is_not_tried_again() -> None:
+    """The first loop is thrown away, and from then on the line is left to the kernels and NumPy."""
+    x = np.linspace(0.0, 1.0, 50_000) - 0.5
+    for _ in range(3):
+        with planner.enabled(install=False):
+            got = outcome(lambda np_: shared(np_, x), get_lazy())
+        want = outcome(lambda np_: shared(np_, x), np)
+        assert got[2] == want[2] and want[2]
+        same(got[1], want[1])
+    assert planner.STATS.compiled == 1 and planner.STATS.flagged == 1 and planner.STATS.ran == 0
+
+
+@pytest.mark.parametrize("nan", [np.nan, -np.nan], ids=["positive", "negative"])
+def test_a_nan_keeps_its_bits_when_it_is_the_only_one(nan: float) -> None:
+    """Which of two different NaNs survives is not promised. Where there is one kind, its sign and payload are NumPy's."""
+    values = np.where(np.isnan(SPECIAL), nan, SPECIAL)
+    finite = values[~np.isinf(values)]  # An infinity can make a NaN of the processor's own, and so a second kind.
+    first, second = (np.resize(drawn, 40_000) for drawn in np.meshgrid(finite, finite))
+
+    def program(np_: Any) -> Any:
+        """Pass a NaN through sums, products, maxima, a choice and changes of sign."""
+        a, b = np_.asarray(first) * 0.5, np_.asarray(second) * 0.5
+        c = np_.maximum(a, b) + np_.minimum(b, a)
+        return np_.where(a > b, c * a, np_.negative(np_.absolute(c))) - b
+
+    with np.errstate(all="ignore"), planner.enabled(threads=1, always=True, install=False):
+        got = np.asarray(program(get_lazy()))
+    assert planner.STATS.ran == 1
+    with np.errstate(all="ignore"):
+        assert got.tobytes() == program(np).tobytes()
+
+
+def test_the_example_of_the_readme_runs_a_loop() -> None:
+    """The code at the top of `prototypes/codegen/README.md`, as it stands there."""
+    text = (Path(planner.__file__).parent / "README.md").read_text()
+    exec(text.split("```python\n")[1].split("```")[0], {})  # noqa: S102
+    assert planner.STATS.ran == 1

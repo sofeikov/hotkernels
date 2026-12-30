@@ -18,11 +18,12 @@ from typing import Any, Iterator
 
 import numpy as np
 
+from hotkernels import _binding
 from hotkernels.lazy import compressed, evaluate, fuse, graph
 from hotkernels.lazy.graph import Node
 
 from . import compiler, regions
-from .emit import MOST_BUFFERS, Body, Layout, Step, Way, write
+from .emit import ALIGNED, BLOCK, MOST_BUFFERS, MOST_STEPS, Body, Layout, Step, Way, write
 from .regions import CALL, Reads, Region
 
 # The processor's exception bits in MXCSR, by the names `np.errstate` has for them.
@@ -41,20 +42,25 @@ NAME = "generated loop"
 class Stats:
     """What the module has done since `reset`."""
 
-    # Regions found, and those computed by a generated loop.
+    # Regions found.
     found: int = 0
+    # Regions computed by a generated loop.
     ran: int = 0
-    # Nodes computed inside generated loops, and the most in one.
+    # Nodes computed inside generated loops.
     nodes: int = 0
+    # The most nodes computed inside one.
     largest: int = 0
-    # Loops compiled, and the seconds spent writing and compiling them.
+    # Loops compiled.
     compiled: int = 0
+    # Seconds spent writing them.
     writing: float = 0.0
+    # Seconds spent compiling them.
     compiling: float = 0.0
     # Seconds spent finding regions and choosing among them.
     planning: float = 0.0
-    # Results dropped because an exception was raised that NumPy reports, and computations declined for their layout.
+    # Results dropped because an exception was raised that NumPy reports.
     flagged: int = 0
+    # Regions given up before their loop ran.
     declined: int = 0
     # The reasons for declining, with how often each was met.
     reasons: dict[str, int] = field(default_factory=dict)
@@ -63,7 +69,7 @@ class Stats:
 STATS = Stats()
 # The compiled loops, by what their code depends on.
 _loops: dict[tuple[Body, Layout], compiler.Loop] = {}
-# Lines whose region raised an exception NumPy reports. They are left to the kernels and NumPy from then on.
+# Lines whose region raised an exception NumPy reports, or was declined. They are left to the kernels and NumPy from then on.
 _flagged: set[Any] = set()
 # For each graph in which no region was worth a loop, by `_likeness`, how many times it was met since.
 _barren: dict[tuple, int] = {}
@@ -151,6 +157,12 @@ def _likeness(todo: list[Node]) -> tuple:
 
     Two graphs that differ can have the same description. It decides only whether regions are looked for, never
     what is computed.
+
+    Args:
+        todo: The pending nodes about to be computed, newest first.
+
+    Returns:
+        The description.
     """
     return _always, len(todo), todo[0].origin, todo[-1].origin, todo[0].shape
 
@@ -187,7 +199,7 @@ def _consider(region: Region, planned: fuse.Plan, inside: dict[int, int], nodes:
         Whether it was given one.
     """
     root = nodes[region.root]
-    if root.origin in _flagged:
+    if root.origin in _flagged or len(region.nodes) > MOST_STEPS:
         return False
     touched = {inside.get(number, number) for number in region.nodes}
     # A node that is inside something else, a sum along rows or a write it was joined with, is left there.
@@ -248,16 +260,21 @@ class RegionGroup:
         """
         values = self._values()
         if values is None:
-            return self._decline("an operand is missing")
+            return self._decline(node, "an operand is missing")
         arranged = _arrange(self.shape, [value for value in values if type(value) is np.ndarray])
         if arranged is None:
-            return self._decline("the arrays lie in different orders")
+            return self._decline(node, "the order of the result's axes is not certain")
+        # A kernel that `hotkernels.install()` put in place of a function's loop may itself divide its work among the
+        # pool's threads, and would then wait for the job it is called from. By default none does for a block.
+        if self.functions and 0 < _binding.get_parallel_threshold() <= BLOCK:
+            return self._decline(node, "a function would use the worker pool")
         out, lengths, arrays = arranged
         pointers = [compiler.ufunc_loop(function) for function in self.functions]
         layout = Layout(len(lengths), tuple(_way(strides[-1], width) for _, strides, width in arrays))
-        context = layout.pack(lengths, [(address, strides) for address, strides, _ in arrays],
-                              [value for value in values if type(value) is float], pointers)
         threads = fuse.get_threads() if fuse._parallel_eligible(self.shape) else 1
+        memory, buffers = buffers_for(self.body, threads)
+        context = layout.pack(lengths, [(address, strides) for address, strides, _ in arrays],
+                              [value for value in values if type(value) is float], pointers, buffers)
         if compiler.run(_loop(self.body, layout), context, threads) & self.watched:
             STATS.flagged += 1
             _flagged.add(node.origin)
@@ -272,8 +289,17 @@ class RegionGroup:
         self.sources, self.members = [], []
         return True
 
-    def _decline(self, reason: str) -> bool:
-        """Note why the region is left to NumPy, and return False."""
+    def _decline(self, node: Node, reason: str) -> bool:
+        """Leave the region to NumPy this time and to the kernels from then on.
+
+        Args:
+            node: The region's root.
+            reason: Why, for `STATS` and the layer's records.
+
+        Returns:
+            False, what `run` returns for a region it did not compute.
+        """
+        _flagged.add(node.origin)
         STATS.declined += 1
         STATS.reasons[reason] = STATS.reasons.get(reason, 0) + 1
         self.status, self.reason = fuse.STATUS_GIVEN_UP, reason
@@ -297,6 +323,21 @@ class RegionGroup:
                 return None
             values.append(source)
         return values
+
+
+def buffers_for(body: Body, threads: int) -> tuple[np.ndarray, int]:
+    """Make the buffers of a body.
+
+    Args:
+        body: The body.
+        threads: How many threads its loop will run on.
+
+    Returns:
+        (what owns their memory, the address to give `emit.Layout.pack`).
+    """
+    memory = np.empty(threads * body.buffer_bytes() + ALIGNED, np.uint8)
+    address = memory.__array_interface__["data"][0]
+    return memory, address + -address % ALIGNED
 
 
 def _read(members: list[Node]) -> tuple[Body, list, list[np.ufunc]]:
@@ -333,6 +374,45 @@ def _read(members: list[Node]) -> tuple[Body, list, list[np.ufunc]]:
     return Body(tuple(kinds), tuple(steps), len(functions)), sources, functions
 
 
+def _order(shape: tuple[int, ...], spread: list[tuple[int, ...]]) -> list[int] | None:
+    """Find the order of axes in which NumPy would lay out the result of a region, if that is certain.
+
+    NumPy lays out the result of each operation by the strides of its operands, and takes C order where they do not
+    settle it. An intermediate can so lie in another order than the arrays it came from, and the result in yet
+    another. Two cases need no following of that. When no operand asks for another order than C, no operation has a
+    reason to leave it. When every operand asks for the same order, along every axis, so does every intermediate.
+
+    Args:
+        shape: The shape of the result.
+        spread: The strides of each operand, 0 along an axis it is repeated on.
+
+    Returns:
+        The axes longer than one element, from the one with the longest steps to the innermost, or None when the
+        order depends on the operations.
+    """
+    axes = [axis for axis in range(len(shape)) if shape[axis] != 1]
+    if all(_falls([abs(strides[axis]) for axis in axes if strides[axis]]) for strides in spread):
+        return axes
+    if len(axes) < len(shape):
+        return None  # What NumPy gives as the stride of the other axes depends on the operations as well.
+    axes.sort(key=lambda axis: -abs(spread[0][axis]))
+    steps = [[abs(strides[axis]) for axis in axes] for strides in spread]
+    settled = all(0 not in own and len(set(own)) == len(own) and _falls(own) for own in steps)
+    return axes if settled else None
+
+
+def _falls(steps: list[int]) -> bool:
+    """Say whether no step is longer than the one before it.
+
+    Args:
+        steps: Lengths in bytes, none negative.
+
+    Returns:
+        True when they only fall or stay.
+    """
+    return all(a >= b for a, b in zip(steps, steps[1:]))
+
+
 def _arrange(shape: tuple[int, ...], operands: list[np.ndarray]) -> tuple[np.ndarray, list[int], list] | None:
     """Make the array of the result, and say how to walk it and the operands together.
 
@@ -342,17 +422,14 @@ def _arrange(shape: tuple[int, ...], operands: list[np.ndarray]) -> tuple[np.nda
 
     Returns:
         (the new array, the length of each axis of the loop, for the new array and then each operand its (address,
-        strides in bytes, bytes of an element)), or None when the operands do not all lie in the order of the
-        first that has the result's shape: NumPy then decides the order for each operation by itself.
+        strides in bytes, bytes of an element)), or None when it is not certain how NumPy would lay out the result.
     """
-    like = fuse._out_of_order(tuple(operands), shape)
-    out = np.empty(shape) if like is None else np.empty_like(like)
     spread = [_spread_strides(operand, shape) for operand in operands]
-    order = [axis for axis in sorted(range(len(shape)), key=lambda axis: -out.strides[axis]) if shape[axis] != 1]
-    for strides in spread:
-        sizes = [abs(strides[axis]) for axis in order if strides[axis]]
-        if any(a < b for a, b in zip(sizes, sizes[1:])):
-            return None
+    order = _order(shape, spread)
+    if order is None:
+        return None
+    # An operand that asks for another order than C has the result's shape: an axis it lacks would leave it unsettled.
+    out = np.empty(shape) if order == sorted(order) else np.empty_like(operands[0], dtype=np.float64)
     walked = [(array.__array_interface__["data"][0], strides, array.itemsize)
               for array, strides in zip((out, *operands), (out.strides, *spread))]
     lengths: list[int] = []
@@ -371,13 +448,29 @@ def _arrange(shape: tuple[int, ...], operands: list[np.ndarray]) -> tuple[np.nda
 
 
 def _spread_strides(array: np.ndarray, shape: tuple[int, ...]) -> tuple[int, ...]:
-    """Return the strides of an array broadcast to a shape, 0 along each axis it is repeated on."""
+    """Find the strides of an array broadcast to a shape.
+
+    Args:
+        array: The array.
+        shape: A shape it broadcasts to.
+
+    Returns:
+        Its stride in bytes along each axis of `shape`, 0 along one it is repeated on.
+    """
     missing = len(shape) - array.ndim
     return (0,) * missing + tuple(0 if length == 1 else stride for length, stride in zip(array.shape, array.strides))
 
 
 def _way(stride: int, width: int) -> Way:
-    """Say how an array with a stride along the innermost axis is read, given the bytes of an element."""
+    """Say how an array is read along the innermost axis.
+
+    Args:
+        stride: Its stride along that axis, in bytes.
+        width: The bytes of one element.
+
+    Returns:
+        The way.
+    """
     return {width: Way.RUN, 0: Way.SAME}.get(stride, Way.STEP)
 
 

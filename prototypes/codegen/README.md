@@ -7,22 +7,25 @@ import numpy as np
 from hotkernels.lazy import get_lazy
 from prototypes.codegen import planner
 
-lnp = get_lazy()
-x = np.linspace(1.0, 2.0, 1_000_000)
+def program(np_, x):                        # a function, so that no name holds a and b when they are computed
+    a = np_.asarray(x) * 2.0 + 1.0
+    b = np_.log(a)
+    return (a + b) * (a - b) / (b * b + 1.0)
+
 with planner.enabled(threads=4):
-    a = lnp.asarray(x) * 2.0 + 1.0          # read twice below, so today's fusion writes it to memory
-    np.asarray((a + x) * (a - x) / (a * a + 1.0))
-print(planner.STATS)
+    np.asarray(program(get_lazy(), np.linspace(1.0, 2.0, 1_000_000)))
+print(planner.STATS)                        # ran=1, nodes=9: three passes without a generated loop
 ```
 
 It runs on x86-64 Linux with AVX2, and needs `llvmlite`, which is in the `codegen` group. Try it from the repository's root with `uv run --group codegen python`.
 
 ## What it does
 
-- Finds **regions** of a pending graph: a result and every operation that only that result needs, on float64 and masks. Intermediates that are read many times are inside, which is what today's fusion cannot do in one pass.
+- Finds **regions** of a pending graph: a result and every operation that only that result needs, on float64 and masks. Its intermediates may be read by several of the expressions fusion computes, on slices, or by a function such as `np.log`. Fusion as it is writes those to memory.
 - Writes one loop for a region as LLVM code, compiles it, and runs it on the package's worker pool. The loop is kept and serves arrays of any size that lie the same way.
 - Does so where it makes fewer passes over memory than the kernels do, and leaves everything else to `fuse.plan`.
 - Gives NumPy's bits, with one exception: where two NaNs of different bits meet, which of them comes out is not promised. The kernels do not promise it either.
+- Lays the result out in memory as NumPy does, and leaves a region to the kernels where NumPy's choice depends on more than the arrays it reads.
 - Gives NumPy's warnings and errors. A loop that raises a floating-point exception the program does not ignore is thrown away, NumPy computes the region call by call, and that line is left to the kernels from then on. As with fusion, warnings can come in another order.
 - Calls NumPy's own loops for `np.log`, `np.exp`, the trigonometric functions and their like, a block of 1,024 elements at a time.
 

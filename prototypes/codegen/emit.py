@@ -9,7 +9,7 @@ module of the two, with one function, `job`, that a worker pool can call:
 The context is an array of eight-byte words, in the order `Layout.pack`
 writes them: the lengths, then an address and strides for the output and
 each array, then the numbers, then an address and a data pointer for each
-function called.
+function called, then the address of the buffers.
 
 The loop runs over rows, the innermost axis. A body that calls functions
 is cut into stages, and a row into blocks of `BLOCK` elements: a stage
@@ -33,8 +33,13 @@ from .regions import CALL, Logic, Reads
 WIDTH = 4
 # Elements of a block, for a body that calls functions. A buffer of one is 8 KiB, so a few fit in the first-level cache.
 BLOCK = 1024
-# Most buffers of a body that is given a loop: 512 KiB of a thread's stack.
+# Most buffers of a body that is given a loop: 512 KiB for each thread.
 MOST_BUFFERS = 64
+# Most operations of a body that is given a loop. It bounds the time to compile one, which for 16,000 was a second, and
+# the stack a loop needs for values that find no register: 32 KiB when every one of them is kept.
+MOST_STEPS = 1024
+# Bytes the buffers are aligned to: a cache line.
+ALIGNED = 64
 # Elements a single row is divided among threads in multiples of: a cache line.
 LINE = 8
 # Bytes of a word of the context, and of a float64.
@@ -117,6 +122,10 @@ class Body:
                 found[-1 - index] = None
         return list(found)
 
+    def buffer_bytes(self) -> int:
+        """Say how many bytes the buffers take for each thread, a multiple of `ALIGNED`."""
+        return len(self.buffered()) * BLOCK * WORD
+
 
 @dataclass(frozen=True)
 class Layout:
@@ -128,7 +137,7 @@ class Layout:
     ways: tuple[Way, ...]
 
     def pack(self, lengths: list[int], arrays: list[tuple[int, list[int]]], numbers: list[float],
-             functions: list[tuple[int, int]]) -> bytes:
+             functions: list[tuple[int, int]], buffers: int = 0) -> bytes:
         """Write the context for one call.
 
         Args:
@@ -136,13 +145,14 @@ class Layout:
             arrays: For the output and each array, its address and its stride in bytes along each axis.
             numbers: The numbers, in the order of the body's operands.
             functions: For each function, the address of its loop and its data pointer.
+            buffers: The address of `Body.buffer_bytes` bytes for each thread, for a body that has buffers.
 
         Returns:
             The words.
         """
         words = [*lengths, *(word for address, strides in arrays for word in (address, *strides))]
         return b"".join((struct.pack(f"{len(words)}q", *words), struct.pack(f"{len(numbers)}d", *numbers),
-                         struct.pack(f"{2 * len(functions)}Q", *(word for pair in functions for word in pair))))
+                         struct.pack(f"{2 * len(functions) + 1}Q", *(word for pair in functions for word in pair), buffers)))
 
 
 def write(body: Body, layout: Layout) -> str:
@@ -203,7 +213,14 @@ class _Writer:
     # The start of the function.
 
     def _word(self, kind: ir.Type) -> ir.Value:
-        """Load the next word of the context."""
+        """Load the next word of the context.
+
+        Args:
+            kind: The LLVM type to read it as.
+
+        Returns:
+            The word.
+        """
         address = self.b.gep(self.job.args[2], [I64(self.words)], source_etype=I64)
         self.words += 1
         return self.b.load(address, typ=kind)
@@ -226,8 +243,14 @@ class _Writer:
         self.functions = [(self._word(INNER_LOOP.as_pointer()), self._word(POINTER)) for _ in range(self.body.functions)]
 
     def _make_buffers(self) -> None:
-        """Make a buffer for each value a later stage or a function reads, and the memory for a call's arguments."""
-        self.buffers = {place: self._alloca(ir.ArrayType(F64, BLOCK), 64) for place in self.body.buffered()}
+        """Place the buffers in this thread's part of their memory, and make room on the stack for a call's arguments.
+
+        The buffers are not on the stack, whose size is up to whoever started the thread.
+        """
+        first = self.b.mul(self.b.zext(self.job.args[0], I64), I64(self.body.buffer_bytes()))
+        memory = self._word(POINTER)
+        self.buffers = {place: self.b.gep(memory, [self.b.add(first, I64(number * BLOCK * WORD))], source_etype=I8)
+                        for number, place in enumerate(self.body.buffered())}
         most = max((len(step.operands) for step in self.body.steps if step.op == CALL), default=0) + 1
         if self.body.functions:
             self.call_arrays, self.call_steps = (self._alloca(ir.ArrayType(kind, most), WORD) for kind in (POINTER, I64))
@@ -235,7 +258,15 @@ class _Writer:
             self.flags = self._alloca(I32, WORD)
 
     def _alloca(self, kind: ir.Type, align: int) -> ir.Value:
-        """Reserve stack memory and return its address, as a pointer without a type."""
+        """Reserve stack memory.
+
+        Args:
+            kind: The LLVM type of what it holds.
+            align: Bytes its address is a multiple of.
+
+        Returns:
+            Its address, as a pointer without a type.
+        """
         made = self.b.alloca(kind)
         made.align = align
         # `llvmlite` still gives stack memory the type of a pointer to something, and then refuses other elements in it.
@@ -263,11 +294,26 @@ class _Writer:
         self.b.position_at_end(after)
 
     def _least(self, a: ir.Value, b: ir.Value) -> ir.Value:
-        """Return the smaller of two integers."""
+        """Write the choice of the smaller of two integers.
+
+        Args:
+            a: A signed integer.
+            b: Another of the same type.
+
+        Returns:
+            The smaller.
+        """
         return self.b.select(self.b.icmp_signed("<", a, b), a, b)
 
     def _share(self, total: ir.Value) -> tuple[ir.Value, ir.Value]:
-        """Divide `total` things among the threads: the first and the end of this thread's."""
+        """Divide things among the threads.
+
+        Args:
+            total: How many things there are.
+
+        Returns:
+            (the first of this thread's, the one after its last).
+        """
         thread, threads = (self.b.zext(arg, I64) for arg in self.job.args[:2])
         return (self.b.udiv(self.b.mul(total, thread), threads),
                 self.b.udiv(self.b.mul(total, self.b.add(thread, I64(1))), threads))
@@ -299,7 +345,13 @@ class _Writer:
         self.b.ret_void()
 
     def _unless_empty(self, first: ir.Value, end: ir.Value, work: Callable[[], None]) -> None:
-        """Write some work that is skipped when a range is empty."""
+        """Write some work that is skipped when a range is empty.
+
+        Args:
+            first: The start of the range.
+            end: The one after its last.
+            work: Writes the work.
+        """
         with self.b.if_then(self.b.icmp_signed("<", first, end)):
             work()
 
@@ -373,6 +425,11 @@ class _Writer:
 
         NumPy's loop for `tanh` clears the processor's floating-point flags, and with them what this loop raised
         before the call. The flags are read before it and set again after it, beside what the call raised.
+
+        Args:
+            index: The step's number.
+            step: The step.
+            length: How many elements the block has.
         """
         for place, value in enumerate((*step.operands, -1 - index)):
             self.b.store(self.buffers[value], self.b.gep(self.call_arrays, [I64(place)], source_etype=POINTER))
@@ -390,7 +447,11 @@ class _Writer:
         return self.b.load(self.flags, typ=I32)
 
     def _flag_register(self, instruction: str) -> None:
-        """Store MXCSR to `self.flags` with `stmxcsr`, or load it from there with `ldmxcsr`."""
+        """Move MXCSR to or from `self.flags`.
+
+        Args:
+            instruction: `stmxcsr` to store it there, `ldmxcsr` to load it from there.
+        """
         name = f"llvm.x86.sse.{instruction}"
         function = self.module.globals.get(name) or ir.Function(self.module, ir.FunctionType(ir.VoidType(), [POINTER]), name)
         _mark(self.b.call(function, [self.flags]), STRICT)
@@ -428,11 +489,29 @@ class _Writer:
             self._store(value(-len(self.body.steps)), at, width)
 
     def _in_buffer(self, place: int, kind: ir.Type, at: ir.Value) -> ir.Value:
-        """Return the address of element `at` of a value's buffer."""
+        """Find an element of a value's buffer.
+
+        Args:
+            place: The value.
+            kind: The type of its elements.
+            at: The first element's place in the block.
+
+        Returns:
+            The element's address.
+        """
         return self.b.gep(self.buffers[place], [at], source_etype=kind)
 
     def _read(self, place: int, at: ir.Value, width: int) -> ir.Value:
-        """Read `width` elements of an operand of the body, or of a value an earlier stage left in a buffer."""
+        """Read elements of an operand of the body, or of a value an earlier stage left in a buffer.
+
+        Args:
+            place: The operand or the value.
+            at: The first element's place in the block.
+            width: `WIDTH` or 1.
+
+        Returns:
+            The elements, a mask as single bits.
+        """
         if place in self.numbers:
             return self.numbers[place][width]
         if place < 0:
@@ -454,11 +533,26 @@ class _Writer:
         return self._truth(read, width) if array.mask else read
 
     def _stepped(self, array: _Array, at: ir.Value, lane: int) -> ir.Value:
-        """Return the address of element `at + lane` of an array that is read at a stride."""
+        """Find an element of an array that is read at a stride.
+
+        Args:
+            array: The array.
+            at: The first element's place in the block.
+            lane: How many elements after it.
+
+        Returns:
+            The element's address.
+        """
         return self.b.gep(array.block, [self.b.mul(self.b.add(at, I64(lane)), array.strides[-1])], source_etype=I8)
 
     def _store(self, value: ir.Value, at: ir.Value, width: int) -> None:
-        """Store `width` elements of the result."""
+        """Store elements of the result.
+
+        Args:
+            value: The elements.
+            at: The first element's place in the block.
+            width: `WIDTH` or 1.
+        """
         if self.out.way == Way.RUN:
             self.b.store(value, self.b.gep(self.out.block, [at], source_etype=F64), align=1)
             return
@@ -467,17 +561,42 @@ class _Writer:
             self.b.store(one, self._stepped(self.out, at, lane), align=1)
 
     def _spread(self, value: ir.Value) -> ir.Value:
-        """Return a vector whose every element is `value`."""
+        """Make a vector of one value.
+
+        Args:
+            value: The value.
+
+        Returns:
+            A vector whose every element is `value`.
+        """
         kind = ir.VectorType(value.type, WIDTH)
         one = self.b.insert_element(ir.Constant(kind, ir.Undefined), value, I32(0))
         return self.b.shuffle_vector(one, ir.Constant(kind, ir.Undefined), ir.Constant(ir.VectorType(I32, WIDTH), None))
 
     def _truth(self, read: ir.Value, width: int) -> ir.Value:
-        """Turn bytes into a mask: NumPy takes every byte but 0 for True."""
+        """Turn bytes into a mask: NumPy takes every byte but 0 for True.
+
+        Args:
+            read: The bytes.
+            width: `WIDTH` or 1.
+
+        Returns:
+            A bit for each.
+        """
         return self.b.icmp_unsigned("!=", read, ir.Constant(_of(I8, width), None))
 
     def _intrinsic(self, name: str, result: ir.Type, arguments: list[ir.Value], width: int) -> ir.Value:
-        """Call an intrinsic function of LLVM on float64, given its name after `llvm.` and before the type."""
+        """Call an intrinsic function of LLVM on float64.
+
+        Args:
+            name: Its name after `llvm.` and before the type.
+            result: The type it returns.
+            arguments: Its arguments, metadata among them.
+            width: `WIDTH` or 1.
+
+        Returns:
+            Its result.
+        """
         full = f"llvm.{name}.{f'v{width}' if width > 1 else ''}f64"
         kinds = [argument.type for argument in arguments]
         function = self.module.globals.get(full) or ir.Function(self.module, ir.FunctionType(result, kinds), full)
@@ -499,7 +618,17 @@ class _Writer:
         return self._intrinsic(f"experimental.constrained.{name}", result, [*operands, *notes, self.strict], width)
 
     def _compare(self, how: str, a: ir.Value, b: ir.Value, width: int) -> ir.Value:
-        """Compare two values without raising anything for a quiet NaN."""
+        """Compare two values without raising anything for a quiet NaN.
+
+        Args:
+            how: LLVM's name of the comparison.
+            a: The first value.
+            b: The second.
+            width: `WIDTH` or 1.
+
+        Returns:
+            A bit for each element.
+        """
         return self._constrained("fcmp", _of(I1, width), [a, b], width, ir.MetaDataString(self.module, how))
 
     def _operation(self, op: str, operands: list[ir.Value], width: int) -> ir.Value:
@@ -563,5 +692,13 @@ def _mark(value: ir.Value, attribute: str) -> ir.Value:
 
 
 def _of(kind: ir.Type, width: int) -> ir.Type:
-    """Return the type of `width` elements of a type."""
+    """Return the type of one element or a vector.
+
+    Args:
+        kind: The type of an element.
+        width: How many elements.
+
+    Returns:
+        `kind` itself for one element.
+    """
     return ir.VectorType(kind, width) if width > 1 else kind

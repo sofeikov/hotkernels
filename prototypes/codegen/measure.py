@@ -40,7 +40,7 @@ WARM_UP = 3
 # First runs that are timed, each with an empty cache of loops.
 FIRST_RUNS = 5
 # The programs with a region that takes more than one pass without a generated loop.
-PROGRAMS = ("veros_eos", "veros_tke", "hdiff", "veros_isoneutral")
+PROGRAMS = ("veros_eos", "veros_tke", "hdiff", "veros_isoneutral", "black_scholes", "attention")
 TEMPLATES = Path(__file__).parent / "templates"
 NANOSECONDS = 1e6  # in a millisecond
 
@@ -57,8 +57,9 @@ class Row:
     ms: dict[str, float]
     # Milliseconds of the quickest first run with generated loops.
     first: float
-    # Generated loops that ran in one run, and operations computed in them.
+    # Generated loops that ran in one run.
     ran: int
+    # Operations computed in them.
     nodes: int
 
     @property
@@ -69,7 +70,14 @@ class Row:
 
 
 def _flat(result: Any) -> list[np.ndarray]:
-    """Compute every array of a program's results, in any nesting of tuples and lists."""
+    """Compute every array of a program's results.
+
+    Args:
+        result: Arrays, lazy or not, in any nesting of tuples and lists.
+
+    Returns:
+        The arrays, one after another.
+    """
     if isinstance(result, (tuple, list)):
         return [array for part in result for array in _flat(part)]
     return [np.asarray(result)]
@@ -96,7 +104,11 @@ class _kernels:
     """A block in which fusion is on and nothing is generated."""
 
     def __init__(self, threads: int) -> None:
-        """Note how many threads may compute."""
+        """Note how the block is to compute.
+
+        Args:
+            threads: How many threads may.
+        """
         self.threads = threads
 
     def __enter__(self) -> None:
@@ -105,12 +117,26 @@ class _kernels:
             raise RuntimeError("fusion is not available")
 
     def __exit__(self, *error: object) -> None:
-        """Turn it off, and keep freed arrays for the next block."""
+        """Turn it off, and keep freed arrays for the next block.
+
+        Args:
+            error: The exception that ends the block, if one does: not used.
+        """
         fuse.disable(keep_pool=True)
 
 
 def _time(program: corpus.Program, inputs: tuple, way: str, threads: int) -> float:
-    """Run a program once, and return the milliseconds until all its results are computed."""
+    """Run a program once.
+
+    Args:
+        program: The program.
+        inputs: Its inputs.
+        way: One of `NUMPY`, `KERNELS`, `LOOPS` and `EVERY`.
+        threads: How many threads may compute.
+
+    Returns:
+        The milliseconds until all its results are computed.
+    """
     with nullcontext() if way == NUMPY else hotkernels.enabled(), _way(way, threads):
         gc.collect()
         started = time.perf_counter_ns()
@@ -119,14 +145,31 @@ def _time(program: corpus.Program, inputs: tuple, way: str, threads: int) -> flo
 
 
 def _same(one: np.ndarray, other: np.ndarray) -> bool:
-    """Say whether two arrays have the same bits, or the same values where they hold Python objects."""
+    """Say whether two arrays have the same bits, or the same values where they hold Python objects.
+
+    Args:
+        one: An array.
+        other: Another.
+
+    Returns:
+        True when they do, and have the same type and shape.
+    """
     if one.dtype != other.dtype or one.shape != other.shape:
         return False
     return one.tolist() == other.tolist() if one.dtype.hasobject else one.tobytes() == other.tobytes()
 
 
 def _check(program: corpus.Program, size: str, threads: int) -> None:
-    """Stop unless every way gives NumPy's bits."""
+    """Stop unless every way gives NumPy's bits.
+
+    Raises:
+        AssertionError: One does not.
+
+    Args:
+        program: The program.
+        size: The size of its inputs.
+        threads: How many threads may compute.
+    """
     wanted = _flat(program.run(np, program.make(size)))
     for way in (KERNELS, LOOPS, EVERY):
         with hotkernels.enabled(), _way(way, threads):
