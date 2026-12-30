@@ -360,14 +360,16 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
             raise RuntimeError(_REENTRANT_ERROR)
         started: int | None = None
         clock_depth = CLOCK.depth
+        guard_depth = graph._signal_guard_depth
         progress = _begin(todo)
         root_numbers = [root.number for root in roots]
         plan: Plan | None = None
         placed: Any = False
         failed_out = False
         quiet: _Quiet | None = None
-        sig_mask: Any = None
+        sig_token = 0
         try:
+            graph.enter_signal_guard()
             started = CLOCK.enter(len(todo))
             placed = place_enter() if PLACE and place_enter is not None else False
             plan = planner(todo) if planner is not None else None
@@ -395,7 +397,7 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
                 take(node)
                 if quiet.found:
                     quiet.issue()
-            sig_mask = graph.defer_signals()
+            sig_token = graph.defer_signals()
         except Exception:
             failed_out = True
             _propagate_failure(todo)
@@ -405,16 +407,15 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
             raise
         finally:
             pending_sig: BaseException | None = None
-            if sig_mask is None:
+            if not sig_token:
                 while True:
                     try:
-                        sig_mask, caught_sig = graph.defer_signals_for_cleanup()
-                        if caught_sig is not None:
-                            pending_sig = caught_sig
+                        sig_token = graph.defer_signals()
                         break
                     except BaseException as exc:
                         pending_sig = exc
             pending_warnings: list[tuple[warnings.WarningMessage, graph.Origin]] = []
+            queued_signals: list[tuple[int, Any]] = []
             try:
                 try:
                     if quiet is not None:
@@ -438,9 +439,13 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
                                 elif CLOCK.depth > clock_depth:
                                     CLOCK.depth = clock_depth
             finally:
-                graph.restore_signals(sig_mask)
+                graph.restore_signals(sig_token, suppressing_error=True)
+                if graph._signal_guard_depth > guard_depth:
+                    queued_signals = graph.leave_signal_guard(suppressing_error=True, collect=True)
             if pending_warnings:
                 _reissue_all(pending_warnings, suppressing_error=failed_out or pending_sig is not None)
+            if queued_signals and not failed_out and pending_sig is None:
+                graph._replay_signal_pairs(queued_signals, sys._getframe(0))
             if pending_sig is not None and not failed_out:
                 raise pending_sig
         for root in roots:
@@ -486,6 +491,7 @@ def compute_pending(trigger: Trigger) -> None:
                 return
         started: int | None = None
         clock_depth = CLOCK.depth
+        guard_depth = graph._signal_guard_depth
         progress = _begin(todo)
         node = None
         plan: Plan | None = None
@@ -493,8 +499,9 @@ def compute_pending(trigger: Trigger) -> None:
         placed: Any = False
         failed_out = False
         quiet: _Quiet | None = None
-        sig_mask: Any = None
+        sig_token = 0
         try:
+            graph.enter_signal_guard()
             started = CLOCK.enter(len(todo))
             placed = place_enter() if PLACE and place_enter is not None else False
             plan = planner(todo) if planner is not None else None
@@ -528,7 +535,7 @@ def compute_pending(trigger: Trigger) -> None:
             for node in pending_skipped:
                 if node.pending:
                     _compute_one(node, quiet)
-            sig_mask = graph.defer_signals()
+            sig_token = graph.defer_signals()
         except Exception:
             failed_out = True
             _propagate_failure(todo)
@@ -538,16 +545,15 @@ def compute_pending(trigger: Trigger) -> None:
             raise
         finally:
             pending_sig: BaseException | None = None
-            if sig_mask is None:
+            if not sig_token:
                 while True:
                     try:
-                        sig_mask, caught_sig = graph.defer_signals_for_cleanup()
-                        if caught_sig is not None:
-                            pending_sig = caught_sig
+                        sig_token = graph.defer_signals()
                         break
                     except BaseException as exc:
                         pending_sig = exc
             pending_warnings: list[tuple[warnings.WarningMessage, graph.Origin]] = []
+            queued_signals: list[tuple[int, Any]] = []
             try:
                 try:
                     if quiet is not None:
@@ -571,9 +577,13 @@ def compute_pending(trigger: Trigger) -> None:
                                 elif CLOCK.depth > clock_depth:
                                     CLOCK.depth = clock_depth
             finally:
-                graph.restore_signals(sig_mask)
+                graph.restore_signals(sig_token, suppressing_error=True)
+                if graph._signal_guard_depth > guard_depth:
+                    queued_signals = graph.leave_signal_guard(suppressing_error=True, collect=True)
             if pending_warnings:
                 _reissue_all(pending_warnings, suppressing_error=failed_out or pending_sig is not None)
+            if queued_signals and not failed_out and pending_sig is None:
+                graph._replay_signal_pairs(queued_signals, sys._getframe(0))
             if pending_sig is not None and not failed_out:
                 raise pending_sig
 
@@ -1224,7 +1234,8 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
             assign_index = getattr(perform, "index", None)
             into_fn = getattr(perform, "function", None)
             builtin_inplace = _IN_PLACE_BUILTINS.get(node.name) if len(extra) == 1 else None
-            sig_mask = graph.defer_signals()
+            sig_token = graph.defer_signals()
+            failed_op = False
             try:
                 if assign_index is not None and len(extra) == 1:
                     view[assign_index] = extra[0]
@@ -1243,21 +1254,24 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
                 node.kwargs = {}
                 moved.value = None
             except Exception as error:
+                failed_op = True
                 error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
                 _fail(node, error)
                 raise
             except BaseException as error:
+                failed_op = True
                 if node.operation is not None:
                     moved.value = None
                     _fail(node, error)
                 raise
             finally:
-                graph.restore_signals(sig_mask)
+                graph.restore_signals(sig_token, suppressing_error=failed_op)
             graph._pending.discard(weakref.ref(node))
             if quiet.caught:
                 quiet.note(origin)
             return
-        sig_mask = graph.defer_signals() if moved is not None else None
+        sig_token = graph.defer_signals() if moved is not None else 0
+        failed_op = False
         try:
             value = operation(*values, **node.kwargs, **out)
             if moved is not None:
@@ -1270,16 +1284,18 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
                 node.kwargs = {}
                 moved.value = None
         except Exception as error:
+            failed_op = True
             error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
             _fail(node, error)
             raise
         except BaseException as error:
+            failed_op = True
             if moved is not None and node.operation is not None:
                 moved.value = None
                 _fail(node, error)
             raise
         finally:
-            graph.restore_signals(sig_mask)
+            graph.restore_signals(sig_token, suppressing_error=failed_op)
         if moved is not None:
             if not graph.is_known(node.shape):
                 node.shape = np.shape(value)

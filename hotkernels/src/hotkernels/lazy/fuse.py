@@ -2989,13 +2989,13 @@ class _Group:
         like = _out_of_order(operands, shape)
         used_lent = lent is not None
         out = lent.value if used_lent else (np.empty_like(like) if like is not None else np.empty(shape, dtype=self.dtype))
-        sig_mask = graph.defer_signals() if used_lent and node is not None else None
+        sig_token = graph.defer_signals() if used_lent and node is not None else 0
         try:
             if self.compiled is not None:
                 raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
             else:
                 raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
-            if (used_lent and node is not None and type(raised) is int
+            if (used_lent and node is not None and raised.__class__ is int
                     and raised != _fused.DECLINED and not (raised & self.watched)):
                 # Commit before restoring signals so a deferred KeyboardInterrupt
                 # cannot leave `node` pending after `lent.value` was overwritten in place.
@@ -3006,7 +3006,7 @@ class _Group:
                 node.kwargs = {}
                 lent.value = None
         finally:
-            graph.restore_signals(sig_mask)
+            graph.restore_signals(sig_token)
         if raised == _fused.DECLINED and like is not None and 1 in shape:
             used_lent = False
             out = None
@@ -3147,7 +3147,7 @@ class _Group:
             value = None
             made, out, _ = self._into_new(operands, self.target.of(memory).shape)
         if made is None:
-            sig_mask = graph.defer_signals() if how == Overwrite.INTO_ARRAY else None
+            sig_token = graph.defer_signals() if how == Overwrite.INTO_ARRAY else 0
             try:
                 if self.compiled is not None:
                     raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS,
@@ -3155,7 +3155,7 @@ class _Group:
                 else:
                     raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS,
                                             guard if how == Overwrite.INTO_ARRAY else 0)
-                if (how == Overwrite.INTO_ARRAY and type(raised) is int
+                if (how == Overwrite.INTO_ARRAY and raised.__class__ is int
                         and raised != _fused.DECLINED and not (raised & self.watched)):
                     # Commit before restoring signals so a deferred KeyboardInterrupt
                     # cannot leave `node` pending after `memory` was overwritten.
@@ -3166,7 +3166,7 @@ class _Group:
                     node.kwargs = {}
                     old.value = None
             finally:
-                graph.restore_signals(sig_mask)
+                graph.restore_signals(sig_token)
             if raised == _fused.DECLINED and how == Overwrite.INTO_ARRAY and _partially_overlaps(operands, out):
                 # Partial overlap (e.g. `u[1:-1] += 2.0 * u[:-2]` or `x += x.T`): cannot write directly into `out`,
                 # so fall back to computing into a temporary and assigning from there.
@@ -3210,7 +3210,7 @@ class _Group:
                 self.detail = DETAIL_COPIED
                 if part.size != value.size:
                     evaluate.WRITES["copied"] += 1
-            sig_mask = graph.defer_signals() if how == Overwrite.THROUGH else None
+            sig_token = graph.defer_signals() if how == Overwrite.THROUGH else 0
             try:
                 assign_rows(part, out)
                 if how == Overwrite.THROUGH:
@@ -3222,7 +3222,7 @@ class _Group:
                     node.kwargs = {}
                     old.value = None
             finally:
-                graph.restore_signals(sig_mask)
+                graph.restore_signals(sig_token)
         if kept and value is memory:
             # The old node's memory is this node's now.
             if old.value is not None:
