@@ -51,6 +51,21 @@
 // try_reduceat_loop; issue 471).
 #include "binding.h"
 
+#ifndef HK_FTZ_ENABLED_DEFINED
+#define HK_FTZ_ENABLED_DEFINED
+static inline bool hk_ftz_enabled(void) {
+#if defined(__x86_64__)
+    return __builtin_expect((_mm_getcsr() & 0x8040u) != 0, 0);
+#elif defined(__aarch64__)
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return __builtin_expect((fpcr & (1ULL << 24)) != 0, 0);
+#else
+    return false;
+#endif
+}
+#endif
+
 #if defined(__aarch64__) || defined(__x86_64__)
 #include "remainder_f64.h"
 #endif
@@ -140,7 +155,7 @@ static hk_loop loops[LOOP_COUNT];
         const npy_intp n = dimensions[0];                                                     \
         const npy_intp size = (npy_intp)sizeof(c_type);                                       \
         if (n > 0 && steps[CLIP_X] == size && steps[CLIP_OUT] == size &&                      \
-            steps[CLIP_LO] == 0 && steps[CLIP_HI] == 0) {                                     \
+            steps[CLIP_LO] == 0 && steps[CLIP_HI] == 0 && !hk_ftz_enabled()) {                \
             c_type lo, hi;                                                                    \
             memcpy(&lo, args[CLIP_LO], sizeof lo);                                            \
             memcpy(&hi, args[CLIP_HI], sizeof hi);                                            \
@@ -715,7 +730,8 @@ HK_COMPARE_LOOP(not_equal, vector_equal, one_not_equal, true, LOOP_NOT_EQUAL_F64
 static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
     const npy_intp n = dimensions[0];
     const npy_intp size = (npy_intp)sizeof(double);
-    if (n > 0 && steps[BINARY_IN1] == size && steps[BINARY_OUT] == size && steps[BINARY_IN2] == 0) {
+    if (n > 0 && steps[BINARY_IN1] == size && steps[BINARY_OUT] == size && steps[BINARY_IN2] == 0 &&
+        !hk_ftz_enabled()) {
         const size_t bytes = (size_t)n * sizeof(double);
         double c;
         uint64_t c_bits;
