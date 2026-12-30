@@ -357,8 +357,7 @@ def test_bug3_errstate_call_gathered_outside_block(fused_env: tuple[Any, str]) -
             r_b = lnp.asarray(numpy.ones(LARGE_SIZE)) / lnp.asarray(numpy.zeros(LARGE_SIZE))
 
         assert r_a._node.pending and r_b._node.pending
-        got_small = r_small.gather()
-        got_a, got_b = hotkernels.lazy.gather(r_a, r_b)
+        got_small, got_a, got_b = hotkernels.lazy.gather(r_small, r_a, r_b)
 
         assert numpy.all(numpy.isposinf(got_small))
         assert numpy.all(numpy.isposinf(got_a))
@@ -369,6 +368,22 @@ def test_bug3_errstate_call_gathered_outside_block(fused_env: tuple[Any, str]) -
         assert numpy.geterrcall() is outer_sentinel
     finally:
         numpy.seterrcall(prev_call)
+
+
+def test_bug3_errstate_call_small_deferred_plain(plain_env: tuple[Any, str]) -> None:
+    """Exact 4-element Bug 3 repro stays deferred in plain mode and invokes `call` on `.gather()`.
+
+    Args:
+        plain_env: Plain lazy namespace and core mode.
+    """
+    lnp, _ = plain_env
+    seen: list[str] = []
+    with lnp.errstate(divide="call", call=lambda kind, flag: seen.append(kind)):
+        r = lnp.asarray(numpy.ones(4)) / lnp.asarray(numpy.zeros(4))
+    assert r._node.pending
+    got = r.gather()
+    assert numpy.all(numpy.isposinf(got))
+    assert seen == ["divide by zero"]
 
 
 def test_bug3_errstate_log_gathered_outside_block(plain_env: tuple[Any, str]) -> None:
