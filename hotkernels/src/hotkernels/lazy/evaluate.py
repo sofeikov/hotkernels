@@ -1241,28 +1241,27 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
     if not node.pending:
         return
     node_number = node.number
-    has_call = getattr(node.errstate, "has_call", False)
-    has_compressed = (node.rep != 0 or any(type(arg) is Node and arg.rep != 0 for arg in node.args)
-                      or node.name == "getitem" or node.operation is np.repeat)
     try:
         graph._in_progress.add(node_number)
-        _compute_one_body(node, quiet, has_call, has_compressed)
+        _compute_one_body(node, quiet)
     finally:
         graph._in_progress.discard(node_number)
 
 
-def _compute_one_body(node: Node, quiet: _Quiet, has_call: bool, has_compressed: bool) -> None:
+def _compute_one_body(node: Node, quiet: _Quiet) -> None:
     """Execute one pending node's operation while `node.number` is in `graph._in_progress`.
 
     Kept as a helper outside `_compute_one`'s `try: ... finally:` so its operand
-    loops cannot produce uncovered `JUMP_BACKWARD` instructions on CPython 3.13/3.14.
+    loops and generator expressions cannot produce uncovered `JUMP_BACKWARD`
+    instructions on CPython 3.13/3.14.
 
     Args:
         node: A pending node.
         quiet: What the computation's calls run under.
-        has_call: Whether `node.errstate` uses `'call'` mode.
-        has_compressed: Whether `node` or an operand uses a compressed representation.
     """
+    has_call = getattr(node.errstate, "has_call", False)
+    has_compressed = (node.rep != 0 or any(type(arg) is Node and arg.rep != 0 for arg in node.args)
+                      or node.name == "getitem" or node.operation is np.repeat)
     if has_compressed and compressed_eval is not None:
         if node.errstate is not quiet.active:
             quiet.under(node.errstate)
