@@ -47,6 +47,9 @@ apps = [
     "scipy>=1.17.1",
     "trimesh>=5.2.1",
 ]
+# The compiler `prototypes/codegen` writes its loops with. Its tests are skipped without it.
+# See docs/codegen-design.md.
+codegen = ["llvmlite>=0.50"]
 # The libraries whose NumPy code `prototypes/lazy/programs/codebases.py` runs with the lazy stand-in, beside those
 # of `apps`. prysm 0.21 imports `pkg_resources`, which setuptools dropped in 81.
 # See docs/lazy-codebases-findings.md.
