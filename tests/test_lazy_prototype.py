@@ -293,8 +293,8 @@ def test_a_loop_over_an_array_that_has_its_values_makes_no_graph_per_element():
     assert [(each.trigger, each.call) for each in recording.graphs] == [(graph.NEEDED, "The shape of what a mask selects")]
     assert graph.COUNTS.deferred == 2 and graph.COUNTS.at_once == {}
     assert graph.COUNTS.needed == {"The shape of what a mask selects": 1}
-    assert len(elements) == len(expected) and all(type(element) is LazyArray and not element._node.pending for element in elements)
-    assert all(same(plain, element.gather()) for plain, element in zip(expected, elements))
+    assert len(elements) == len(expected) and all(isinstance(element, numpy.generic) for element in elements)
+    assert all(same(plain, element) for plain, element in zip(expected, elements))
     assert picked == [names[position] for position in expected]
     assert keepers == [names[position] for position in expected if keeper[position]]
     assert read == [int(figures[position, turn % FIGURES]) for turn, position in enumerate(expected)]
