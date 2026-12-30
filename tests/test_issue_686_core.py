@@ -530,6 +530,7 @@ def test_bug9_core_set_item_and_set_through_reject_unsafe_values(
         return orig_through_fits(target, parts, value)
 
     monkeypatch.setattr(array, "_assignment_fits", spy_through_fits)
+    array._assignable.clear()
     idx = lnp.asarray(numpy.array([0, 1], dtype=numpy.intp)) + 0
     u8_warm = lnp.zeros(BUG9_SIZE, dtype=numpy.uint8)
     u8_warm[idx] = 10  # Warms `_assignable` via Python.
