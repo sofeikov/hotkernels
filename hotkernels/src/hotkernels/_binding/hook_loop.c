@@ -51,21 +51,6 @@
 // try_reduceat_loop; issue 471).
 #include "binding.h"
 
-#ifndef HK_FTZ_ENABLED_DEFINED
-#define HK_FTZ_ENABLED_DEFINED
-static inline bool hk_ftz_enabled(void) {
-#if defined(__x86_64__)
-    return __builtin_expect((_mm_getcsr() & 0x8040u) != 0, 0);
-#elif defined(__aarch64__)
-    uint64_t fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return __builtin_expect((fpcr & (1ULL << 24)) != 0, 0);
-#else
-    return false;
-#endif
-}
-#endif
-
 #if defined(__aarch64__) || defined(__x86_64__)
 #include "remainder_f64.h"
 #endif
