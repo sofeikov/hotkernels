@@ -85,6 +85,12 @@ PLACE: bool = sys.platform == "linux"
 # The C core's result-placement enter/leave pair, or None: `array.use_core` sets them.
 place_enter: Callable[[], Any] | None = None
 place_leave: Callable[[Any], None] | None = None
+# Optional async-dispatch safety hooks registered by `fuse.set_async_dispatch(True)`;
+# None when async dispatch is disabled so the synchronous path pays zero overhead.
+before_write: Callable[[], None] | None = None
+before_expose: Callable[[Any], None] | None = None
+before_view_compute: Callable[[list[Node]], None] | None = None
+has_async_reader: Callable[[np.ndarray], bool] | None = None
 
 
 @dataclass
@@ -520,6 +526,8 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
                 quiet.__enter__()
             finally:
                 graph.restore_signals(setup_token)
+            if before_view_compute is not None:
+                before_view_compute(todo)
             plan = planner(todo) if planner is not None else None
             if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
                 plan.snapshot(todo)
@@ -637,6 +645,8 @@ def compute_pending(trigger: Trigger) -> None:
                 quiet.__enter__()
             finally:
                 graph.restore_signals(setup_token)
+            if before_view_compute is not None:
+                before_view_compute(todo)
             plan = planner(todo) if planner is not None else None
             if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
                 plan.snapshot(todo)
@@ -1225,6 +1235,8 @@ def reusable(write: Node, held: int = 0, apart: int = 0) -> bool:
         return False
     memory = old.value
     if type(memory) is not np.ndarray or memory.base is not None or not memory.flags.writeable:
+        return False
+    if has_async_reader is not None and has_async_reader(memory):
         return False
     del old
     nodes, arrays = _old_contents(write)

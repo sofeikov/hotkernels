@@ -46,6 +46,7 @@ import math
 import operator
 import os
 import sys
+import threading
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -53,6 +54,7 @@ from typing import Any, Iterable, Iterator
 
 import numpy as np
 
+from .. import environment
 from .._threads import (
     AUTO_MAX_THREADS,
     DEFAULT_THREADS,
@@ -2023,6 +2025,11 @@ _RECIPES: dict[tuple, tuple] = {}
 RECIPE_LIMIT = 4096
 # Cached `_fused.compile_program` capsules keyed by `(steps, arrays, numbers_given)`.
 _COMPILED_PROGRAMS: dict[tuple, Any] = {}
+# Sentinel distinguishing cache misses from cached `None` entries.
+_MISSING = object()
+# Leaf lock protecting planner recipe/program/errstate caches shared between `_on_deferred` and `evaluate`.
+# Strict lock order: `graph.LOCK` -> `graph._WARN_HOOK_LOCK` -> `_ASYNC_LOCK` -> `_CACHE_LOCK`.
+_CACHE_LOCK = threading.Lock()
 
 
 def compile_steps(steps: tuple, arrays: int, numbers_given: int) -> Any:
@@ -2041,10 +2048,13 @@ def compile_steps(steps: tuple, arrays: int, numbers_given: int) -> Any:
     key = (steps, arrays, numbers_given)
     compiled = _COMPILED_PROGRAMS.get(key)
     if compiled is None:
-        if len(_COMPILED_PROGRAMS) >= RECIPE_LIMIT:
-            _COMPILED_PROGRAMS.clear()
-        compiled = _fused.compile_program(steps, arrays, numbers_given)
-        _COMPILED_PROGRAMS[key] = compiled
+        with _CACHE_LOCK:
+            compiled = _COMPILED_PROGRAMS.get(key)
+            if compiled is None:
+                if len(_COMPILED_PROGRAMS) >= RECIPE_LIMIT:
+                    _COMPILED_PROGRAMS.clear()
+                compiled = _fused.compile_program(steps, arrays, numbers_given)
+                _COMPILED_PROGRAMS[key] = compiled
     return compiled
 # The place of something a program reads that is none of its expression's operands.
 UNPLACED = -1
@@ -2206,20 +2216,52 @@ class AsyncStats:
         self.__init__()
 
 
+# Lock guarding all process-wide async dispatch bookkeeping (`_async_inflight`, `_async_depth`,
+# `_guarded_inputs`, `_async_read_bases`, `ASYNC_STATS`, and `_AsyncJob` teardown fields).
+# Never held across blocking `_fused.async_wait` / `_fused.async_drain` calls or across `graph.LOCK`.
+_ASYNC_LOCK = threading.RLock()
 # Process-wide counters for async background dispatch.
 ASYNC_STATS = AsyncStats()
 # Whether opt-in async background dispatch of closed fused groups is active.
 _async_enabled: bool = DEFAULT_ASYNC_DISPATCH
 # Minimum element count required to dispatch a closed group asynchronously.
 _async_min_elements: int = DEFAULT_ASYNC_MIN_ELEMENTS
-# Re-entrancy guard preventing `_on_deferred` from firing recursively.
-_async_in_hook: bool = False
+# Per-thread re-entrancy guard preventing `_on_deferred` from firing recursively on one thread.
+_async_local = threading.local()
 # Live in-flight async jobs keyed by root node number. Holds no strong reference to any `Node`.
 _async_inflight: dict[int, "_AsyncJob"] = {}
 # Approximate elementwise chain depth keyed by node number for detecting `MOST_DEPTH` cuts.
 _async_depth: dict[int, int] = {}
-# Write-guarded plain ndarray inputs currently read by in-flight async jobs: id(arr) -> [arr, count].
+# Write-guarded exposed plain ndarray inputs currently read by in-flight async jobs: id(arr) -> [arr, count].
 _guarded_inputs: dict[int, list[Any]] = {}
+# All array buffers (exposed and unexposed) currently read by in-flight async jobs: id(arr) -> [arr, count].
+_async_read_bases: dict[int, list[Any]] = {}
+
+
+def _fuse_before_fork() -> None:
+    """Acquire fuse locks in strict order after `graph.LOCK` before `os.fork()`."""
+    _ASYNC_LOCK.acquire()
+    _CACHE_LOCK.acquire()
+
+
+def _fuse_after_fork_parent() -> None:
+    """Release fuse locks in reverse order in the parent after `os.fork()`."""
+    _CACHE_LOCK.release()
+    _ASYNC_LOCK.release()
+
+
+def _fuse_after_fork_child() -> None:
+    """Replace inherited fuse locks and thread-local re-entrancy state in a forked child."""
+    global _ASYNC_LOCK, _CACHE_LOCK, _async_local
+    _CACHE_LOCK = threading.Lock()
+    _ASYNC_LOCK = threading.RLock()
+    _async_local = threading.local()
+
+
+graph._before_fork_hooks.append(_fuse_before_fork)
+graph._after_fork_parent_hooks.append(_fuse_after_fork_parent)
+graph._after_fork_hooks.append(_fuse_after_fork_child)
+
 # The lines of the program whose kernel call raised a floating-point exception that NumPy reports. Such a call's
 # result is dropped and NumPy's calls are made, so the expression is computed twice; a line that did it once is
 # left to NumPy from then on, which is what a loop over data with an infinity or a division by zero needs. A
@@ -2236,10 +2278,11 @@ def _leave_to_numpy(origin: graph.Origin | None) -> None:
     Args:
         origin: The line that wrote the node a group was to give the value of; None for a node without one.
     """
-    if len(_flagged) >= FLAGGED_LIMIT:
-        _flagged.clear()
-    if origin is not None:
-        _flagged.add(origin)
+    with _CACHE_LOCK:
+        if len(_flagged) >= FLAGGED_LIMIT:
+            _flagged.clear()
+        if origin is not None:
+            _flagged.add(origin)
 
 
 class _StoreCall:
@@ -3233,9 +3276,10 @@ class _Group:
         elif kept and how == Overwrite.COPIED and not self.detail:
             self.detail = DETAIL_COPIED
         if kept and how == Overwrite.COPIED and origin is not None:
-            if len(_kept) >= FLAGGED_LIMIT:
-                _kept.clear()
-            _kept.add(origin)
+            with _CACHE_LOCK:
+                if len(_kept) >= FLAGGED_LIMIT:
+                    _kept.clear()
+                _kept.add(origin)
         return raised, value
 
     def run(self, node: Node, quiet: Any = None) -> bool:
@@ -3571,7 +3615,8 @@ def _errstate_flags(errstate: dict | None) -> tuple[int, int]:
             if action != WARNED:
                 hard |= bit
     if getattr(errstate, "call", None) is None:
-        _watched[id(errstate)] = (errstate, bits, hard)
+        with _CACHE_LOCK:
+            _watched[id(errstate)] = (errstate, bits, hard)
     return bits, hard
 
 
@@ -6029,13 +6074,18 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
     async_groups: dict[int, _AsyncGroup] = {}
     async_inner: set[int] = set()
     effective_skip = set(skip) if skip else None
-    if _async_inflight and not dry_run:
-        taking = {node.number for node in todo}
-        active_roots = [
-            node for node in todo
-            if node.number in _async_inflight and (effective_skip is None or node.number not in effective_skip)
-        ]
-        if active_roots:
+    if not dry_run:
+        active_pairs: list[tuple[Node, _AsyncJob]] = []
+        with _ASYNC_LOCK:
+            if _async_inflight:
+                for node in todo:
+                    if effective_skip is not None and node.number in effective_skip:
+                        continue
+                    job = _async_inflight.get(node.number)
+                    if job is not None and not job.released:
+                        active_pairs.append((node, job))
+        if active_pairs:
+            taking = {node.number for node in todo}
             unread: dict[int, int] = {}
             uses = count_uses(todo, unread)
             held = held_among(todo, uses, unread)
@@ -6047,10 +6097,7 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
                     if type(arg) is Node and arg.number in taking:
                         readers.setdefault(arg.number, set()).add(cnum)
             nodes_by_num = {node.number: node for node in todo}
-            for root in active_roots:
-                job = _async_inflight.get(root.number)
-                if job is None:
-                    continue
+            for root, job in active_pairs:
                 if effective_skip is None:
                     effective_skip = set()
                 # Only absorb inner nodes that no external holder and no node outside the absorbed set reads.
@@ -6102,10 +6149,16 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
 def ensure_library() -> bool:
     """Load `hotkernels._fused` and its precomputed pattern tables without enabling lazy mode.
 
+    Refuses to load or use `_fused` when `environment.unsupported_reason()` reports an
+    unsupported platform, Python build, NumPy version, or processor (such as x86-64
+    without x86-64-v3 / AVX2).
+
     Returns:
-        True when `_fused` and its kernel tables are loaded, False otherwise.
+        True when `_fused` and its kernel tables are loaded and supported here, False otherwise.
     """
     global _fused, _WAITS, _WAITS_INEXACT
+    if environment.unsupported_reason() is not None:
+        return False
     if _fused is not None:
         return True
     try:
@@ -6713,9 +6766,10 @@ def _remember(key: tuple, expression: Expression, steps: tuple, arrays: int, nam
     places = tuple(place_of.get(id(source), UNPLACED) for source in sources)
     if UNPLACED in places:
         return
-    if len(_RECIPES) >= RECIPE_LIMIT:
-        _RECIPES.clear()
-    _RECIPES[key] = (steps, arrays, names, places, shared, can_raise, non_temporal)
+    with _CACHE_LOCK:
+        if len(_RECIPES) >= RECIPE_LIMIT:
+            _RECIPES.clear()
+        _RECIPES[key] = (steps, arrays, names, places, shared, can_raise, non_temporal)
 
 
 def _places_by_identity(operands: list) -> tuple[dict[int, int], tuple[tuple[int, int], ...]]:
@@ -7016,12 +7070,14 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
     layout = tuple(place_of.get(id(source), UNPLACED) for source in group.sources)
     key = (use_inexact, expression.root.dtype, expression.result,
            expression.signature if expression.signature is not None else _signature(top), values, layout)
-    if key in _seconds:
-        group.otherwise = _seconds[key]
+    cached = _seconds.get(key, _MISSING)
+    if cached is not _MISSING:
+        group.otherwise = cached
         return
-    if len(_seconds) >= SECONDS_LIMIT:
-        _seconds.clear()
-    _seconds[key] = None
+    with _CACHE_LOCK:
+        if len(_seconds) >= SECONDS_LIMIT:
+            _seconds.clear()
+        _seconds[key] = None
     other = _row_values_as_arrays(expression)
     if other is None:
         return
@@ -7046,7 +7102,10 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
         if place is None:
             return  # Something the first program does not read: there is no saying where it is.
         places.append(place)
-    group.otherwise = _seconds[key] = (program.finished(), len(program.arrays), tuple(program.names), tuple(places))
+    result = (program.finished(), len(program.arrays), tuple(program.names), tuple(places))
+    with _CACHE_LOCK:
+        _seconds[key] = result
+    group.otherwise = result
 
 
 def _plan_as_read(expression: Expression, planned: Plan, several: bool = False, dry_run: bool = False,
@@ -7211,9 +7270,13 @@ def _store_directly(expression: Expression, dry_run: bool = False) -> str | None
     return f"store_{call[0].__name__}"
 
 
-# Whether `enable()` was what installed the package's single-operation kernels, so that `disable()` takes them
-# out again and leaves an installation the program made itself alone.
-_installed_here = False
+# Package installation ownership tracked against `hotkernels._runtime.install_generation`:
+# - `_package_owner_gen`: generation at which `enable()` configured the package, or None.
+# - `_package_installed_here`: True when `enable()` installed the package itself (so `disable()` uninstalls).
+# - `_package_prev_config`: prior user `_Config` saved when `enable()` updated a user-owned installation.
+_package_owner_gen: int | None = None
+_package_installed_here = False
+_package_prev_config: Any = None
 # Saved `graph.MEMORY_WATERMARK` when `enable(memory_watermark=...)` overrides it.
 _saved_watermark: int | None = None
 
@@ -7251,31 +7314,27 @@ def comparisons_selected_by(library: Iterable[str]) -> frozenset:
 
 
 def _install_package(inexact: bool = False, threads: int | None = None) -> None:
-    """Have `hotkernels.install()` in effect, unless it is already or the package is not there.
+    """Install or update `hotkernels` settings on behalf of `fuse.enable()`.
 
-    The layer makes the calls the eager program makes, so the package's
-    kernels serve them as they serve the eager program's
-    (docs/lazy-design.md, "With `hotkernels.install()`"), and a program
-    gains from both: the kernels of this module for its expressions, the
-    package's for the single calls between them.
+    When `hotkernels` is not installed, installs it and marks ownership so
+    `fuse.disable()` uninstalls it unless the program calls `hotkernels.install()`
+    or `hotkernels.uninstall()` directly in the meantime. When `hotkernels` is
+    already installed (either by an earlier `fuse.enable()` or by user code),
+    applies the requested `inexact` and `threads` settings so eager and lazy
+    calls stay consistent while preserving user ownership and prior settings.
 
     Args:
-        inexact: Forwarded to `hotkernels.install(inexact=inexact)` so callers
-            can opt in to the package's inexact float64 math kernels while
-            keeping lazy/fused results bit-identical to eager runs under the
-            same installation.
-        threads: Forwarded to `hotkernels.install(threads=threads)` so eager
-            calls share the resolved worker count configured for fusion.
+        inexact: Desired `inexact` mode for eager hooks.
+        threads: Explicit `threads` passed to `fuse.enable()`, or None.
     """
-    global _installed_here
+    global _package_owner_gen, _package_installed_here, _package_prev_config
     try:
         import hotkernels
     except ImportError:
         return
-    if hotkernels.report().installed:
-        return
-    hotkernels.install(inexact=inexact, threads=threads)
-    _installed_here = hotkernels.report().installed
+    _package_owner_gen, _package_installed_here, _package_prev_config = hotkernels._fuse_configure_install(
+        inexact, threads, _package_owner_gen, _package_installed_here, _package_prev_config
+    )
 
 
 def _parallel_eligible(shape: tuple[int, ...]) -> bool:
@@ -7347,14 +7406,16 @@ def _shares_base(arr: Any, base: np.ndarray | None) -> bool:
 
 
 def _guard_inputs(arrays: Iterable[Any], exclude: np.ndarray | None = None) -> tuple[np.ndarray, ...]:
-    """Mark unique writable `np.ndarray` inputs and their `.base` chains read-only while an async job reads them.
+    """Mark unique writable exposed `np.ndarray` inputs and their `.base` chains read-only while an async job reads them.
+
+    Caller must hold `_ASYNC_LOCK`.
 
     Args:
-        arrays: Operands supplied to the background worker.
+        arrays: Exposed operands supplied to the background worker.
         exclude: Optional base array being written in place (never marked read-only).
 
     Returns:
-        Tuple of unique `np.ndarray` objects whose guard count was incremented.
+        Tuple of unique `np.ndarray` objects whose write-guard count was incremented.
     """
     if _fused is None or not hasattr(_fused, "async_set_writeable"):
         return ()
@@ -7381,7 +7442,9 @@ def _guard_inputs(arrays: Iterable[Any], exclude: np.ndarray | None = None) -> t
 
 
 def _release_guards(guarded: tuple[np.ndarray, ...]) -> None:
-    """Decrement guard counts for inputs and restore `WRITEABLE` when the last reader finishes.
+    """Decrement write-guard counts for exposed inputs and restore `WRITEABLE` when the last reader finishes.
+
+    Caller must hold `_ASYNC_LOCK`.
 
     Args:
         guarded: Tuple returned by `_guard_inputs`.
@@ -7399,6 +7462,129 @@ def _release_guards(guarded: tuple[np.ndarray, ...]) -> None:
             _fused.async_set_writeable(arr, True)
 
 
+def _track_async_readers(arrays: Iterable[Any], exclude: np.ndarray | None = None) -> tuple[np.ndarray, ...]:
+    """Record unique `np.ndarray` buffers and `.base` chains read by an in-flight async job.
+
+    Tracked for both exposed and unexposed arrays so in-place reuse, eager writes,
+    and array exposure never race with the background worker even when `WRITEABLE`
+    is left intact on unexposed internal buffers. Caller must hold `_ASYNC_LOCK`.
+
+    Args:
+        arrays: All operands supplied to the background worker.
+        exclude: Optional base array being written in place.
+
+    Returns:
+        Tuple of unique `np.ndarray` objects whose reader count was incremented.
+    """
+    seen: set[int] = set()
+    tracked: list[np.ndarray] = []
+    for item in arrays:
+        cur: Any = item
+        while type(cur) is np.ndarray:
+            if exclude is not None and cur is exclude:
+                break
+            key = id(cur)
+            if key not in seen:
+                seen.add(key)
+                entry = _async_read_bases.get(key)
+                if entry is not None:
+                    entry[1] += 1
+                else:
+                    _async_read_bases[key] = [cur, 1]
+                tracked.append(cur)
+            cur = cur.base
+    return tuple(tracked)
+
+
+def _release_async_readers(tracked: tuple[np.ndarray, ...]) -> None:
+    """Decrement reader counts for buffers tracked by `_track_async_readers`.
+
+    Caller must hold `_ASYNC_LOCK`.
+
+    Args:
+        tracked: Tuple returned by `_track_async_readers`.
+    """
+    for arr in tracked:
+        key = id(arr)
+        entry = _async_read_bases.get(key)
+        if entry is None:
+            continue
+        entry[1] -= 1
+        if entry[1] <= 0:
+            del _async_read_bases[key]
+
+
+def _has_async_reader(arr: Any) -> bool:
+    """Return True when `arr` or any array in its `.base` chain is read by an in-flight async job.
+
+    Args:
+        arr: Candidate `np.ndarray` or non-array value.
+
+    Returns:
+        True if an active background job is reading `arr` or its backing buffer.
+    """
+    if type(arr) is not np.ndarray:
+        return False
+    with _ASYNC_LOCK:
+        if not _async_read_bases:
+            return False
+        cur: Any = arr
+        while type(cur) is np.ndarray:
+            if id(cur) in _async_read_bases:
+                return True
+            cur = cur.base
+    return False
+
+
+def _wait_before_write() -> None:
+    """Drain in-flight async jobs before an eager write so guards and readers clear first."""
+    with _ASYNC_LOCK:
+        has_work = bool(_async_inflight or _guarded_inputs or _async_read_bases)
+    if has_work:
+        async_sync()
+
+
+def _wait_before_expose(value: Any) -> None:
+    """Drain in-flight async readers before exposing an array buffer to user code.
+
+    Args:
+        value: Array or scalar value about to be marked exposed.
+    """
+    if _has_async_reader(value):
+        async_sync()
+
+
+def _before_view_compute(todo: list[Node]) -> None:
+    """Drain async readers if `todo` evaluates a `VIEW` node over a write-guarded array.
+
+    Skips `VIEW` nodes that are already absorbed as inner nodes of an in-flight
+    async root present in `todo`, so normal `gather()` on an async job does not
+    sync prematurely.
+
+    Args:
+        todo: Pending nodes about to be computed.
+    """
+    with _ASYNC_LOCK:
+        if not _guarded_inputs:
+            return
+        guarded_ids = set(_guarded_inputs)
+        absorbed: set[int] = set()
+        for node in todo:
+            job = _async_inflight.get(node.number)
+            if job is not None and not job.released:
+                absorbed.update(job.inner_numbers)
+    for node in todo:
+        if node.kind == rules.VIEW and node.number not in absorbed and node.args:
+            base = node.args[0]
+            if type(base) is Node and base.operation is None and base.failure is None:
+                cur: Any = base.value
+                while type(cur) is np.ndarray:
+                    if id(cur) in guarded_ids:
+                        async_sync()
+                        return
+                    cur = cur.base
+
+
 class _AsyncJob:
     """Handle for one closed fused group currently queued or running on the background worker.
 
@@ -7407,15 +7593,15 @@ class _AsyncJob:
     """
 
     __slots__ = ("node_number", "capsule", "result_kind", "out", "commit_base", "target",
-                 "watched", "names", "inner_numbers", "shape", "guarded", "guards_released",
-                 "released", "root_ref", "result_array", "direct_commit", "reaped",
-                 "reaped_committed")
+                 "watched", "names", "inner_numbers", "shape", "guarded", "read_bases",
+                 "guards_released", "released", "root_ref", "result_array", "direct_commit",
+                 "reaped", "reaped_committed")
 
     def __init__(self, node_number: int, capsule: Any, result_kind: str, out: np.ndarray | None,
                  commit_base: np.ndarray | None, target: ViewOf | None, watched: int,
                  names: tuple[str, ...], inner_numbers: frozenset[int], shape: tuple[int, ...],
-                 guarded: tuple[np.ndarray, ...], root_node: Node,
-                 direct_commit: bool = False) -> None:
+                 guarded: tuple[np.ndarray, ...], read_bases: tuple[np.ndarray, ...],
+                 root_node: Node, direct_commit: bool = False) -> None:
         """Record an enqueued background job and attach a weakref cleanup hook to `root_node`.
 
         Args:
@@ -7429,7 +7615,8 @@ class _AsyncJob:
             names: Kernel names executed by this job.
             inner_numbers: Numbers of inner nodes fused inside this job.
             shape: Shape of the expression.
-            guarded: Plain `np.ndarray` inputs whose `WRITEABLE` flag was cleared.
+            guarded: Exposed plain `np.ndarray` inputs whose `WRITEABLE` flag was cleared.
+            read_bases: All `np.ndarray` inputs tracked in `_async_read_bases`.
             root_node: Root `Node` (held weakly only).
             direct_commit: True when the worker writes directly into `commit_view` without a temp copy.
         """
@@ -7444,6 +7631,7 @@ class _AsyncJob:
         self.inner_numbers = inner_numbers
         self.shape = shape
         self.guarded = guarded
+        self.read_bases = read_bases
         self.guards_released = False
         self.released = False
         self.direct_commit = direct_commit
@@ -7455,32 +7643,38 @@ class _AsyncJob:
         self.root_ref = weakref.ref(root_node, self._on_gc)
 
     def release_guards(self) -> None:
-        """Restore `WRITEABLE` on guarded input arrays once, if not already released."""
-        if not self.guards_released:
-            self.guards_released = True
-            guarded, self.guarded = self.guarded, ()
-            _release_guards(guarded)
+        """Restore `WRITEABLE` on guarded inputs and drop reader tracking once."""
+        with _ASYNC_LOCK:
+            if not self.guards_released:
+                self.guards_released = True
+                guarded, self.guarded = self.guarded, ()
+                read_bases, self.read_bases = self.read_bases, ()
+                _release_guards(guarded)
+                _release_async_readers(read_bases)
 
     def _on_gc(self, _ref: weakref.ref) -> None:
         """Wait for an abandoned in-flight job, release its guards, and drop its buffers."""
-        if self.released:
-            return
-        self.released = True
-        _async_inflight.pop(self.node_number, None)
-        _async_depth.pop(self.node_number, None)
-        if _fused is not None and self.capsule is not None and hasattr(_fused, "async_wait"):
+        with _ASYNC_LOCK:
+            if self.released:
+                return
+            self.released = True
+            capsule = self.capsule
+            self.capsule = None
+            _async_inflight.pop(self.node_number, None)
+            _async_depth.pop(self.node_number, None)
+        if _fused is not None and capsule is not None and hasattr(_fused, "async_wait"):
             try:
-                _fused.async_wait(self.capsule)
+                _fused.async_wait(capsule)
             except Exception:
                 pass
-        self.release_guards()
-        self.capsule = None
-        self.out = None
-        self.commit_base = None
-        self.result_array = None
-        self.target = None
-        self.root_ref = None
-        ASYNC_STATS.discarded_abandoned += 1
+        with _ASYNC_LOCK:
+            self.release_guards()
+            self.out = None
+            self.commit_base = None
+            self.result_array = None
+            self.target = None
+            self.root_ref = None
+            ASYNC_STATS.discarded_abandoned += 1
 
 
 class _AsyncGroup:
@@ -7518,30 +7712,37 @@ class _AsyncGroup:
         """
         del quiet
         job = self.job
-        if job.released:
-            return False
-        job.released = True
-        _async_inflight.pop(job.node_number, None)
-        _async_depth.pop(job.node_number, None)
+        with _ASYNC_LOCK:
+            if job.released or job.capsule is None:
+                return False
+            job.released = True
+            capsule = job.capsule
+            job.capsule = None
+            _async_inflight.pop(job.node_number, None)
+            _async_depth.pop(job.node_number, None)
         started = time.perf_counter_ns()
         try:
-            raised, faulted, dep_faulted, declined, committed, reduce_total = _fused.async_wait(job.capsule)
+            raised, faulted, dep_faulted, declined, committed, reduce_total = _fused.async_wait(capsule)
         finally:
-            ASYNC_STATS.waited_ns += time.perf_counter_ns() - started
-            job.release_guards()
-            job.capsule = None
-            job.root_ref = None
+            elapsed = time.perf_counter_ns() - started
+            with _ASYNC_LOCK:
+                ASYNC_STATS.waited_ns += elapsed
+                job.release_guards()
+                job.root_ref = None
         if declined:
-            ASYNC_STATS.declined_layout += 1
+            with _ASYNC_LOCK:
+                ASYNC_STATS.declined_layout += 1
             STATS.declined += 1
             job.out = job.commit_base = job.result_array = job.target = None
             self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
             return False
         if faulted:
             if dep_faulted:
-                ASYNC_STATS.dep_faulted += 1
+                with _ASYNC_LOCK:
+                    ASYNC_STATS.dep_faulted += 1
             else:
-                ASYNC_STATS.discarded_fp += 1
+                with _ASYNC_LOCK:
+                    ASYNC_STATS.discarded_fp += 1
                 if raised & job.watched:
                     STATS.flagged += 1
                     _leave_to_numpy(node.origin)
@@ -7580,7 +7781,8 @@ class _AsyncGroup:
         if node.operation is not None:
             graph.settle(node)
         self.status = STATUS_RAN
-        ASYNC_STATS.completed += 1
+        with _ASYNC_LOCK:
+            ASYNC_STATS.completed += 1
         for name in job.names:
             STATS.calls[name] = STATS.calls.get(name, 0) + 1
         STATS.fused_nodes += len(self.members)
@@ -7591,6 +7793,8 @@ class _AsyncGroup:
 
 def _async_collect_local(root: Node) -> list[Node]:
     """Collect the pending local expression DAG rooted at `root`, stopping at boundaries.
+
+    Caller must hold `_ASYNC_LOCK`.
 
     Args:
         root: Candidate closed-group root node.
@@ -7623,55 +7827,64 @@ def _async_collect_local(root: Node) -> list[Node]:
     return [found[n] for n in sorted(found, reverse=True)]
 
 
-def _async_resolve_source(source: Any, deps: dict[int, Any]) -> tuple[Any, bool]:
-    """Resolve one group source to its array/float value, collecting in-flight dependency capsules.
+def _async_resolve_source(source: Any, deps: dict[int, Any]) -> tuple[Any, bool, bool]:
+    """Resolve one group source to its array/float value, collecting dependency capsules and exposure.
+
+    Caller must hold `_ASYNC_LOCK`.
 
     Args:
         source: Element of `_Group.sources`.
         deps: Map from dependency job node number to its C capsule; updated in place.
 
     Returns:
-        `(resolved_value, ok)`. Returns `(None, False)` if a source is pending and not in-flight.
+        `(resolved_value, ok, is_exposed)`. Returns `(None, False, False)` if a source is pending
+        and not in-flight. `is_exposed` is True when the resolved array originates from an exposed
+        node whose memory may be held outside the lazy layer.
     """
     kind = type(source)
+    exposed = False
     if kind is Node:
         if source.operation is not None:
             dep_job = _async_inflight.get(source.number)
-            if dep_job is not None and dep_job.result_array is not None:
+            if dep_job is not None and not dep_job.released and dep_job.capsule is not None and dep_job.result_array is not None:
                 deps[dep_job.node_number] = dep_job.capsule
-                return dep_job.result_array, True
+                return dep_job.result_array, True, False
             # Plain view node (e.g. `a[:-2, 1:-1]`) over a computed or in-flight base array (pure-Python mode).
             if (source.kind == rules.VIEW and source.operation is operator.getitem
                     and len(source.args) == 2 and not source.kwargs and type(source.args[0]) is Node):
-                base_val, base_ok = _async_resolve_source(source.args[0], deps)
+                base_val, base_ok, base_exposed = _async_resolve_source(source.args[0], deps)
                 if base_ok and type(base_val) is np.ndarray:
                     try:
                         view = operator.getitem(base_val, source.args[1])
                     except Exception:
-                        return None, False
+                        return None, False, False
                     if type(view) is np.ndarray:
-                        return view, True
-            return None, False
+                        return view, True, base_exposed
+            return None, False, False
         if source.failure is not None:
-            return None, False
+            return None, False, False
         val = source.value
+        exposed = bool(source.exposed)
     elif kind is ViewOf:
         old = source.old
         if old.operation is not None:
             dep_job = _async_inflight.get(old.number)
-            if dep_job is None or dep_job.result_array is None:
-                return None, False
+            if dep_job is None or dep_job.released or dep_job.capsule is None or dep_job.result_array is None:
+                return None, False, False
             deps[dep_job.node_number] = dep_job.capsule
             val = source.of(dep_job.result_array)
+            exposed = False
         elif old.failure is not None:
-            return None, False
+            return None, False, False
         else:
             val = source.of(old.value)
+            exposed = bool(old.exposed)
     else:
         val = source
     if type(val) is not np.ndarray or not val.ndim:
         val = float(val)
-    return val, True
+        exposed = False
+    return val, True, exposed
 
 
 def _async_check_commit(root: Node, group: _Group) -> tuple[np.ndarray | None, np.ndarray | None]:
@@ -7682,7 +7895,8 @@ def _async_check_commit(root: Node, group: _Group) -> tuple[np.ndarray | None, n
         group: The planned `_Group`.
 
     Returns:
-        `(commit_view, commit_base)` when exclusive ownership holds, otherwise `(None, None)`.
+        `(commit_view, commit_base)` when exclusive ownership holds and no in-flight async
+        job reads `commit_base`, otherwise `(None, None)`.
     """
     old = root.args[0]
     if type(old) is not Node or old.operation is not None or old.failure is not None or old.exposed or group.target is None:
@@ -7693,6 +7907,8 @@ def _async_check_commit(root: Node, group: _Group) -> tuple[np.ndarray | None, n
     if not evaluate.reusable(root, held, apart):
         return None, None
     base = root.args[0].value
+    if _has_async_reader(base):
+        return None, None
     return group.target.of(base), base
 
 
@@ -7702,26 +7918,27 @@ def _reap_done_async_jobs() -> int:
     Returns:
         Number of newly reaped finished jobs.
     """
-    if _fused is None or not _async_inflight:
-        return 0
-    reap = getattr(_fused, "async_reap_done", None)
-    if reap is None:
-        return 0
-    reaped_count = 0
-    for job in list(_async_inflight.values()):
-        if job.reaped or job.released or job.capsule is None:
-            continue
-        done, committed, faulted, declined = reap(job.capsule)
-        if not done:
-            continue
-        job.reaped = True
-        effective_committed = bool((committed or job.direct_commit) and not faulted and not declined)
-        job.reaped_committed = effective_committed
-        job.release_guards()
-        if faulted or declined or (job.result_kind == Result.STORE and effective_committed):
-            job.out = None
-        reaped_count += 1
-    return reaped_count
+    with _ASYNC_LOCK:
+        if _fused is None or not _async_inflight:
+            return 0
+        reap = getattr(_fused, "async_reap_done", None)
+        if reap is None:
+            return 0
+        reaped_count = 0
+        for job in list(_async_inflight.values()):
+            if job.reaped or job.released or job.capsule is None:
+                continue
+            done, committed, faulted, declined = reap(job.capsule)
+            if not done:
+                continue
+            job.reaped = True
+            effective_committed = bool((committed or job.direct_commit) and not faulted and not declined)
+            job.reaped_committed = effective_committed
+            job.release_guards()
+            if faulted or declined or (job.result_kind == Result.STORE and effective_committed):
+                job.out = None
+            reaped_count += 1
+        return reaped_count
 
 
 def _async_audit_info() -> tuple[dict[int, int], dict[int, set[int]], int, set[int]]:
@@ -7731,58 +7948,63 @@ def _async_audit_info() -> tuple[dict[int, int], dict[int, set[int]], int, set[i
         `(extra_refs, extra_views, extra_boundary_bytes, skip_boundary_nodes)` containing only plain
         integers and sets of ints, so `graph.pending_memory_audit()` retains no array references.
     """
-    _reap_done_async_jobs()
-    extra_refs: dict[int, int] = {}
-    extra_views: dict[int, set[int]] = {}
-    extra_boundary = 0
-    skip_boundary_nodes: set[int] = set()
+    with _ASYNC_LOCK:
+        _reap_done_async_jobs()
+        extra_refs: dict[int, int] = {}
+        extra_views: dict[int, set[int]] = {}
+        extra_boundary = 0
+        skip_boundary_nodes: set[int] = set()
 
-    def _record_array(obj: Any) -> None:
-        """Record one exact ndarray slot or its `.base` view chain."""
-        if type(obj) is not np.ndarray:
-            return
-        if isinstance(obj.base, np.ndarray):
-            cur: Any = obj
-            while type(cur) is np.ndarray and isinstance(cur.base, np.ndarray):
-                nxt = cur.base
-                nid = id(nxt)
-                views = extra_views.get(nid)
-                if views is None:
-                    extra_views[nid] = {id(cur)}
-                else:
-                    views.add(id(cur))
-                cur = nxt
-        else:
-            oid = id(obj)
-            extra_refs[oid] = extra_refs.get(oid, 0) + 1
+        def _record_array(obj: Any) -> None:
+            """Record one exact ndarray slot or its `.base` view chain."""
+            if type(obj) is not np.ndarray:
+                return
+            if isinstance(obj.base, np.ndarray):
+                cur: Any = obj
+                while type(cur) is np.ndarray and isinstance(cur.base, np.ndarray):
+                    nxt = cur.base
+                    nid = id(nxt)
+                    views = extra_views.get(nid)
+                    if views is None:
+                        extra_views[nid] = {id(cur)}
+                    else:
+                        views.add(id(cur))
+                    cur = nxt
+            else:
+                oid = id(obj)
+                extra_refs[oid] = extra_refs.get(oid, 0) + 1
 
-    def _record_obj(obj: Any) -> None:
-        """Recursively record ndarray references inside tuples held by C capsules."""
-        if type(obj) is np.ndarray:
-            _record_array(obj)
-        elif type(obj) is tuple:
-            for item in obj:
-                _record_obj(item)
+        def _record_obj(obj: Any) -> None:
+            """Recursively record ndarray references inside tuples held by C capsules."""
+            if type(obj) is np.ndarray:
+                _record_array(obj)
+            elif type(obj) is tuple:
+                for item in obj:
+                    _record_obj(item)
 
-    for entry in _guarded_inputs.values():
-        _record_array(entry[0])
-    get_kept = getattr(_fused, "async_kept_refs", None) if _fused is not None else None
-    for job in _async_inflight.values():
-        for arr in job.guarded:
-            _record_array(arr)
-        _record_array(job.out)
-        _record_array(job.commit_base)
-        _record_array(job.result_array)
-        if get_kept is not None and job.capsule is not None:
-            kept = get_kept(job.capsule)
-            if kept is not None:
-                _record_obj(kept)
-        if job.result_kind == Result.ARRAY and job.out is not None and job.out.nbytes >= graph.WATERMARK_MIN_BYTES:
-            extra_boundary += job.out.nbytes
-        if job.result_kind == Result.STORE and job.reaped_committed:
-            skip_boundary_nodes.add(job.node_number)
-    entry = job = arr = kept = None
-    return extra_refs, extra_views, extra_boundary, skip_boundary_nodes
+        for entry in _guarded_inputs.values():
+            _record_array(entry[0])
+        for entry in _async_read_bases.values():
+            _record_array(entry[0])
+        get_kept = getattr(_fused, "async_kept_refs", None) if _fused is not None else None
+        for job in _async_inflight.values():
+            for arr in job.guarded:
+                _record_array(arr)
+            for arr in job.read_bases:
+                _record_array(arr)
+            _record_array(job.out)
+            _record_array(job.commit_base)
+            _record_array(job.result_array)
+            if get_kept is not None and job.capsule is not None:
+                kept = get_kept(job.capsule)
+                if kept is not None:
+                    _record_obj(kept)
+            if job.result_kind == Result.ARRAY and job.out is not None and job.out.nbytes >= graph.WATERMARK_MIN_BYTES:
+                extra_boundary += job.out.nbytes
+            if job.result_kind == Result.STORE and job.reaped_committed:
+                skip_boundary_nodes.add(job.node_number)
+        entry = job = arr = kept = None
+        return extra_refs, extra_views, extra_boundary, skip_boundary_nodes
 
 
 def _try_submit_async(root: Node) -> bool:
@@ -7794,139 +8016,150 @@ def _try_submit_async(root: Node) -> bool:
     Returns:
         True when a background job was enqueued for `root`.
     """
-    if _fused is None or root.number in _async_inflight or root.origin in _flagged:
-        return False
-    _reap_done_async_jobs()
-    if len(_async_inflight) >= ASYNC_MAX_RETAINED:
-        return False
-    active_count = sum(1 for item in _async_inflight.values() if not item.reaped)
-    if active_count >= ASYNC_MAX_INFLIGHT:
-        return False
-    local_todo = _async_collect_local(root)
-    if not local_todo:
-        return False
-    # For a direct expression under `np.sum(expr)` or `u[sl] = expr`, the caller's stack holds temporary
-    # references to the direct child node while this hook runs. Relax `held` for that direct child only
-    # during background planning; `_plan_nodes` re-checks real `held` and `readers` at gather time before
-    # absorbing any inner node.
-    unread: dict[int, int] = {}
-    uses = count_uses(local_todo, unread)
-    held = held_among(local_todo, uses, unread)
-    direct_num: int | None = None
-    if root.kind == rules.REDUCTION and len(root.args) == 1 and type(root.args[0]) is Node:
-        direct_num = root.args[0].number
-    elif (root.kind == rules.WRITE and type(root.operation) is array._Write
-          and type(root.operation.perform) is array._Assign and len(root.args) == 2
-          and type(root.args[1]) is Node):
-        direct_num = root.args[1].number
-    if direct_num is not None and uses.get(direct_num) == 1:
-        held.discard(direct_num)
-    finder = _Finder(local_todo, _async_min_elements, held=held)
-    expr = finder.expression(root)
-    if expr is None:
-        return False
-    tmp_plan = Plan()
-    _plan_expression(expr, tmp_plan, several=False, dry_run=True)
-    group = tmp_plan.groups.get(root.number)
-    if group is None:
-        return False
-    # Only submit whole single-program or single-reduction groups (never partial sub-expressions).
-    if group.result not in REDUCTIONS and group.result != Result.STORE and not group.steps:
-        return False
-    deps: dict[int, Any] = {}
-    resolved: list[Any] = []
-    for source in group.sources:
-        val, ok = _async_resolve_source(source, deps)
-        if not ok:
+    with _ASYNC_LOCK:
+        if _fused is None or root.number in _async_inflight or root.origin in _flagged:
             return False
-        resolved.append(val)
-    operands = tuple(resolved)
-    stepped, filled = _copies(operands, group.shape) if group.steps else (0, 0)
-    operations = len(group.members) + (0 if group.result == Result.STORE else 1)
-    if stepped and (operations <= stepped if not filled else operations < OPERATIONS_A_COPY * (stepped + filled)):
-        return False
-    dep_tuple = tuple(deps.values()) if deps else None
-    guarded: tuple[np.ndarray, ...] = ()
-    out: np.ndarray | None = None
-    commit_view: np.ndarray | None = None
-    commit_base: np.ndarray | None = None
-    direct_commit = False
-    capsule: Any = None
-    if group.kernel is not None:
-        guarded = _guard_inputs(operands)
-        capsule = _fused.async_submit_reduce(group.kernel.index, operands, group.watched & group.can_raise, dep_tuple)
-    elif group.result in REDUCTIONS:
-        guarded = _guard_inputs(operands)
-        capsule = _fused.async_submit_reduce_program(group.steps, group.arrays, operands, BLOCK_ELEMENTS,
-                                                     group.watched & group.can_raise, dep_tuple)
-    elif group.result == Result.STORE:
-        if type(root.args[0]) is not Node or root.args[0].failure is not None:
+        _reap_done_async_jobs()
+        if len(_async_inflight) >= ASYNC_MAX_RETAINED:
             return False
-        if root.args[0].operation is None:
-            target_shape = group.target.of(root.args[0].value).shape
-            commit_view, commit_base = _async_check_commit(root, group)
-        else:
-            old = root.args[0]
-            old_job = _async_inflight.get(old.number)
-            if old_job is None or old_job.result_array is None:
+        active_count = sum(1 for item in _async_inflight.values() if not item.reaped)
+        if active_count >= ASYNC_MAX_INFLIGHT:
+            return False
+        local_todo = _async_collect_local(root)
+        if not local_todo:
+            return False
+        # For a direct expression under `np.sum(expr)` or `u[sl] = expr`, the caller's stack holds temporary
+        # references to the direct child node while this hook runs. Relax `held` for that direct child only
+        # during background planning; `_plan_nodes` re-checks real `held` and `readers` at gather time before
+        # absorbing any inner node.
+        unread: dict[int, int] = {}
+        uses = count_uses(local_todo, unread)
+        held = held_among(local_todo, uses, unread)
+        direct_num: int | None = None
+        if root.kind == rules.REDUCTION and len(root.args) == 1 and type(root.args[0]) is Node:
+            direct_num = root.args[0].number
+        elif (root.kind == rules.WRITE and type(root.operation) is array._Write
+              and type(root.operation.perform) is array._Assign and len(root.args) == 2
+              and type(root.args[1]) is Node):
+            direct_num = root.args[1].number
+        if direct_num is not None and uses.get(direct_num) == 1:
+            held.discard(direct_num)
+        finder = _Finder(local_todo, _async_min_elements, held=held)
+        expr = finder.expression(root)
+        if expr is None:
+            return False
+        tmp_plan = Plan()
+        _plan_expression(expr, tmp_plan, several=False, dry_run=True)
+        group = tmp_plan.groups.get(root.number)
+        if group is None:
+            return False
+        # Only submit whole single-program or single-reduction groups (never partial sub-expressions).
+        if group.result not in REDUCTIONS and group.result != Result.STORE and not group.steps:
+            return False
+        deps: dict[int, Any] = {}
+        resolved: list[Any] = []
+        exposed_operands: list[np.ndarray] = []
+        for source in group.sources:
+            val, ok, is_exposed = _async_resolve_source(source, deps)
+            if not ok:
                 return False
-            target_shape = group.target.of(old_job.result_array).shape
-            deps[old_job.node_number] = old_job.capsule
-            commit_view, commit_base = None, None
-            # For safe chained `Result.STORE`, commit into `old_job.result_array` only when `old_job`
-            # already exclusively owns it and nothing outside `root`/`group` refers to `old`.
-            old_exposed = old.exposed
-            del old
-            if (not old_exposed and (old_job.result_kind == Result.ARRAY or old_job.commit_base is not None)):
-                old_held = group._held(root)
-                old_nodes, _ = evaluate._old_contents(root)
-                if old_nodes - old_held <= evaluate._ALONE[0]:
-                    commit_base = old_job.result_array
-                    commit_view = group.target.of(commit_base)
+            resolved.append(val)
+            if is_exposed and type(val) is np.ndarray:
+                exposed_operands.append(val)
+        operands = tuple(resolved)
+        stepped, filled = _copies(operands, group.shape) if group.steps else (0, 0)
+        operations = len(group.members) + (0 if group.result == Result.STORE else 1)
+        if stepped and (operations <= stepped if not filled else operations < OPERATIONS_A_COPY * (stepped + filled)):
+            return False
         dep_tuple = tuple(deps.values()) if deps else None
-        watched = group.watched & group.can_raise
-        guard_list = [op for op in operands if type(op) is np.ndarray and not _shares_base(op, commit_base)]
-        guarded = _guard_inputs(guard_list, exclude=commit_base)
-        if (commit_view is not None and commit_base is not None and watched == 0
-                and commit_view.flags.writeable
-                and not any(_shares_base(op, commit_base) for op in operands)):
-            capsule = _fused.async_submit_program(group.compiled, operands, commit_view, BLOCK_ELEMENTS, 0, dep_tuple)
-            if capsule is not None:
-                out = commit_view
-                direct_commit = True
-        if capsule is None:
-            like = _out_of_order(operands, target_shape)
-            out = np.empty_like(like) if like is not None else np.empty(target_shape)
-            if commit_view is not None and commit_base is not None:
-                capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
-                                                      watched, dep_tuple, commit_view, commit_base)
+        guarded: tuple[np.ndarray, ...] = ()
+        read_bases: tuple[np.ndarray, ...] = ()
+        out: np.ndarray | None = None
+        commit_view: np.ndarray | None = None
+        commit_base: np.ndarray | None = None
+        direct_commit = False
+        capsule: Any = None
+        if group.kernel is not None:
+            guarded = _guard_inputs(exposed_operands)
+            read_bases = _track_async_readers(operands)
+            capsule = _fused.async_submit_reduce(group.kernel.index, operands, group.watched & group.can_raise, dep_tuple)
+        elif group.result in REDUCTIONS:
+            guarded = _guard_inputs(exposed_operands)
+            read_bases = _track_async_readers(operands)
+            capsule = _fused.async_submit_reduce_program(group.steps, group.arrays, operands, BLOCK_ELEMENTS,
+                                                         group.watched & group.can_raise, dep_tuple)
+        elif group.result == Result.STORE:
+            if type(root.args[0]) is not Node or root.args[0].failure is not None:
+                return False
+            if root.args[0].operation is None:
+                target_shape = group.target.of(root.args[0].value).shape
+                commit_view, commit_base = _async_check_commit(root, group)
             else:
-                capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
-                                                      watched, dep_tuple)
-        if (capsule is not None and not direct_commit and commit_base is not None
-                and hasattr(_fused, "async_has_commit") and not _fused.async_has_commit(capsule)):
-            commit_base = None
-    else:
-        like = _out_of_order(operands, group.shape)
-        out = np.empty_like(like) if like is not None else np.empty(group.shape)
-        guarded = _guard_inputs(operands)
-        capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
-                                              group.watched & group.can_raise, dep_tuple)
-    if capsule is None:
-        _release_guards(guarded)
-        ASYNC_STATS.declined_layout += 1
-        return False
-    inner_numbers = frozenset(m.number for m in group.members)
-    job = _AsyncJob(root.number, capsule, group.result, out, commit_base, group.target,
-                    group.watched & group.can_raise, tuple(group.names), inner_numbers, group.shape,
-                    guarded, root, direct_commit=direct_commit)
-    _async_inflight[root.number] = job
-    if group.result == Result.ARRAY and out is not None:
-        graph.note_extra_boundary_bytes(out.nbytes)
-    ASYNC_STATS.submitted += 1
-    if deps:
-        ASYNC_STATS.chained += 1
-    return True
+                old = root.args[0]
+                old_job = _async_inflight.get(old.number)
+                if old_job is None or old_job.released or old_job.capsule is None or old_job.result_array is None:
+                    return False
+                target_shape = group.target.of(old_job.result_array).shape
+                deps[old_job.node_number] = old_job.capsule
+                commit_view, commit_base = None, None
+                # For safe chained `Result.STORE`, commit into `old_job.result_array` only when `old_job`
+                # already exclusively owns it and nothing outside `root`/`group` refers to `old`.
+                old_exposed = old.exposed
+                del old
+                if (not old_exposed and (old_job.result_kind == Result.ARRAY or old_job.commit_base is not None)):
+                    old_held = group._held(root)
+                    old_nodes, _ = evaluate._old_contents(root)
+                    if old_nodes - old_held <= evaluate._ALONE[0] and not _has_async_reader(old_job.result_array):
+                        commit_base = old_job.result_array
+                        commit_view = group.target.of(commit_base)
+            dep_tuple = tuple(deps.values()) if deps else None
+            watched = group.watched & group.can_raise
+            guard_list = [op for op in exposed_operands if not _shares_base(op, commit_base)]
+            read_list = [op for op in operands if type(op) is np.ndarray and not _shares_base(op, commit_base)]
+            guarded = _guard_inputs(guard_list, exclude=commit_base)
+            read_bases = _track_async_readers(read_list, exclude=commit_base)
+            if (commit_view is not None and commit_base is not None and watched == 0
+                    and commit_view.flags.writeable
+                    and not any(_shares_base(op, commit_base) for op in operands)):
+                capsule = _fused.async_submit_program(group.compiled, operands, commit_view, BLOCK_ELEMENTS, 0, dep_tuple)
+                if capsule is not None:
+                    out = commit_view
+                    direct_commit = True
+            if capsule is None:
+                like = _out_of_order(operands, target_shape)
+                out = np.empty_like(like) if like is not None else np.empty(target_shape)
+                if commit_view is not None and commit_base is not None:
+                    capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
+                                                          watched, dep_tuple, commit_view, commit_base)
+                else:
+                    capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
+                                                          watched, dep_tuple)
+            if (capsule is not None and not direct_commit and commit_base is not None
+                    and hasattr(_fused, "async_has_commit") and not _fused.async_has_commit(capsule)):
+                commit_base = None
+        else:
+            like = _out_of_order(operands, group.shape)
+            out = np.empty_like(like) if like is not None else np.empty(group.shape)
+            guarded = _guard_inputs(exposed_operands)
+            read_bases = _track_async_readers(operands)
+            capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
+                                                  group.watched & group.can_raise, dep_tuple)
+        if capsule is None:
+            _release_guards(guarded)
+            _release_async_readers(read_bases)
+            ASYNC_STATS.declined_layout += 1
+            return False
+        inner_numbers = frozenset(m.number for m in group.members)
+        job = _AsyncJob(root.number, capsule, group.result, out, commit_base, group.target,
+                        group.watched & group.can_raise, tuple(group.names), inner_numbers, group.shape,
+                        guarded, read_bases, root, direct_commit=direct_commit)
+        _async_inflight[root.number] = job
+        if group.result == Result.ARRAY and out is not None:
+            graph.note_extra_boundary_bytes(out.nbytes)
+        ASYNC_STATS.submitted += 1
+        if deps:
+            ASYNC_STATS.chained += 1
+        return True
 
 
 def _on_deferred(node: Node) -> None:
@@ -7935,86 +8168,99 @@ def _on_deferred(node: Node) -> None:
     Args:
         node: Newly created pending node (already attached to its cell for writes).
     """
-    global _async_in_hook
-    if not _async_enabled or _async_in_hook or graph.observer is not None:
+    if not _async_enabled or getattr(_async_local, "in_hook", False) or graph.observer is not None:
         return
     if _fused is None:
         return
-    _reap_done_async_jobs()
-    if len(_async_inflight) >= ASYNC_MAX_RETAINED:
-        return
-    active_count = sum(1 for item in _async_inflight.values() if not item.reaped)
-    if active_count >= ASYNC_MAX_INFLIGHT:
-        return
     if node.rep != RepKind.DENSE or any(type(arg) is Node and arg.rep != RepKind.DENSE for arg in node.args):
         return
-    _async_in_hook = True
+    _async_local.in_hook = True
     try:
-        kind = node.kind
-        op = operation_of(node)
-        if op is not None:
-            if len(_async_depth) > ASYNC_DEPTH_LIMIT:
-                _async_depth.clear()
-            max_arg_depth = 0
-            depth_cut_candidates: list[Node] = []
-            for arg in node.args:
-                if type(arg) is Node and arg.operation is not None and arg.number not in _async_inflight:
-                    d = _async_depth.get(arg.number, 0)
-                    if d >= MOST_DEPTH:
-                        depth_cut_candidates.append(arg)
-                    elif d > max_arg_depth:
-                        max_arg_depth = d
-            for cand in depth_cut_candidates:
-                if (cand.dtype == FLOAT64 and graph.is_known(cand.shape)
-                        and _elements(cand.shape) >= _async_min_elements):
-                    _try_submit_async(cand)
-            _async_depth[node.number] = max_arg_depth + 1
-            return
-        # Boundary 3: completed `Result.STORE` write (partial slice or `_Assign`).
-        if (kind == rules.WRITE and type(node.operation) is array._Write
-                and (bool(node.operation.steps) or type(node.operation.perform) is array._Assign)):
-            if (node.dtype == FLOAT64 and graph.is_known(node.shape)
-                    and _elements(node.shape) >= _async_min_elements):
-                _try_submit_async(node)
-            return
-        # Boundary 2: full scalar reduction (`sum` or `mean` over a float64 expression).
-        if (kind == rules.REDUCTION and node.name in REDUCTIONS and len(node.args) == 1
-                and not node.kwargs and node.dtype == FLOAT64):
-            arg = node.args[0]
-            if (type(arg) is Node and arg.operation is not None and arg.number not in _async_inflight
-                    and graph.is_known(arg.shape) and _elements(arg.shape) >= _async_min_elements):
-                if not _try_submit_async(node):
-                    _try_submit_async(arg)
-            return
-        # Boundary 1: non-fusable op (e.g. exp, tanh, log, axis reduction, matmul).
-        if kind not in (rules.VIEW, rules.WRITE):
-            seen: set[int] = set()
-            for arg in node.args:
-                if (type(arg) is Node and arg.number not in seen and arg.operation is not None
-                        and arg.number not in _async_inflight and arg.dtype == FLOAT64
-                        and operation_of(arg) is not None and graph.is_known(arg.shape)
-                        and _elements(arg.shape) >= _async_min_elements):
-                    seen.add(arg.number)
-                    _try_submit_async(arg)
+        with _ASYNC_LOCK:
+            if not _async_enabled or _fused is None:
+                return
+            _reap_done_async_jobs()
+            if len(_async_inflight) >= ASYNC_MAX_RETAINED:
+                return
+            active_count = sum(1 for item in _async_inflight.values() if not item.reaped)
+            if active_count >= ASYNC_MAX_INFLIGHT:
+                return
+            kind = node.kind
+            op = operation_of(node)
+            if op is not None:
+                if len(_async_depth) > ASYNC_DEPTH_LIMIT:
+                    _async_depth.clear()
+                max_arg_depth = 0
+                depth_cut_candidates: list[Node] = []
+                for arg in node.args:
+                    if type(arg) is Node and arg.operation is not None and arg.number not in _async_inflight:
+                        d = _async_depth.get(arg.number, 0)
+                        if d >= MOST_DEPTH:
+                            depth_cut_candidates.append(arg)
+                        elif d > max_arg_depth:
+                            max_arg_depth = d
+                for cand in depth_cut_candidates:
+                    if (cand.dtype == FLOAT64 and graph.is_known(cand.shape)
+                            and _elements(cand.shape) >= _async_min_elements):
+                        _try_submit_async(cand)
+                _async_depth[node.number] = max_arg_depth + 1
+                return
+            # Boundary 3: completed `Result.STORE` write (partial slice or `_Assign`).
+            if (kind == rules.WRITE and type(node.operation) is array._Write
+                    and (bool(node.operation.steps) or type(node.operation.perform) is array._Assign)):
+                if (node.dtype == FLOAT64 and graph.is_known(node.shape)
+                        and _elements(node.shape) >= _async_min_elements):
+                    _try_submit_async(node)
+                return
+            # Boundary 2: full scalar reduction (`sum` or `mean` over a float64 expression).
+            if (kind == rules.REDUCTION and node.name in REDUCTIONS and len(node.args) == 1
+                    and not node.kwargs and node.dtype == FLOAT64):
+                arg = node.args[0]
+                if (type(arg) is Node and arg.operation is not None and arg.number not in _async_inflight
+                        and graph.is_known(arg.shape) and _elements(arg.shape) >= _async_min_elements):
+                    if not _try_submit_async(node):
+                        _try_submit_async(arg)
+                return
+            # Boundary 1: non-fusable op (e.g. exp, tanh, log, axis reduction, matmul).
+            if kind not in (rules.VIEW, rules.WRITE):
+                seen: set[int] = set()
+                for arg in node.args:
+                    if (type(arg) is Node and arg.number not in seen and arg.operation is not None
+                            and arg.number not in _async_inflight and arg.dtype == FLOAT64
+                            and operation_of(arg) is not None and graph.is_known(arg.shape)
+                            and _elements(arg.shape) >= _async_min_elements):
+                        seen.add(arg.number)
+                        _try_submit_async(arg)
     finally:
-        _async_in_hook = False
+        _async_local.in_hook = False
 
 
 def _async_cancel_all() -> None:
     """Drain the async worker, settle committed in-place stores, restore guards, and clear bookkeeping."""
     global _async_enabled
-    _async_enabled = False
-    graph.on_deferred = None
-    graph.async_audit_hook = None
+    with _ASYNC_LOCK:
+        _async_enabled = False
+        graph.on_deferred = None
+        graph.async_audit_hook = None
+        evaluate.before_write = None
+        evaluate.before_expose = None
+        evaluate.before_view_compute = None
+        evaluate.has_async_reader = None
     if _fused is not None and hasattr(_fused, "async_drain"):
         _fused.async_drain()
-    jobs = list(_async_inflight.values())
-    _async_inflight.clear()
-    _async_depth.clear()
+    with _ASYNC_LOCK:
+        jobs = list(_async_inflight.values())
+        _async_inflight.clear()
+        _async_depth.clear()
     for job in sorted(jobs, key=lambda item: item.node_number):
-        if (not job.released and job.capsule is not None and job.result_kind == Result.STORE
+        with _ASYNC_LOCK:
+            already_released = job.released
+            capsule = job.capsule
+            job.released = True
+            job.capsule = None
+        if (not already_released and capsule is not None and job.result_kind == Result.STORE
                 and job.commit_base is not None and _fused is not None and hasattr(_fused, "async_wait")):
-            _raised, faulted, _dep_faulted, declined, committed, _total = _fused.async_wait(job.capsule)
+            _raised, faulted, _dep_faulted, declined, committed, _total = _fused.async_wait(capsule)
             effective_committed = bool(committed or job.direct_commit)
             if effective_committed and not faulted and not declined:
                 root = job.root_ref() if job.root_ref is not None else None
@@ -8029,18 +8275,19 @@ def _async_cancel_all() -> None:
                         old.value = None
                     graph._pending.discard(weakref.ref(root))
                 root = old = None
-        job.released = True
         job.release_guards()
-        job.capsule = None
-        job.out = None
-        job.commit_base = None
-        job.result_array = None
-        job.target = None
-        job.root_ref = None
-    for arr, _ in list(_guarded_inputs.values()):
-        if _fused is not None and hasattr(_fused, "async_set_writeable"):
-            _fused.async_set_writeable(arr, True)
-    _guarded_inputs.clear()
+        with _ASYNC_LOCK:
+            job.out = None
+            job.commit_base = None
+            job.result_array = None
+            job.target = None
+            job.root_ref = None
+    with _ASYNC_LOCK:
+        for arr, _ in list(_guarded_inputs.values()):
+            if _fused is not None and hasattr(_fused, "async_set_writeable"):
+                _fused.async_set_writeable(arr, True)
+        _guarded_inputs.clear()
+        _async_read_bases.clear()
 
 
 def _resolve_async_dispatch(async_dispatch: bool | None) -> bool:
@@ -8078,9 +8325,14 @@ def set_async_dispatch(enabled: bool, min_elements: int | None = None) -> bool:
         return False
     if _fused is None or not hasattr(_fused, "async_submit_program"):
         return False
-    _async_enabled = True
-    graph.on_deferred = _on_deferred
-    graph.async_audit_hook = _async_audit_info
+    with _ASYNC_LOCK:
+        _async_enabled = True
+        graph.on_deferred = _on_deferred
+        graph.async_audit_hook = _async_audit_info
+        evaluate.before_write = _wait_before_write
+        evaluate.before_expose = _wait_before_expose
+        evaluate.before_view_compute = _before_view_compute
+        evaluate.has_async_reader = _has_async_reader
     return True
 
 
@@ -8095,9 +8347,10 @@ def async_sync() -> None:
         return
     _fused.async_drain()
     _reap_done_async_jobs()
-    for job in list(_async_inflight.values()):
-        if _fused.async_is_done(job.capsule):
-            job.release_guards()
+    with _ASYNC_LOCK:
+        for job in list(_async_inflight.values()):
+            if job.capsule is not None and _fused.async_is_done(job.capsule):
+                job.release_guards()
 
 
 def async_stats() -> AsyncStats:
@@ -8107,7 +8360,8 @@ def async_stats() -> AsyncStats:
 
 def reset_async_stats() -> None:
     """Reset the process-wide `AsyncStats` counters."""
-    ASYNC_STATS.reset()
+    with _ASYNC_LOCK:
+        ASYNC_STATS.reset()
 
 
 def enable(install: bool = True, inexact: bool | None = None, pool: bool | None = None,
@@ -8155,6 +8409,12 @@ def enable(install: bool = True, inexact: bool | None = None, pool: bool | None 
     """
     global _saved_watermark, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled, _inexact_enabled
     if not ensure_library():
+        if install and environment.unsupported_reason() is not None:
+            try:
+                import hotkernels
+                hotkernels._fuse_record_unsupported()
+            except ImportError:
+                pass
         return False
     use_inexact = _package_inexact() if inexact is None else bool(inexact)
     _inexact_enabled = use_inexact
@@ -8229,15 +8489,16 @@ def enable(install: bool = True, inexact: bool | None = None, pool: bool | None 
         set_async_dispatch(_resolve_async_dispatch(async_dispatch), min_elements=async_min_elements)
     else:
         set_async_dispatch(_resolve_async_dispatch(async_dispatch))
-    if install and not _installed_here:
-        _install_package(inexact=use_inexact, threads=resolved_threads)
+    if install:
+        _install_package(inexact=use_inexact, threads=threads)
     return True
 
 
 def disable(keep_pool: bool = False) -> None:
     """Have every node computed by its own call again, and every operation written as a node.
 
-    The package's kernels are taken out again if `enable()` installed them.
+    The package's kernels are taken out again if `enable()` installed them and
+    the program did not install or change the installation itself afterward.
 
     Args:
         keep_pool: When False (default), drain every cached block from the
@@ -8246,7 +8507,8 @@ def disable(keep_pool: bool = False) -> None:
             cached blocks warm for the next `enable()` (used by timing tools
             that alternate between NumPy and fused rounds of one program).
     """
-    global _installed_here, _saved_watermark, _async_min_elements, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled, _inexact_enabled
+    global _package_owner_gen, _package_installed_here, _package_prev_config
+    global _saved_watermark, _async_min_elements, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled, _inexact_enabled
     _async_cancel_all()
     _async_min_elements = DEFAULT_ASYNC_MIN_ELEMENTS
     _bitmasks_enabled = False
@@ -8279,10 +8541,15 @@ def disable(keep_pool: bool = False) -> None:
     array.call_loops(None)
     array.quick_numbers(False)
     array.bare_arrays(False)
-    if _installed_here:
+    if _package_owner_gen is not None:
+        owner_gen = _package_owner_gen
+        installed_here = _package_installed_here
+        prev_config = _package_prev_config
+        _package_owner_gen = None
+        _package_installed_here = False
+        _package_prev_config = None
         import hotkernels
-        hotkernels.uninstall()
-        _installed_here = False
+        hotkernels._fuse_release_install(owner_gen, installed_here, prev_config)
 
 
 def clear_pool() -> None:

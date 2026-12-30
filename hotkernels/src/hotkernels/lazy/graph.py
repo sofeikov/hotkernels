@@ -335,7 +335,10 @@ def restore_signals(token: int, suppressing_error: bool = False) -> None:
         _replay_signal_pairs(pairs, sys._getframe(1))
 # Optional C-core fork reset callback registered by `array.use_core`, or None.
 reset_core_after_fork: Callable[[], None] | None = None
-# Additional child-process reset hooks registered by sibling modules (e.g. `evaluate.py`).
+# Additional fork hooks registered by sibling modules (e.g. `evaluate.py`, `fuse.py`)
+# so all locks follow one strict order on `os.fork()`: `graph.LOCK` -> `_WARN_HOOK_LOCK` -> sibling locks.
+_before_fork_hooks: list[Callable[[], None]] = []
+_after_fork_parent_hooks: list[Callable[[], None]] = []
 _after_fork_hooks: list[Callable[[], None]] = []
 # Lock guarding installation and teardown of the thread-scoped warning capture hook.
 _WARN_HOOK_LOCK = threading.Lock()
@@ -1800,13 +1803,17 @@ def settle(node: Node) -> None:
 
 
 def _atfork_before() -> None:
-    """Acquire evaluation and warning locks in strict order before `fork()`."""
+    """Acquire evaluation, warning, and sibling locks in strict order before `fork()`."""
     LOCK.acquire()
     _WARN_HOOK_LOCK.acquire()
+    for hook in _before_fork_hooks:
+        hook()
 
 
 def _atfork_parent() -> None:
-    """Release locks in reverse order in the parent after `fork()`."""
+    """Release sibling, warning, and evaluation locks in reverse order in the parent after `fork()`."""
+    for hook in reversed(_after_fork_parent_hooks):
+        hook()
     _WARN_HOOK_LOCK.release()
     LOCK.release()
 
