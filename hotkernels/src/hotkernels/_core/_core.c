@@ -9111,6 +9111,8 @@ static PyObject *f_whole_scalars_f32; /* `fuse.WHOLE_SCALARS_F32` */
 static PyObject *f_scaled;           /* `fuse.SCALED`: `np.radians` and the others, by the constant each multiplies by */
 static Py_ssize_t f_most_depth;      /* `fuse.MOST_DEPTH` */
 static Py_ssize_t f_most_shared_paths; /* `fuse.MOST_SHARED_PATHS` */
+static Py_ssize_t f_few_shared_paths;  /* `fuse.FEW_SHARED_PATHS` */
+static Py_ssize_t f_most_shared_reads; /* `fuse.MOST_SHARED_READS` */
 static Py_ssize_t f_short_row, f_slight_row; /* `fuse.SHORT_ROW`, `fuse.SLIGHT_ROW` */
 static PyObject *f_row_operations;           /* `fuse.ROW_OPERATIONS` */
 static int f_inexact = 0;                    /* Runtime gate mirroring `fuse._inexact_enabled`. */
@@ -10747,9 +10749,9 @@ written_again_replace(PyObject *part, Py_ssize_t replace_place, PyObject *replac
     return term;
 }
 
-/* `fuse._put_inside(reader, place, made, times)`: merged `Expression`, `Miss` if over bounds, or NULL on error. */
+/* `fuse._put_inside(reader, place, made, times, most_paths)`: merged `Expression`, `Miss` if over bounds, or NULL on error. */
 static PyObject *
-put_inside_expr(PyObject *reader, Py_ssize_t place, PyObject *made, Py_ssize_t times)
+put_inside_expr(PyObject *reader, Py_ssize_t place, PyObject *made, Py_ssize_t times, Py_ssize_t most_paths)
 {
     TermMap known = {NULL, 0, 0}, at = {NULL, 0, 0}, known_made = {NULL, 0, 0}, known_reader = {NULL, 0, 0};
     Py_ssize_t *moved = NULL;
@@ -10760,7 +10762,9 @@ put_inside_expr(PyObject *reader, Py_ssize_t place, PyObject *made, Py_ssize_t t
         || paths_of(SLOT(made, expression_at[E_TERM]), &known, &inner_paths, &inner_depth) < 0) {
         goto out;
     }
-    if (outer_paths + times * inner_paths > f_most_shared_paths || outer_depth + inner_depth > f_most_depth) {
+    Py_ssize_t merged_paths = outer_paths + times * inner_paths;
+    if (merged_paths > most_paths || (merged_paths > f_few_shared_paths && times > f_most_shared_reads)
+        || outer_depth + inner_depth > f_most_depth) {
         result = Miss;
         goto out;
     }
@@ -10851,7 +10855,7 @@ out:
 /* `fuse._share`: merge each intermediate read more than once by a single expression inside that expression.
  * Updates `found` in place and records merged roots in `finder->journal`. 0, or -1 on error. */
 static int
-share_expressions(Finder *finder, PyObject *found, int in_one_run)
+share_expressions(Finder *finder, PyObject *found, int in_one_run, Py_ssize_t most_paths)
 {
     Py_ssize_t n_found = PyList_GET_SIZE(found);
     if (n_found == 0) {
@@ -10989,7 +10993,7 @@ share_expressions(Finder *finder, PyObject *found, int in_one_run)
                         continue;
                     }
                 }
-                PyObject *merged = put_inside_expr(reader, place, made, counts[place]);
+                PyObject *merged = put_inside_expr(reader, place, made, counts[place], most_paths);
                 if (merged == NULL) {
                     goto out;
                 }
@@ -11036,21 +11040,22 @@ out:
     return done;
 }
 
-/* `find(todo, fewest, alone[, share, in_one_run])`: `fuse.find`. Returns (the expressions, the numbers of the nodes inside them). */
+/* `find(todo, fewest, alone[, share, in_one_run[, most_paths]])`: `fuse.find`. Returns (the expressions, the numbers of the nodes inside them). */
 static PyObject *
 module_find(PyObject *module, PyObject *const *args, Py_ssize_t count)
 {
-    if ((count != 3 && count != 5) || !PyList_CheckExact(args[0]) || FExpression == NULL) {
-        PyErr_SetString(PyExc_TypeError, "find(todo, fewest, alone[, share, in_one_run]) takes a list of nodes, after find_setup()");
+    if ((count != 3 && count != 5 && count != 6) || !PyList_CheckExact(args[0]) || FExpression == NULL) {
+        PyErr_SetString(PyExc_TypeError, "find(todo, fewest, alone[, share, in_one_run[, most_paths]]) takes a list of nodes, after find_setup()");
         return NULL;
     }
     PyObject *todo = args[0];
     Py_ssize_t nodes = PyList_GET_SIZE(todo);
     Finder finder = {NULL, 0, PyLong_AsSsize_t(args[1]), NULL, 0, 0, 0};
     int alone = PyObject_IsTrue(args[2]);
-    int share = count == 5 ? PyObject_IsTrue(args[3]) : 0;
-    int in_one_run = count == 5 ? PyObject_IsTrue(args[4]) : 1;
-    if (alone < 0 || share < 0 || in_one_run < 0 || (finder.fewest == -1 && PyErr_Occurred())) {
+    int share = count >= 5 ? PyObject_IsTrue(args[3]) : 0;
+    int in_one_run = count >= 5 ? PyObject_IsTrue(args[4]) : 1;
+    Py_ssize_t most_paths = count == 6 ? PyLong_AsSsize_t(args[5]) : f_most_shared_paths;
+    if (alone < 0 || share < 0 || in_one_run < 0 || ((finder.fewest == -1 || most_paths == -1) && PyErr_Occurred())) {
         return NULL;
     }
     size_t size = 16;
@@ -11134,7 +11139,7 @@ module_find(PyObject *module, PyObject *const *args, Py_ssize_t count)
             give_up(&finder, mark);
         }
     }
-    if (share && any_shared && share_expressions(&finder, found, in_one_run) < 0) {
+    if (share && any_shared && share_expressions(&finder, found, in_one_run, most_paths) < 0) {
         goto done;
     }
     for (Py_ssize_t place = 0; place < PyList_GET_SIZE(found); place++) {
@@ -11214,10 +11219,12 @@ module_find_setup(PyObject *module, PyObject *args, PyObject *given)
     PyObject *exact_f32 = PyDict_GetItemString(given, "exact_integer_f32");
     PyObject *flt_max = PyDict_GetItemString(given, "flt_max");
     PyObject *shared_paths = PyDict_GetItemString(given, "most_shared_paths");
+    PyObject *few_paths = PyDict_GetItemString(given, "few_shared_paths");
+    PyObject *shared_reads = PyDict_GetItemString(given, "most_shared_reads");
     PyObject *short_row = PyDict_GetItemString(given, "short_row"), *slight_row = PyDict_GetItemString(given, "slight_row");
     if (exact == NULL || exact_f32 == NULL || flt_max == NULL || depth == NULL || shared_paths == NULL
-        || short_row == NULL || slight_row == NULL) {
-        PyErr_SetString(PyExc_KeyError, "find_setup() was not given 'exact_integer', 'exact_integer_f32', 'flt_max', 'most_depth', 'most_shared_paths', 'short_row' and 'slight_row'");
+        || few_paths == NULL || shared_reads == NULL || short_row == NULL || slight_row == NULL) {
+        PyErr_SetString(PyExc_KeyError, "find_setup() was not given 'exact_integer', 'exact_integer_f32', 'flt_max', 'most_depth', 'most_shared_paths', 'few_shared_paths', 'most_shared_reads', 'short_row' and 'slight_row'");
         return NULL;
     }
     f_exact_integer = PyLong_AsLongLong(exact);
@@ -11225,6 +11232,8 @@ module_find_setup(PyObject *module, PyObject *args, PyObject *given)
     f_flt_max = PyFloat_AsDouble(flt_max);
     f_most_depth = PyLong_AsSsize_t(depth);
     f_most_shared_paths = PyLong_AsSsize_t(shared_paths);
+    f_few_shared_paths = PyLong_AsSsize_t(few_paths);
+    f_most_shared_reads = PyLong_AsSsize_t(shared_reads);
     f_short_row = PyLong_AsSsize_t(short_row);
     f_slight_row = PyLong_AsSsize_t(slight_row);
     PyObject *row_operations = PyDict_GetItemString(given, "row_operations");

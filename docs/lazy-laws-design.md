@@ -271,7 +271,7 @@ Deforestation in GHC fires wherever its rule matches, on the assumption that rem
 | `walk-row-values` | `ROW_VALUES_BELOW`, 32, and `SHORT_ROW` | [lazy-fusion-design.md](lazy-fusion-design.md#planning) |
 | `walk-repeated`, `walk-out-of-order` | None: nothing is copied but the repeated array's own elements, and no pass is added | |
 | `store-map`, `in-place` | `MIN_ELEMENTS`, as for any expression | Whether the result goes into the array itself is a condition and not a limit: a kernel's result is dropped when it raised a flag NumPy reports, which needs the operands to be what they were |
-| `two-readers` | `MIN_ELEMENTS`, `MOST_SHARED_PATHS` (256), `MOST_DEPTH` (200), and `SHARE_IN_ONE_RUN` (True) | Bounded paths along shared DAGs; restricted to contiguous operands because longer programs on slices slowed `veros_tke` and `hdiff` |
+| `two-readers` | `MIN_ELEMENTS`, `MOST_SHARED_PATHS` (2,000), `FEW_SHARED_PATHS` (256), `MOST_SHARED_READS` (16), `MOST_DEPTH` (200), and `SHARE_IN_ONE_RUN` (True) | [How large an expression may grow](#how-large-an-expression-may-grow); restricted to contiguous operands because longer programs on slices slowed `veros_tke` and `hdiff` |
 
 The rule for the registry:
 
@@ -408,6 +408,27 @@ Measured fused under `hotkernels.install()`, `fuse.SHARE` off and on in turn, qu
 - **Programs with nothing to share pay nothing.** Because `_core.find` checks `taken->uses >= 2 && !taken->held` inside its existing table loop, `cavity_flow`, `gray_scott`, `wave`, `hdiff`, `black_scholes`, and `particle_filter` see zero extra planning time.
 - **DAG signatures distinguish shared terms from identical unshared subtrees.** Both `fuse._signature` and `_core.c`'s `walk_tree` record repeated `Term` identities as `(None, first_visit_index)`, staying linear in unique terms and preventing `_RECIPES` collisions between a shared DAG and two unshared subtrees of the same shape.
 - **It is now enabled by default (`fuse.SHARE = True`, `fuse.SHARE_IN_ONE_RUN = True`) and promoted to `Kind.FUSION`.** An intermediate that two separate expressions read (which would require a multi-output program) remains unimplemented and is still counted by `programs/candidates.py`.
+
+#### How large an expression may grow
+
+An intermediate put inside its reader is under each place that reads it, and one shared under another that is shared is under four. `fuse._paths` counts the operations along every path from the top, and `MOST_SHARED_PATHS` limits the count. It was 256, because a walk of the tree was thought to go down every path. One did: `fuse._collect`, which gathers a tiling. Twenty-five levels, each read twice by the next, took it ten seconds. It now visits each term once, and the same expression is planned in under 4 ms with no limit at all.
+
+So the limit is now 2,000, about twice the longest expression of the corpus: `veros_eos`'s, at 1,086. On the i5-14600KF, large size, the higher limit by itself:
+
+| `veros_eos` | 256 | 2,000 |
+|---|---|---|
+| Intermediates put inside | 14 | 47 |
+| Passes over memory | 64 | 31 |
+| One thread | 99.4 ms | 75.4 ms, 1.32x |
+| Four threads | 59.1 ms | 38.0 ms, 1.56x |
+| Planning, once its programs are remembered | 0.9 ms | 2.0 ms |
+
+The finished change, timed in turn with the version before it while other work ran on the machine, was 1.38 to 1.45 times as fast on one thread and 1.53 to 1.66 times on four. It is the only program of the corpus whose plan changes. The other thirty-one that run were planned at both limits, at both sizes, and fuse the same operations by the same calls. Not measured on Apple Silicon, where the same law gained less.
+
+Two things went wrong with the higher limit alone, and each has a rule:
+
+- **A program can outgrow what `_fused` takes,** 512 steps, 128 arrays or 64 buffers. It is then not run at all: ninety intermediates that all wait for a second reader fused 288 operations at 256, and none at 2,000. `fuse._too_large` plans such an expression once for its shape, and where it is too large the computation is read again with `FEW_SHARED_PATHS`, the old limit. That costs the second reading each time, about 2 ms on that graph of 450 operations.
+- **An intermediate read very often is better left an array.** Putting it inside saves the pass that writes it, once, and at each read a kernel that would have taken an array may fit less well. Read up to 32 times it was mostly level or faster, though on 100,000 elements a few cases lost 5% to 11%. A polynomial in two variables that reads each 45 times or more took 6% to 13% longer. So past `FEW_SHARED_PATHS` only an intermediate read at most `MOST_SHARED_READS` times is put inside, 16, the most `veros_eos` has. Up to 256 paths nothing changed.
 
 ### Applied or not
 

@@ -348,10 +348,18 @@ MOST_DEPTH = 200
 MOST_OPERATIONS = 6
 
 # The most operations a tree may have, counted along every path from its top, once an intermediate that is read
-# more than once has been put inside it (`_share`). The tree is then no tree: the intermediate's term is under
-# each of its readers, and whatever walks the tree walks it once for each. An intermediate shared under another
-# that is shared is walked four times, and so on, so the count along paths is what bounds the walks.
-MOST_SHARED_PATHS = 256
+# more than once has been put inside it (`_share`): one under two readers counts twice, one shared under another
+# that is shared four times, and so on. The longest expression of the corpus, `veros_eos`'s, has 1,086. No walk of
+# planning goes down every path, so the count bounds the size of a program and not the time to plan it.
+MOST_SHARED_PATHS = 2000
+# Up to this many paths an intermediate is put inside its reader however often that reads it. It is also the limit
+# a computation is read with when a program made with MOST_SHARED_PATHS is larger than `_fused` takes.
+FEW_SHARED_PATHS = 256
+# The most times a reader may read an intermediate that is put inside it past FEW_SHARED_PATHS. Putting it there
+# saves the pass that writes it, once, and costs a little at each read, where a kernel that would have read an
+# array may fit less well. Read up to 32 times it was mostly level or faster, and a polynomial in two variables
+# read 45 times and more took 6% to 13% longer. `veros_eos` reads none more than 16 times.
+MOST_SHARED_READS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -1122,6 +1130,7 @@ def _reading_core() -> Any:
                         is_basic_index=rules.is_basic_index, exact_integer=EXACT_INTEGER,
                         exact_integer_f32=EXACT_INTEGER_F32, flt_max=FLT_MAX,
                         most_depth=MOST_DEPTH, most_shared_paths=MOST_SHARED_PATHS,
+                        few_shared_paths=FEW_SHARED_PATHS, most_shared_reads=MOST_SHARED_READS,
                         whole_scalars=WHOLE_SCALARS, whole_scalars_f32=WHOLE_SCALARS_F32, scaled=SCALED,
                         short_row=SHORT_ROW, slight_row=SLIGHT_ROW,
                         row_operations=ROW_OPERATIONS,
@@ -1204,7 +1213,8 @@ def worth_alone(expression: Expression) -> bool:
 
 def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = False,
                  in_one_run: bool = True, skip: set[int] | None = None,
-                 held: set[int] | None = None, inexact: bool | None = None) -> tuple[list[Expression], set[int]]:
+                 held: set[int] | None = None, inexact: bool | None = None,
+                 most_paths: int | None = None) -> tuple[list[Expression], set[int]]:
     """Read the expressions off `todo` using Python's `_Finder`, optionally skipping already-planned nodes.
 
     Args:
@@ -1216,6 +1226,7 @@ def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: 
         skip: Node numbers already planned in an earlier pass of this computation, or None.
         held: Optional explicit set of held node numbers instead of refcount inspection.
         inexact: Whether clean-room inexact math steps are eligible. Defaults to `_inexact_enabled`.
+        most_paths: What an expression with shared intermediates is limited to. Defaults to `MOST_SHARED_PATHS`.
 
     Returns:
         (the expressions found, the numbers of the nodes inside them).
@@ -1236,7 +1247,8 @@ def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: 
         shared = {number: count for number, count in finder.uses.items()
                   if count >= 2 and number not in finder.held and number not in finder.skip}
         if shared:
-            found = _share(found, shared, in_one_run, finder.inside)
+            found = _share(found, shared, in_one_run, finder.inside,
+                           MOST_SHARED_PATHS if most_paths is None else most_paths)
     return found, finder.inside
 
 
@@ -1256,7 +1268,7 @@ def _has_non_dense_operand(todo: list[Node]) -> bool:
 
 
 def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = False,
-         in_one_run: bool = True) -> tuple[list[Expression], set[int]]:
+         in_one_run: bool = True, most_paths: int | None = None) -> tuple[list[Expression], set[int]]:
     """Read the expressions off the nodes one computation is about to take.
 
     Args:
@@ -1271,6 +1283,7 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = F
             nothing else, is put inside that expression (`_share`).
         in_one_run: When `share` is True, whether sharing is limited to expressions whose operands are all known
             to lie in one run of memory.
+        most_paths: What an expression with shared intermediates is limited to. Defaults to `MOST_SHARED_PATHS`.
 
     Returns:
         (the expressions of two operations or more, with those of one
@@ -1279,7 +1292,7 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = F
         another.
     """
     if (_symbolic_enabled or _compressed_ops_enabled) and _has_non_dense_operand(todo):
-        expressions, inside = _find_python(todo, fewest, alone, share, in_one_run)
+        expressions, inside = _find_python(todo, fewest, alone, share, in_one_run, most_paths=most_paths)
         for expression in expressions:
             terms = list(terms_of(expression.term))
             if expression.signature is None:
@@ -1297,8 +1310,8 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = F
         return expressions, inside
     core = _reading_core()
     if core is not None:
-        return core.find(todo, fewest, alone, share, in_one_run)
-    return _find_python(todo, fewest, alone, share, in_one_run)
+        return core.find(todo, fewest, alone, share, in_one_run, MOST_SHARED_PATHS if most_paths is None else most_paths)
+    return _find_python(todo, fewest, alone, share, in_one_run, most_paths=most_paths)
 
 
 def _number(node: Node) -> int:
@@ -1727,7 +1740,7 @@ def tile(term: Term, library: dict[str, list[Entry]],
     best: dict[int, tuple[int, Tile | None]] = {}
     total = _passes(term, library, best, stop)
     tiles: dict[int, Tile] = {}
-    _collect(term, best, tiles)
+    _collect(term, best, tiles, set())
     return total, tiles
 
 
@@ -1802,14 +1815,19 @@ def _may_fit(heads: tuple[str, ...], found: tuple[str, ...]) -> bool:
     return True
 
 
-def _collect(part: Term, best: dict[int, tuple[int, Tile | None]], tiles: dict[int, Tile]) -> None:
+def _collect(part: Term, best: dict[int, tuple[int, Tile | None]], tiles: dict[int, Tile], seen: set[int]) -> None:
     """Walk the chosen tiling from a term down, collecting its tiles.
 
     Args:
         part: A term of the expression.
         best: What `_passes` found.
         tiles: The tiles by the number of the node at each one's top; grows.
+        seen: The identities of the terms collected so far; grows. A term under two others (`_share`) is walked
+            once, or a chain of shared intermediates would be walked twice as often for each it is long.
     """
+    if id(part) in seen:
+        return
+    seen.add(id(part))
     chosen = best[id(part)][1]
     if chosen is None:
         below = [operand for operand in part.operands if type(operand) is Term]
@@ -1817,7 +1835,7 @@ def _collect(part: Term, best: dict[int, tuple[int, Tile | None]], tiles: dict[i
         tiles[part.node.number] = chosen
         below = [vector for vector in chosen.shape.vectors if type(vector) is Term]
     for operand in below:
-        _collect(operand, best, tiles)
+        _collect(operand, best, tiles, seen)
 
 
 # ---- The library: one kernel per shape, each shape read off its kernel's own oracle. ----
@@ -2021,6 +2039,8 @@ RESULT, BUFFERS = -1, -2
 # many arrays, the kernels' names, where each thing read is among the expression's operands). At most this many.
 _RECIPES: dict[tuple, tuple] = {}
 RECIPE_LIMIT = 4096
+# Whether an expression with an intermediate inside it makes a program larger than `_fused` takes, by the same key.
+_TOO_LARGE: dict[tuple, bool] = {}
 # Cached `_fused.compile_program` capsules keyed by `(steps, arrays, numbers_given)`.
 _COMPILED_PROGRAMS: dict[tuple, Any] = {}
 
@@ -6082,8 +6102,10 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
     if large and _has_float_expression(todo, effective_skip):
         # Before the expressions are read: a product a sum along rows adds is computed with the sum, not by itself.
         row_sums = _short_row_sums(todo, skip=effective_skip)
-        expressions, _ = (_find_python(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, skip=effective_skip)
-                          if effective_skip else find(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN))
+        expressions = _read(todo, effective_skip, MOST_SHARED_PATHS)
+        if _too_large(expressions, _inexact_enabled):
+            del expressions  # They hold nodes, and what holds a node is counted (`held_among`).
+            expressions = _read(todo, effective_skip, FEW_SHARED_PATHS)
         for total, product, stack, columns in row_sums:
             _plan_row_sum(total, product, stack, columns, planned)
         for expression in expressions:
@@ -6097,6 +6119,61 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
     if _bitmasks_enabled:
         _plan_bitmasks(todo, planned, dry_run=dry_run, skip=effective_skip)
     return planned if planned.groups or planned.inner or planned.unfused_hints or unknown else None
+
+
+def _read(todo: list[Node], skip: set[int] | None, most_paths: int) -> list[Expression]:
+    """Read the expressions of one computation, as it is planned.
+
+    Args:
+        todo: The pending nodes about to be computed, newest first. The caller's one list of them.
+        skip: Node numbers already planned in an earlier pass of this computation, or None.
+        most_paths: What an expression with shared intermediates is limited to.
+
+    Returns:
+        The expressions.
+    """
+    if skip:
+        return _find_python(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, skip=skip,
+                            most_paths=most_paths)[0]
+    return find(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, most_paths=most_paths)[0]
+
+
+def _too_large(expressions: list[Expression], inexact: bool) -> bool:
+    """Say whether an intermediate put inside its reader made a program larger than `_fused` takes.
+
+    Such a program is not run at all, and every operation of it would be a NumPy call, so the computation is read
+    again with the lower limit. Whether an expression is too large is found by planning it, once for its shape.
+
+    Args:
+        expressions: The expressions of one computation.
+        inexact: Whether inexact steps are eligible for them.
+
+    Returns:
+        True when one of them that has an intermediate inside it is too large.
+    """
+    for expression in expressions:
+        if not expression.shared:
+            continue
+        operations = count_nodes(expression.term)
+        # A program has no more steps or buffers than operations, and reads no more than its operands and them.
+        if operations <= MOST_BUFFERS and operations + len(expression.operands) <= MOST_OPERANDS:
+            continue
+        key = _plan_key(expression, inexact)
+        if key in _RECIPES:
+            continue  # One program computes the whole of it.
+        known = _TOO_LARGE.get(key)
+        if known is None:
+            trial = Plan()
+            _plan_as_read(expression, trial, True, dry_run=True, inexact=inexact)
+            hints = set(trial.unfused_hints.values())
+            known = HINT_PROGRAM_LIMIT in hints
+            if HINT_FLAGGED not in hints:  # With a line left to NumPy, the plan says nothing of the next of its shape.
+                if len(_TOO_LARGE) >= RECIPE_LIMIT:
+                    _TOO_LARGE.clear()
+                _TOO_LARGE[key] = known
+        if known:
+            return True
+    return False
 
 
 def ensure_library() -> bool:
@@ -6159,9 +6236,13 @@ def plan_for_outer(todo: list[Node], inexact: bool = False) -> Plan | None:
     """
     if not ensure_library():
         return None
-    expressions, _ = _find_python(
-        todo, fewest=1, alone=True, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, held=set(), inexact=inexact
-    )
+    for most_paths in (MOST_SHARED_PATHS, FEW_SHARED_PATHS):
+        expressions, _ = _find_python(
+            todo, fewest=1, alone=True, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, held=set(), inexact=inexact,
+            most_paths=most_paths
+        )
+        if not _too_large(expressions, inexact):
+            break
     if not expressions:
         return None
     planned = Plan()
@@ -6368,7 +6449,7 @@ def _one_operation(node: Node) -> Expression | None:
     return Expression(node, Term(read[0], tuple(parts), node), operands, Result.ARRAY, node.shape)
 
 
-def _put_inside(reader: Expression, place: int, made: Expression, times: int) -> Expression | None:
+def _put_inside(reader: Expression, place: int, made: Expression, times: int, most_paths: int) -> Expression | None:
     """Put the expression that gives one of another's arrays inside the other, as a term under each place it is read.
 
     Args:
@@ -6376,14 +6457,17 @@ def _put_inside(reader: Expression, place: int, made: Expression, times: int) ->
         place: The array's place among the reader's operands.
         made: The expression whose root is that array's node.
         times: How often the reader's terms read the array.
+        most_paths: The most operations the tree may have along its paths.
 
     Returns:
         The reader with the array's operations inside it and the array's operands among its own, or None when
-        the tree would be longer along its paths than `MOST_SHARED_PATHS` or deeper than `MOST_DEPTH`.
+        the tree would be longer along its paths than that or deeper than `MOST_DEPTH`, or longer than
+        `FEW_SHARED_PATHS` for an array read more than `MOST_SHARED_READS` times.
     """
     known: dict[int, tuple[int, int]] = {}
     outer, inner = _paths(reader.term, known), _paths(made.term, known)
-    if outer[0] + times * inner[0] > MOST_SHARED_PATHS or outer[1] + inner[1] > MOST_DEPTH:
+    paths = outer[0] + times * inner[0]
+    if paths > most_paths or (paths > FEW_SHARED_PATHS and times > MOST_SHARED_READS) or outer[1] + inner[1] > MOST_DEPTH:
         return None
     operands = list(reader.operands)
     at = {id(operand): index for index, operand in enumerate(operands)}
@@ -6400,7 +6484,7 @@ def _put_inside(reader: Expression, place: int, made: Expression, times: int) ->
 
 
 def _share(expressions: list[Expression], shared: dict[int, int], in_one_run: bool = True,
-           inside: set[int] | None = None) -> list[Expression]:
+           inside: set[int] | None = None, most_paths: int = MOST_SHARED_PATHS) -> list[Expression]:
     """Put each intermediate that one expression alone reads, more than once, inside that expression.
 
     The readers of expressions make an operand of anything read twice, since a tree has one reader for each
@@ -6419,6 +6503,7 @@ def _share(expressions: list[Expression], shared: dict[int, int], in_one_run: bo
             that nothing else holds.
         in_one_run: Whether to merge only when every operand of both expressions is known to lie in one run.
         inside: When given, gains the node number of each intermediate put inside another expression.
+        most_paths: The most operations a merged tree may have along its paths.
 
     Returns:
         The expressions, fewer where one was put inside another; each merged expression records how many
@@ -6471,7 +6556,7 @@ def _share(expressions: list[Expression], shared: dict[int, int], in_one_run: bo
                             continue
                     elif not all(map(_in_one_run, made.operands)):
                         continue
-                merged = _put_inside(reader, place, made, counts[place])
+                merged = _put_inside(reader, place, made, counts[place], most_paths)
                 if merged is None:
                     continue
                 counts = None
@@ -6678,6 +6763,20 @@ def _signature(part: Term | Leaf, seen: dict[int, int] | None = None) -> tuple:
         return (None, found)
     seen[id(part)] = len(seen)
     return (part.op, *[_signature(operand, seen) for operand in part.operands])
+
+
+def _plan_key(expression: Expression, inexact: bool) -> tuple:
+    """Return what the plan of an expression is remembered by.
+
+    Args:
+        expression: The expression.
+        inexact: Whether inexact steps are eligible for it.
+
+    Returns:
+        That, the type and the kind of its result, and the signature of its tree.
+    """
+    signature = expression.signature if expression.signature is not None else _signature(expression.term)
+    return inexact, expression.root.dtype, expression.result, signature
 
 
 def _remember(key: tuple, expression: Expression, steps: tuple, arrays: int, names: tuple[str, ...],
@@ -7070,7 +7169,7 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False, 
     top, root = expression.term, expression.root
     stores = expression.result == Result.STORE
     dtype = root.dtype
-    key = (use_inexact, dtype, expression.result, expression.signature if expression.signature is not None else _signature(top))
+    key = _plan_key(expression, use_inexact)
     if _replayed(expression, key, planned, dry_run=dry_run):
         return
     if dtype == FLOAT32:
