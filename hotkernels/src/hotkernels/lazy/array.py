@@ -959,6 +959,9 @@ def gather(*arrays: Any) -> tuple:
     for array in arrays:
         if isinstance(array, LazyArray):
             array._expose()
+    rebuilt = [node for array in arrays if isinstance(array, LazyArray) and (node := array._node).pending]
+    if rebuilt:
+        evaluate.compute(rebuilt, trigger)
     return tuple(compressed.materialize_node(array._node, expose=True) if isinstance(array, LazyArray) else array
                  for array in arrays)
 
@@ -2162,8 +2165,14 @@ def _foreign_ufunc(ufunc: np.ufunc, method: str, inputs: tuple, out: tuple | Non
     lazies = _lazies_in((inputs, out, kwargs))
     _hand_out(call, _strict(inputs, out, kwargs), True, [lazy._node for lazy in lazies],
               f"{call} hands a lazy array to another library's ufunc: call .gather() on it first")
+    rebuilt = []
     for lazy in lazies:
         lazy._expose()
+        node = lazy._node
+        if node.pending:
+            rebuilt.append(node)
+    if rebuilt:
+        evaluate.compute(rebuilt, Trigger(graph.NEEDED, call))
     val_inputs = _valued(inputs)
     val_kwargs = _valued(kwargs)
     val_out = None
@@ -2194,8 +2203,14 @@ def _foreign_array_function(func: Callable[..., Any], args: tuple, kwargs: dict)
     lazies = _lazies_in((args, kwargs))
     _hand_out(call, _strict(args, kwargs), True, [lazy._node for lazy in lazies],
               f"{call} hands a lazy array to another library's function: call .gather() on it first")
+    rebuilt = []
     for lazy in lazies:
         lazy._expose()
+        node = lazy._node
+        if node.pending:
+            rebuilt.append(node)
+    if rebuilt:
+        evaluate.compute(rebuilt, Trigger(graph.NEEDED, call))
     return func(*_valued(args), **_valued(kwargs))
 
 
@@ -3491,7 +3506,8 @@ class LazyArray:
         compressed.materialize_node(cell_node, expose=True)
         seen = self._seen
         if type(seen) is tuple and seen[1] is not cell_node:
-            if (self._steps and seen[1].rep != 0 and cell_node.rep == 0
+            if (self._steps and seen[1].rep != compressed.RepKind.DENSE
+                    and cell_node.rep == compressed.RepKind.DENSE
                     and type(seen[1].value) is not compressed.Broadcast):
                 # Do not materialize a stale symbolic view node into a disjoint buffer.
                 return

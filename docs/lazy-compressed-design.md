@@ -106,7 +106,7 @@ flowchart TD
 | `bitmask-bitwise` | `COMPRESSED` | `BITMASK` | `&`, `\|`, `^`, and `~` operate on `uint64` words directly; `~` masks trailing padding bits to 0. |
 | `bitmask-reduce` | `COMPRESSED` | `BITMASK` | `any`, `all`, `count_nonzero`, and `bool` `sum` run on `uint64` words via word-OR/AND and `popcnt`. |
 | `bitmask-select` | `COMPRESSED` | `BITMASK` | `nonzero`, `flatnonzero`, `x[mask]`, `where`, and masked `setitem` read packed mask words directly. |
-| `symbolic-const-reduce` | `COMPRESSED` | `SYMBOLIC` | `min`, `max`, `any`, `all`, and `count_nonzero` on non-empty `Constant` run in O(1). `sum` runs in O(1) only for exact `0.0`, `-0.0` (empty returns `+0.0`), `±inf`, `NaN`, or integer and exact power-of-two values where partial sums stay exact. |
+| `symbolic-const-reduce` | `COMPRESSED` | `SYMBOLIC` | `min`, `max`, `any`, `all`, and `count_nonzero` on non-empty `Constant` run in O(1). `sum` runs in O(1) only for exact `0.0`, `-0.0` (empty returns `+0.0`), `±inf`, `NaN`, or integer-valued floats whose fill and product stay within exact integer precision (`2^53` for `float64`, `2^24` for `float32`, `2^11` for `float16`). |
 | `symbolic-arange-sum-int` | `COMPRESSED` | `SYMBOLIC` | Closed-form integer `sum` on `Arange` when intermediate arithmetic cannot overflow. |
 | `dict-palette-ufunc` | `COMPRESSED` | `DICTIONARY` | Unary and scalar elementwise ufuncs apply to `palette` in O(`\|D\|`). Bit-exact for all dtypes including NaN payloads and `-0.0`; guarded by `palette_exact` for FP warnings. |
 | `dict-set-ops` | `COMPRESSED` | `DICTIONARY` | `unique`, `isin`, `min`, `max`, `any`, and `all` run in O(`\|D\|`) when `palette_exact=True`. |
@@ -374,7 +374,7 @@ All numbers below come from `uv run python -m prototypes.lazy.programs.tabular_b
 - **RLE reductions clear 10x by a wide margin:** At `R/N = 0.001`, `rle sum` hits **65.3x / 133.4x**, `rle min+max` **181.7x / 370.9x**, `rle unique` **520.6x / 872.4x**, and unmaterialized `RLELinear` `cumsum` **5,881x / 14,678x**.
 - **`dict int64 sum` is one pass or none:** With `uint8` codes and at most 16 `int64` palette entries that span at most 255, a byte shuffle sums the codes in one pass, **7.8x** NumPy on Apple M1 Pro and **19.5x** on i5-14600KF. Any other palette counts its codes once (4.8 ms and 4.1 ms, against 2.8 ms and 5.8 ms for the dense sum), and every later `sum` uses the cached counts (**210.4x / 301.8x**). Float64 dictionary and RLE sums stay rejected under default bit-exact mode (`dict-sum-f64`, `rle-sum-f64`).
 - **Prefix probe rejection takes 3–4 µs:** Scaling the `encode_dictionary` probe cap by `probe_n * max_ratio` (with a 4x margin for sampling variance) rejects 16M high-cardinality `float64` arrays in **0.003–0.004 ms** with zero full-array pass.
-- **Bit-exact `np.unique` signed-zero guard:** NumPy's `np.unique` retains the sign of the first `-0.0`/`+0.0` encountered in sort order. Unsorted float dictionary palettes fall back to dense NumPy on `np.unique` to preserve exact `-0.0` sign bits.
+- **Bit-exact `np.unique` signed-zero and NaN guard:** NumPy's `np.unique` retains the sign of the first `-0.0`/`+0.0` encountered in sort order. Unsorted float dictionary palettes and float `RLE` arrays containing both `-0.0` and `+0.0` or multiple distinct NaN bit patterns fall back to dense NumPy on `np.unique`.
 
 ## Native measurements: bitpacked integers and ALP spike (#597)
 
