@@ -267,15 +267,19 @@ def finish_signal_guard(sig_token: int, guard_depth: int) -> list[tuple[int, Any
     if threading.get_ident() != _MAIN_THREAD_ID:
         return []
     saved_map: dict[int, Any] | None = None
-    if _signal_guard_depth > guard_depth:
-        _signal_guard_depth = guard_depth
+    try:
+        if _signal_guard_depth > guard_depth:
+            _signal_guard_depth = guard_depth
+            if _signal_guard_depth == 0:
+                saved = list(_saved_signal_handlers.items())
+                _saved_signal_handlers.clear()
+                saved_map = dict(saved)
+                _restore_signal_handlers(saved)
+    finally:
+        if sig_token and _signal_defer_depth > 0:
+            _signal_defer_depth -= 1
         if _signal_guard_depth == 0:
-            saved = list(_saved_signal_handlers.items())
-            _saved_signal_handlers.clear()
-            _restore_signal_handlers(saved)
-            saved_map = dict(saved)
-    if sig_token and _signal_defer_depth > 0:
-        _signal_defer_depth -= 1
+            _signal_defer_depth = 0
     if _signal_defer_depth > 0 or not _deferred_signals:
         return []
     queued_sigs = list(_deferred_signals)
