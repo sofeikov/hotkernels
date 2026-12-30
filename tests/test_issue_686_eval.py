@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import warnings
+import weakref
 from typing import Any, Iterator
 
 import numpy
@@ -473,6 +474,38 @@ def test_bug3_errstate_log_gathered_outside_block(plain_env: tuple[Any, str]) ->
         r = lnp.asarray(numpy.ones(LARGE_SIZE)) / lnp.asarray(numpy.zeros(LARGE_SIZE))
     r.gather()
     assert any("divide by zero" in msg for msg in messages)
+
+
+def test_bug3_errstate_call_callback_not_retained_in_caches(fused_env: tuple[Any, str]) -> None:
+    """An `errstate(call=...)` callback and any large array it captures are collected after gather.
+
+    Regression test ensuring neither `fuse._watched` nor `graph._last_errstate`
+    pins `_ErrState.call` closures across tests or pool runs.
+
+    Args:
+        fused_env: Fused lazy namespace and core mode.
+    """
+    lnp, _ = fused_env
+
+    def run_once() -> tuple[weakref.ref[Any], weakref.ref[Any]]:
+        """Create a callback capturing a large array, gather under it, and return weakrefs."""
+        captured = numpy.ones(LEND_SIZE, dtype=numpy.float64)
+        seen: list[int] = []
+
+        def callback(kind: str, flag: int) -> None:
+            """Reference `captured` so retaining `callback` would pin the array."""
+            seen.append(captured.size)
+
+        with numpy.errstate(divide="call", call=callback):
+            out = (lnp.asarray(numpy.ones(LARGE_SIZE)) / lnp.asarray(numpy.zeros(LARGE_SIZE))).gather()
+        assert numpy.all(numpy.isposinf(out))
+        assert seen == [LEND_SIZE]
+        return weakref.ref(callback), weakref.ref(captured)
+
+    cb_ref, arr_ref = run_once()
+    gc.collect()
+    assert cb_ref() is None, "errstate callback leaked in module cache"
+    assert arr_ref() is None, "array captured by errstate callback leaked in module cache"
 
 
 # ---------------------------------------------------------------------------

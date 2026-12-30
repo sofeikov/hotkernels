@@ -1174,7 +1174,9 @@ def errstate() -> dict:
         modes = np.geterr()
         call = np.geterrcall() if any(mode in _ERR_CALL_MODES for mode in modes.values()) else None
         found = _ErrState(modes, call)
-        _last_errstate = (settings, found)
+        # Never cache callback-bearing settings globally so user closures and captured arrays can be freed.
+        if call is None:
+            _last_errstate = (settings, found)
     return found
 
 
