@@ -14,3 +14,9 @@ Target: AMD EPYC 9B45 (Zen 5, `c4d-standard-8`, `threads_per_core=1`). Baseline 
   - `random`: **1.84x** `[1.81 - 1.87]` (peak **2.23x** at `n=4,096`: `405.4 ns` vs `898.1 ns`).
   - `decay`: **1.84x** `[1.83 - 1.86]` (peak **2.22x** at `n=16,384`: `1.6 us` vs `3.5 us`).
   - overall: **RESULT: significantly faster (1.840x, 95% interval 1.827 - 1.854)**.
+
+### v2 — SIMD lane-patching for NaN/underflow in `.Lvec32_patch` (#677 Bug 3)
+- Kept `.Lvec32` fast path unchanged (only jump to `.Lvec32_patch` instead of `.Lvec32_slow`).
+- Saved original inputs in free `zmm28..zmm29`, sanitized special lanes via `knotw`/`vmovaps{k}{z}` to `+0.0f`, handled pure underflow (`0xc2d00001 <= bits <= 0xff7fffff`, deferring `FE_UNDERFLOW` via `r11d` to `.Ldone`) and NaNs (`vaddps zmm{k}, zmm_orig, zmm_orig`) in SIMD, and patched only remaining `±inf`/transition/overflow lanes via `bsf` loop from stack-saved `zmm28..zmm29`.
+- `judge check exp_inexact_f32 --arch x86_64_avx512 --static-only`: **PASS** (lint, ISA level, symbols, ELF, stack checks).
+- Not executed on native AVX-512 hardware (remote test host is i5-14600KF, AVX2 only).

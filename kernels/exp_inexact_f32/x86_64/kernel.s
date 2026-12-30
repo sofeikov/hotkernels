@@ -44,7 +44,7 @@ exp_inexact_f32:
     vpcmpgtd ymm5, ymm3, ymm14          # |xB| > 87.0f
     vpor    ymm4, ymm4, ymm5
     vptest  ymm4, ymm4
-    jnz     .Lvec16_slow
+    jnz     .Lvec16_patch
 
     vmovaps ymm2, ymm12
     vmovaps ymm3, ymm12
@@ -147,18 +147,136 @@ exp_inexact_f32:
     vzeroupper
     ret
 
-.Lvec16_slow:
-    mov     rcx, 16
-.Lvec16_sl:
-    vmovss  xmm0, [rdi]
-    lea     r10, [rip + .Lvec16_sr]
+.Lvec16_patch:
+    # Save original inputs in SysV red zone (safe even when out == x).
+    vmovups [rsp - 64], ymm0
+    vmovups [rsp - 32], ymm1
+
+    # Recompute per-lane special masks (|x| > 87.0f, incl. inf and NaN).
+    vpcmpgtd ymm4, ymm2, ymm14          # specA
+    vpcmpgtd ymm5, ymm3, ymm14          # specB
+    vmovmskps eax, ymm4
+    vmovmskps ecx, ymm5
+    shl     ecx, 8
+    or      eax, ecx
+    mov     [rsp - 68], eax             # save spec_mask
+
+    # Sanitize special lanes to +0.0f so the vector fast path raises no flags.
+    vandnps ymm0, ymm4, ymm0
+    vandnps ymm1, ymm5, ymm1
+
+    vmovaps ymm2, ymm12
+    vmovaps ymm3, ymm12
+    vfmadd231ps ymm2, ymm0, ymm13
+    vfmadd231ps ymm3, ymm1, ymm13
+    vsubps  ymm4, ymm2, ymm12
+    vsubps  ymm5, ymm3, ymm12
+    vpslld  ymm2, ymm2, 23
+    vpslld  ymm3, ymm3, 23
+    vfnmadd231ps ymm0, ymm4, ymm11
+    vfnmadd231ps ymm1, ymm5, ymm11
+    vfnmadd231ps ymm0, ymm4, ymm10
+    vfnmadd231ps ymm1, ymm5, ymm10
+    vmulps  ymm4, ymm0, ymm0
+    vmulps  ymm5, ymm1, ymm1
+    vbroadcastss ymm6, [rip + .Lc6]
+    vbroadcastss ymm8, [rip + .Lc5]
+    vmovaps ymm7, ymm6
+    vmulps  ymm6, ymm6, ymm4
+    vmulps  ymm7, ymm7, ymm5
+    vaddps  ymm6, ymm6, [rip + .Lc4_v]
+    vaddps  ymm7, ymm7, [rip + .Lc4_v]
+    vfmadd213ps ymm6, ymm4, [rip + .Lc2_v]
+    vfmadd213ps ymm7, ymm5, [rip + .Lc2_v]
+    vmovaps ymm15, ymm8
+    vfmadd213ps ymm8, ymm4, [rip + .Lc3_v]
+    vfmadd213ps ymm15, ymm5, [rip + .Lc3_v]
+    vfmadd231ps ymm6, ymm8, ymm0
+    vfmadd231ps ymm7, ymm15, ymm1
+    vfmadd231ps ymm0, ymm4, ymm6
+    vfmadd231ps ymm1, ymm5, ymm7
+    vaddps  ymm0, ymm0, ymm9
+    vaddps  ymm1, ymm1, ymm9
+    vmulps  ymm0, ymm0, ymm2
+    vmulps  ymm1, ymm1, ymm3
+    vbroadcastss ymm15, [rip + .Labs_mask]
+
+    vmovups ymm2, [rsp - 64]            # orig xA
+    vmovups ymm3, [rsp - 32]            # orig xB
+    mov     r8d, [rsp - 68]             # remaining spec_mask
+
+    # Handle finite pure underflow (0xc2d00001 <= bits <= 0xff7fffff) in SIMD.
+    vbroadcastss ymm8, [rip + .Luf_lo_p1]
+    vpsubd  ymm4, ymm2, ymm8
+    vpsubd  ymm5, ymm3, ymm8
+    vbroadcastss ymm8, [rip + .Luf_span_m1]
+    vpminud ymm6, ymm4, ymm8
+    vpminud ymm7, ymm5, ymm8
+    vpcmpeqd ymm6, ymm6, ymm4           # ufA
+    vpcmpeqd ymm7, ymm7, ymm5           # ufB
+    vmovmskps eax, ymm6
+    vmovmskps ecx, ymm7
+    shl     ecx, 8
+    or      eax, ecx
+    test    eax, eax
+    jz      .Lvec16_p_no_uf
+    vandnps ymm0, ymm6, ymm0            # -> +0.0f
+    vandnps ymm1, ymm7, ymm1
+    not     eax
+    and     r8d, eax
+    vstmxcsr [rsp - 80]                 # avoid repeated underflow microcode assists
+    test    byte ptr [rsp - 80], 0x10   # MXCSR.UE (bit 4) already set?
+    jnz     .Lvec16_p_no_uf
+    vmovss  xmm8, [rip + .Lflt_min]
+    vmulss  xmm8, xmm8, xmm8            # raise FE_UNDERFLOW once
+.Lvec16_p_no_uf:
+
+    # Handle NaNs (|x| > 0x7f800000) in SIMD via masked x + x (quiets sNaN + FE_INVALID).
+    vbroadcastss ymm8, [rip + .Linf_bits]
+    vandps  ymm4, ymm2, ymm15
+    vandps  ymm5, ymm3, ymm15
+    vpcmpgtd ymm6, ymm4, ymm8           # nanA
+    vpcmpgtd ymm7, ymm5, ymm8           # nanB
+    vmovmskps eax, ymm6
+    vmovmskps ecx, ymm7
+    shl     ecx, 8
+    or      eax, ecx
+    test    eax, eax
+    jz      .Lvec16_p_no_nan
+    vandps  ymm4, ymm2, ymm6
+    vandps  ymm5, ymm3, ymm7
+    vaddps  ymm4, ymm4, ymm4
+    vaddps  ymm5, ymm5, ymm5
+    vblendvps ymm0, ymm0, ymm4, ymm6
+    vblendvps ymm1, ymm1, ymm5, ymm7
+    not     eax
+    and     r8d, eax
+.Lvec16_p_no_nan:
+
+    vmovups [rsi], ymm0
+    vmovups [rsi + 32], ymm1
+
+    # Patch only remaining special lanes (±inf, transition bands, overflow).
+    test    r8d, r8d
+    jz      .Lvec16_p_done
+    mov     ecx, r8d
+.Lvec16_p_loop:
+    bsf     r9d, ecx
+    lea     r8d, [rcx - 1]
+    and     ecx, r8d
+    vmovss  xmm0, [rsp - 64 + r9*4]
+    mov     [rsp - 80], r9
+    lea     r10, [rip + .Lvec16_p_ret]
     jmp     .Lscalar
-.Lvec16_sr:
-    vmovss  [rsi], xmm0
-    add     rdi, 4
-    add     rsi, 4
-    dec     rcx
-    jnz     .Lvec16_sl
+.Lvec16_p_ret:
+    mov     r9, [rsp - 80]
+    vmovss  [rsi + r9*4], xmm0
+    test    ecx, ecx
+    jnz     .Lvec16_p_loop
+
+.Lvec16_p_done:
+    add     rdi, 64
+    add     rsi, 64
     sub     rdx, 16
     cmp     rdx, 16
     jae     .Lvec16
@@ -280,6 +398,9 @@ exp_inexact_f32:
 .Lc6:         .long 0x3ab6d9f2
 .Lflt_max:    .long 0x7f7fffff
 .Lflt_min:    .long 0x00800000
+.Luf_lo_p1:   .long 0xc2d00001
+.Luf_span_m1: .long 0x3caffffe
+.Linf_bits:   .long 0x7f800000
 .p2align 3
 .Linv_ln2_d:    .quad 0x3ff71547652b82fe
 .Lmagic_bias_d: .quad 0x43380000000003ff

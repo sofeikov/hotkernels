@@ -17,6 +17,8 @@
 .type sin_inexact_f32, @function
 .p2align 4
 sin_inexact_f32:
+    push    r12
+    xor     r12d, r12d                  # sticky deferred flags: bit0=INVALID, bit1=UNDERFLOW
     vbroadcastss ymm15, [rip + .Labs_mask]
     vbroadcastss ymm14, [rip + .Lfast_lim_m1]
     vbroadcastss ymm13, [rip + .Linv_pi2]
@@ -33,7 +35,7 @@ sin_inexact_f32:
     vandps  ymm0, ymm0, ymm15           # ax = |x|
     vpcmpgtd ymm1, ymm0, ymm14          # ax >= 16384.0f
     vptest  ymm1, ymm1
-    jnz     .Lvec8_slow
+    jnz     .Lvec8_patch
 
     vmovaps ymm1, ymm12
     vfmadd231ps ymm1, ymm0, ymm13       # km
@@ -117,21 +119,262 @@ sin_inexact_f32:
     jnz     .Ltail_loop
 
 .Ldone:
+    test    r12d, 1
+    jz      .Ldone_no_inv
+    vxorps  xmm0, xmm0, xmm0
+    vdivss  xmm0, xmm0, xmm0            # raise deferred FE_INVALID once
+.Ldone_no_inv:
+    test    r12d, 2
+    jz      .Ldone_no_uf
+    vmovss  xmm0, [rip + .Lflt_min]
+    vmulss  xmm0, xmm0, xmm0            # raise deferred FE_UNDERFLOW once
+.Ldone_no_uf:
+    pop     r12
     vzeroupper
     ret
 
-.Lvec8_slow:
-    mov     rcx, 8
-.Lvec8_sl:
-    vmovss  xmm0, [rdi]
-    lea     r10, [rip + .Lvec8_sr]
+.Lvec8_patch:
+    # Reload signed original inputs before any store (safe even when out == x).
+    vmovups ymm0, [rdi]
+    vmovups [rsp - 64], ymm0
+    vandps  ymm1, ymm0, ymm15           # ax = |x|
+    vpcmpgtd ymm2, ymm1, ymm14          # ge16: |x| >= 16384.0f (incl inf, NaN)
+    vbroadcastss ymm3, [rip + .Lmed_lim_m1]
+    vpcmpgtd ymm3, ymm1, ymm3           # huge: |x| >= 2^28 (incl inf, NaN)
+    vmovmskps eax, ymm2
+    vmovmskps ecx, ymm3
+    mov     [rsp - 76], ecx             # save huge_mask
+    cmp     eax, ecx
+    jne     .Lvec8_p_f64
+
+    # --- Path A: f32 fast path (only huge/inf/NaN lanes sanitized to +0.0f) ---
+    vandnps ymm0, ymm3, ymm0
+    vandps  ymm4, ymm0, [rip + .Lsign_bit_v]
+    vandps  ymm0, ymm0, ymm15
+    vmovaps ymm1, ymm12
+    vfmadd231ps ymm1, ymm0, ymm13
+    vsubps  ymm2, ymm1, ymm12
+    vpslld  ymm3, ymm1, 31
+    vpsrad  ymm3, ymm3, 31
+    vpcmpeqd ymm5, ymm5, ymm5
+    vpxor   ymm3, ymm3, ymm5
+    vpslld  ymm5, ymm1, 30
+    vandps  ymm5, ymm5, [rip + .Lsign_bit_v]
+    vxorps  ymm4, ymm4, ymm5
+    vfnmadd231ps ymm0, ymm2, ymm11
+    vfnmadd231ps ymm0, ymm2, [rip + .Lpi2_2_v]
+    vxorps  ymm5, ymm5, ymm5
+    vsubps  ymm5, ymm5, ymm2
+    vmulps  ymm6, ymm5, [rip + .Lpi2_3_v]
+    vaddps  ymm7, ymm0, ymm6
+    vsubps  ymm8, ymm7, ymm0
+    vsubps  ymm9, ymm7, ymm8
+    vsubps  ymm0, ymm0, ymm9
+    vsubps  ymm6, ymm6, ymm8
+    vaddps  ymm0, ymm0, ymm6
+    vfnmadd231ps ymm0, ymm2, [rip + .Lpi2_4_v]
+    vaddps  ymm5, ymm7, ymm0
+    vsubps  ymm7, ymm7, ymm5
+    vaddps  ymm0, ymm7, ymm0
+    vmulps  ymm2, ymm5, ymm5
+    vmulps  ymm6, ymm2, ymm2
+    vmulps  ymm7, ymm5, ymm2
+    vmovaps ymm8,  [rip + .Lc10_v]
+    vblendvps ymm8,  ymm8,  [rip + .Ls9_v], ymm3
+    vmovaps ymm9,  [rip + .Lc6_v]
+    vblendvps ymm9,  ymm9,  [rip + .Ls5_v], ymm3
+    vfmadd213ps ymm8, ymm6, ymm9
+    vmovaps ymm9,  [rip + .Lc8_v]
+    vblendvps ymm9,  ymm9,  [rip + .Ls7_v], ymm3
+    vmovaps ymm10, [rip + .Lc4_v]
+    vblendvps ymm10, ymm10, [rip + .Ls3_v], ymm3
+    vfmadd213ps ymm9, ymm6, ymm10
+    vfmadd213ps ymm8, ymm2, ymm9
+    vmulps  ymm2, ymm2, [rip + .Lneg_half_v]
+    vmovaps ymm10, [rip + .Lone_v]
+    vaddps  ymm9, ymm10, ymm2
+    vsubps  ymm10, ymm10, ymm9
+    vaddps  ymm10, ymm10, ymm2
+    vfnmadd231ps ymm10, ymm5, ymm0
+    vblendvps ymm2, ymm9, ymm5, ymm3
+    vblendvps ymm6, ymm6, ymm7, ymm3
+    vblendvps ymm0, ymm10, ymm0, ymm3
+    vfmadd231ps ymm0, ymm6, ymm8
+    vaddps  ymm0, ymm2, ymm0
+    vxorps  ymm0, ymm0, ymm4
+    jmp     .Lvec8_p_specials
+
+    # --- Path B: vectorized float64 3-term Cody-Waite for |x| < 2^28 ---
+.Lvec8_p_f64:
+    # Defer FE_UNDERFLOW if any lane is a nonzero subnormal (0 < |x| < 2^-126).
+    vbroadcastss ymm4, [rip + .Lint_one_v]
+    vpsubd  ymm4, ymm1, ymm4
+    vbroadcastss ymm5, [rip + .Lsub_span_m1]
+    vpminud ymm5, ymm4, ymm5
+    vpcmpeqd ymm5, ymm5, ymm4
+    vptest  ymm5, ymm5
+    jz      .Lvec8_p_f64_nosub
+    or      r12d, 2                     # defer FE_UNDERFLOW
+.Lvec8_p_f64_nosub:
+
+    vandnps ymm0, ymm3, ymm1            # sanitized ax
+    vcvtps2pd ymm4, xmm0                # lanes 0..3
+    vextractf128 xmm1, ymm0, 1
+    vcvtps2pd ymm5, xmm1                # lanes 4..7
+
+    vbroadcastsd ymm10, [rip + .Linv_pi2_d]
+    vmulpd  ymm6, ymm4, ymm10
+    vmulpd  ymm7, ymm5, ymm10
+    vroundpd ymm6, ymm6, 0              # k03
+    vroundpd ymm7, ymm7, 0              # k47
+
+    vbroadcastsd ymm10, [rip + .Lp1_d]
+    vfnmadd231pd ymm4, ymm6, ymm10
+    vfnmadd231pd ymm5, ymm7, ymm10
+    vbroadcastsd ymm10, [rip + .Lp2_d]
+    vfnmadd231pd ymm4, ymm6, ymm10
+    vfnmadd231pd ymm5, ymm7, ymm10
+    vbroadcastsd ymm10, [rip + .Lp3_d]
+    vfnmadd231pd ymm4, ymm6, ymm10      # r03
+    vfnmadd231pd ymm5, ymm7, ymm10      # r47
+
+    # Quadrant flags: pick_sin = ((q & 1) == 0); neg_d = ((q & 2) << 62).
+    vcvtpd2dq xmm6, ymm6
+    vcvtpd2dq xmm7, ymm7
+    vpmovsxdq ymm6, xmm6
+    vpmovsxdq ymm7, xmm7
+    vpcmpeqd ymm14, ymm14, ymm14
+    vpsllq  ymm8, ymm6, 63
+    vpsllq  ymm9, ymm7, 63
+    vpxor   ymm8, ymm8, ymm14           # pick_sin03 (bit 63 = 1 iff q even)
+    vpxor   ymm9, ymm9, ymm14           # pick_sin47
+    vpsllq  ymm6, ymm6, 62
+    vpsllq  ymm7, ymm7, 62
+    vbroadcastsd ymm14, [rip + .Lsign_d]
+    vandpd  ymm6, ymm6, ymm14           # neg_d03
+    vandpd  ymm7, ymm7, ymm14           # neg_d47
+
+    vmulpd  ymm10, ymm4, ymm4           # r2_03
+    vmulpd  ymm11, ymm5, ymm5           # r2_47
+
+    vbroadcastsd ymm14, [rip + .Lds11]
+    vbroadcastsd ymm15, [rip + .Ldc12]
+    vblendvpd ymm12, ymm15, ymm14, ymm8
+    vblendvpd ymm13, ymm15, ymm14, ymm9
+
+    vbroadcastsd ymm14, [rip + .Lds9]
+    vbroadcastsd ymm15, [rip + .Ldc10]
+    vblendvpd ymm0, ymm15, ymm14, ymm8
+    vblendvpd ymm1, ymm15, ymm14, ymm9
+    vfmadd213pd ymm12, ymm10, ymm0
+    vfmadd213pd ymm13, ymm11, ymm1
+
+    vbroadcastsd ymm14, [rip + .Lds7]
+    vbroadcastsd ymm15, [rip + .Ldc8]
+    vblendvpd ymm0, ymm15, ymm14, ymm8
+    vblendvpd ymm1, ymm15, ymm14, ymm9
+    vfmadd213pd ymm12, ymm10, ymm0
+    vfmadd213pd ymm13, ymm11, ymm1
+
+    vbroadcastsd ymm14, [rip + .Lds5]
+    vbroadcastsd ymm15, [rip + .Ldc6]
+    vblendvpd ymm0, ymm15, ymm14, ymm8
+    vblendvpd ymm1, ymm15, ymm14, ymm9
+    vfmadd213pd ymm12, ymm10, ymm0
+    vfmadd213pd ymm13, ymm11, ymm1
+
+    vbroadcastsd ymm14, [rip + .Lds3]
+    vbroadcastsd ymm15, [rip + .Ldc4]
+    vblendvpd ymm0, ymm15, ymm14, ymm8
+    vblendvpd ymm1, ymm15, ymm14, ymm9
+    vfmadd213pd ymm12, ymm10, ymm0      # poly03
+    vfmadd213pd ymm13, ymm11, ymm1      # poly47
+
+    vbroadcastsd ymm14, [rip + .Lneg_half_d]
+    vbroadcastsd ymm15, [rip + .Lone_d]
+    vmovapd ymm0, ymm12
+    vmovapd ymm1, ymm13
+    vfmadd213pd ymm0, ymm10, ymm14      # -0.5 + r2*poly03
+    vfmadd213pd ymm1, ymm11, ymm14      # -0.5 + r2*poly47
+    vfmadd213pd ymm0, ymm10, ymm15      # cos03
+    vfmadd213pd ymm1, ymm11, ymm15      # cos47
+    vmulpd  ymm10, ymm10, ymm4          # r3_03
+    vmulpd  ymm11, ymm11, ymm5          # r3_47
+    vfmadd231pd ymm4, ymm10, ymm12      # sin03
+    vfmadd231pd ymm5, ymm11, ymm13      # sin47
+    vblendvpd ymm4, ymm0, ymm4, ymm8    # res03
+    vblendvpd ymm5, ymm1, ymm5, ymm9    # res47
+    vxorpd  ymm4, ymm4, ymm6
+    vxorpd  ymm5, ymm5, ymm7
+    vcvtpd2ps xmm0, ymm4
+    vcvtpd2ps xmm1, ymm5
+    vinsertf128 ymm0, ymm0, xmm1, 1
+
+    # Restore original sign(x) for sin (preserves sin(-0.0) = -0.0).
+    vmovups ymm1, [rsp - 64]
+    vandps  ymm1, ymm1, [rip + .Lsign_bit_v]
+    vxorps  ymm0, ymm0, ymm1
+
+    # Restore ymm11..ymm15 constants.
+    vbroadcastss ymm15, [rip + .Labs_mask]
+    vbroadcastss ymm14, [rip + .Lfast_lim_m1]
+    vbroadcastss ymm13, [rip + .Linv_pi2]
+    vbroadcastss ymm12, [rip + .Lmagic]
+    vbroadcastss ymm11, [rip + .Lpi2_1]
+
+.Lvec8_p_specials:
+    vmovups ymm2, [rsp - 64]            # orig signed x
+    mov     r8d, [rsp - 76]             # remaining huge_mask
+    vandps  ymm4, ymm2, ymm15           # |orig_x|
+
+    # NaNs -> masked x + x (quiets sNaN + FE_INVALID, preserves payload).
+    vbroadcastss ymm5, [rip + .Linf_bits]
+    vpcmpgtd ymm6, ymm4, ymm5           # nan
+    vmovmskps eax, ymm6
+    test    eax, eax
+    jz      .Lvec8_p_no_nan
+    vandps  ymm7, ymm2, ymm6
+    vaddps  ymm7, ymm7, ymm7
+    vblendvps ymm0, ymm0, ymm7, ymm6
+    not     eax
+    and     r8d, eax
+.Lvec8_p_no_nan:
+
+    # ±inf -> qNaN + deferred FE_INVALID.
+    vpcmpeqd ymm6, ymm4, ymm5           # inf
+    vmovmskps eax, ymm6
+    test    eax, eax
+    jz      .Lvec8_p_no_inf
+    or      r12d, 1                     # defer FE_INVALID
+    vbroadcastss ymm7, [rip + .Lqnan]
+    vblendvps ymm0, ymm0, ymm7, ymm6
+    not     eax
+    and     r8d, eax
+.Lvec8_p_no_inf:
+
+    vmovups [rsi], ymm0
+
+    # Patch only remaining finite |x| >= 2^28 lanes with Payne-Hanek.
+    test    r8d, r8d
+    jz      .Lvec8_p_done
+    mov     ecx, r8d
+.Lvec8_p_loop:
+    bsf     r9d, ecx
+    lea     r8d, [rcx - 1]
+    and     ecx, r8d
+    vmovss  xmm0, [rsp - 64 + r9*4]
+    mov     [rsp - 72], r9
+    lea     r10, [rip + .Lvec8_p_ret]
     jmp     .Lscalar
-.Lvec8_sr:
-    vmovss  [rsi], xmm0
-    add     rdi, 4
-    add     rsi, 4
-    dec     rcx
-    jnz     .Lvec8_sl
+.Lvec8_p_ret:
+    mov     r9, [rsp - 72]
+    vmovss  [rsi + r9*4], xmm0
+    test    ecx, ecx
+    jnz     .Lvec8_p_loop
+
+.Lvec8_p_done:
+    add     rdi, 32
+    add     rsi, 32
     sub     rdx, 8
     cmp     rdx, 8
     jae     .Lvec8
@@ -333,6 +576,12 @@ sin_inexact_f32:
 .p2align 2
 .Labs_mask:    .long 0x7fffffff
 .Lfast_lim_m1: .long 0x467fffff
+.Lmed_lim_m1:  .long 0x4d7fffff
+.Linf_bits:    .long 0x7f800000
+.Lqnan:        .long 0x7fc00000
+.Lflt_min:     .long 0x00800000
+.Lint_one_v:   .long 1
+.Lsub_span_m1: .long 0x007ffffe
 .Linv_pi2:     .long 0x3f22f983
 .Lmagic:       .long 0x4b400000
 .Lpi2_1:       .long 0x3fc90000
@@ -341,6 +590,10 @@ sin_inexact_f32:
 .Lpi2_4:       .long 0x2e85a309
 .p2align 4
 .Lsign_d:     .quad 0x8000000000000000, 0
+.Linv_pi2_d:  .quad 0x3fe45f306dc9c883
+.Lp1_d:       .quad 0x3ff921fb60000000
+.Lp2_d:       .quad 0xbe6777a5c0000000
+.Lp3_d:       .quad 0xbcdee59d9cceba40
 .Lpi2_d:      .quad 0x3ff921fb54442d18
 .Lone_d:      .quad 0x3ff0000000000000
 .Lneg_half_d: .quad 0xbfe0000000000000

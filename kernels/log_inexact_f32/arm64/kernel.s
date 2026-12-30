@@ -46,6 +46,7 @@ _log_inexact_f32:
     ldr     q28, [x9, #192]             // c8
     ldr     q29, [x9, #208]             // c9
     ldr     q30, [x9, #224]             // c10
+    mov     x3, #0                      // sticky deferred flags: bit0=DIV0, bit1=INVALID
 
 // ---------------------------------------------------------------------------
 // Main loop: 8 elements (two 4-lane NEON vectors) per iteration.
@@ -65,7 +66,7 @@ Lvec8:
     orr     v4.16b, v4.16b, v5.16b
     umaxp   v4.4s, v4.4s, v4.4s
     fmov    x10, d4
-    cbnz    x10, Lvec8_slow
+    cbnz    x10, Lvec8_patch
 
     // Center significand around sqrt(2)/2.
     sub     v2.4s, v0.4s, v10.4s        // tmpA
@@ -135,16 +136,151 @@ Lvec8:
     sub     x2, x2, #8
     b       Lvec8
 
-Lvec8_slow:
-    mov     x11, #8
-Lvec8_sl:
-    ldr     s0, [x0], #4
-    adr     x16, Lvec8_sr
+Lvec8_patch:
+    // Save original inputs to stack (safe even when out == x).
+    sub     sp, sp, #32
+    stp     q0, q1, [sp]
+
+    // Recompute special masks and keep them in free regs v22, v31.
+    cmhs    v22.4s, v2.4s, v9.4s        // specA
+    cmhs    v31.4s, v3.4s, v9.4s        // specB
+
+    // Sanitize special lanes to +1.0f (log(1.0f) = +0.0f, zero FP flags).
+    bit     v0.16b, v12.16b, v22.16b
+    bit     v1.16b, v12.16b, v31.16b
+
+    sub     v2.4s, v0.4s, v10.4s
+    sub     v3.4s, v1.4s, v10.4s
+    sshr    v4.4s, v2.4s, #23
+    sshr    v5.4s, v3.4s, #23
+    scvtf   v4.4s, v4.4s
+    scvtf   v5.4s, v5.4s
+    and     v2.16b, v2.16b, v11.16b
+    and     v3.16b, v3.16b, v11.16b
+    add     v2.4s, v2.4s, v10.4s
+    add     v3.4s, v3.4s, v10.4s
+    fsub    v0.4s, v2.4s, v12.4s
+    fsub    v1.4s, v3.4s, v12.4s
+    fmul    v2.4s, v0.4s, v0.4s
+    fmul    v3.4s, v1.4s, v1.4s
+    mov     v6.16b, v28.16b
+    mov     v7.16b, v28.16b
+    mov     v16.16b, v27.16b
+    mov     v17.16b, v27.16b
+    fmla    v6.4s, v30.4s, v2.4s
+    fmla    v7.4s, v30.4s, v3.4s
+    fmla    v16.4s, v29.4s, v2.4s
+    fmla    v17.4s, v29.4s, v3.4s
+    mov     v18.16b, v26.16b
+    mov     v19.16b, v26.16b
+    mov     v20.16b, v25.16b
+    mov     v21.16b, v25.16b
+    fmla    v18.4s, v6.4s, v2.4s
+    fmla    v19.4s, v7.4s, v3.4s
+    fmla    v20.4s, v16.4s, v2.4s
+    fmla    v21.4s, v17.4s, v3.4s
+    mov     v6.16b, v24.16b
+    mov     v7.16b, v24.16b
+    mov     v16.16b, v23.16b
+    mov     v17.16b, v23.16b
+    fmla    v6.4s, v18.4s, v2.4s
+    fmla    v7.4s, v19.4s, v3.4s
+    fmla    v16.4s, v20.4s, v2.4s
+    fmla    v17.4s, v21.4s, v3.4s
+    mov     v18.16b, v15.16b
+    mov     v19.16b, v15.16b
+    fmla    v18.4s, v6.4s, v2.4s
+    fmla    v19.4s, v7.4s, v3.4s
+    fmla    v18.4s, v16.4s, v0.4s
+    fmla    v19.4s, v17.4s, v1.4s
+    fmla    v0.4s, v2.4s, v18.4s
+    fmla    v1.4s, v3.4s, v19.4s
+    fmla    v0.4s, v4.4s, v14.4s
+    fmla    v1.4s, v5.4s, v14.4s
+    fmla    v0.4s, v4.4s, v13.4s
+    fmla    v1.4s, v5.4s, v13.4s
+
+    ldp     q2, q3, [sp]                // reload orig xA, xB
+    ldr     q16, [x9, #240]             // ABS_MASK = 0x7fffffff
+    and     v4.16b, v2.16b, v16.16b     // |xA|
+    and     v5.16b, v3.16b, v16.16b     // |xB|
+
+    // Handle ±0.0f -> -inf + deferred FE_DIVBYZERO in SIMD.
+    cmeq    v6.4s, v4.4s, #0
+    cmeq    v7.4s, v5.4s, #0
+    orr     v17.16b, v6.16b, v7.16b
+    umaxp   v17.4s, v17.4s, v17.4s
+    fmov    x10, d17
+    cbz     x10, Lvec8_p_no_zero
+    orr     x3, x3, #1                  // defer FE_DIVBYZERO
+    ldr     q17, [x9, #272]             // NEG_INF = 0xff800000
+    bit     v0.16b, v17.16b, v6.16b
+    bit     v1.16b, v17.16b, v7.16b
+    bic     v22.16b, v22.16b, v6.16b
+    bic     v31.16b, v31.16b, v7.16b
+Lvec8_p_no_zero:
+
+    // Handle NaNs (|x| > 0x7f800000) in SIMD via masked x + x (quiets sNaN + FE_INVALID).
+    ldr     q17, [x9, #256]             // INF_BITS = 0x7f800000
+    cmhi    v6.4s, v4.4s, v17.4s
+    cmhi    v7.4s, v5.4s, v17.4s
+    and     v18.16b, v2.16b, v6.16b
+    and     v19.16b, v3.16b, v7.16b
+    fadd    v18.4s, v18.4s, v18.4s
+    fadd    v19.4s, v19.4s, v19.4s
+    bit     v0.16b, v18.16b, v6.16b
+    bit     v1.16b, v19.16b, v7.16b
+    bic     v22.16b, v22.16b, v6.16b
+    bic     v31.16b, v31.16b, v7.16b
+
+    // Handle remaining negatives (x < 0, incl. -inf) -> qNaN + deferred FE_INVALID.
+    cmlt    v6.4s, v2.4s, #0
+    cmlt    v7.4s, v3.4s, #0
+    and     v6.16b, v6.16b, v22.16b
+    and     v7.16b, v7.16b, v31.16b
+    orr     v17.16b, v6.16b, v7.16b
+    umaxp   v17.4s, v17.4s, v17.4s
+    fmov    x10, d17
+    cbz     x10, Lvec8_p_no_neg
+    orr     x3, x3, #2                  // defer FE_INVALID
+    ldr     q17, [x9, #288]             // QNAN = 0x7fc00000
+    bit     v0.16b, v17.16b, v6.16b
+    bit     v1.16b, v17.16b, v7.16b
+    bic     v22.16b, v22.16b, v6.16b
+    bic     v31.16b, v31.16b, v7.16b
+Lvec8_p_no_neg:
+
+    stp     q0, q1, [x1]
+
+    // Patch only remaining special lanes (positive subnormals and +inf).
+    orr     v4.16b, v22.16b, v31.16b
+    umaxp   v4.4s, v4.4s, v4.4s
+    fmov    x10, d4
+    cbz     x10, Lvec8_p_done
+
+    ldr     q16, [x9, #304]             // BITW0 = {1, 2, 4, 8}
+    ldr     q17, [x9, #320]             // BITW1 = {16, 32, 64, 128}
+    and     v22.16b, v22.16b, v16.16b
+    and     v31.16b, v31.16b, v17.16b
+    orr     v22.16b, v22.16b, v31.16b
+    addv    s4, v22.4s
+    fmov    w11, s4
+Lvec8_p_loop:
+    rbit    w17, w11
+    clz     w17, w17
+    sub     w10, w11, #1
+    and     w11, w11, w10
+    ldr     s0, [sp, x17, lsl #2]
+    adr     x16, Lvec8_p_ret
     b       Lscalar
-Lvec8_sr:
-    str     s0, [x1], #4
-    subs    x11, x11, #1
-    b.ne    Lvec8_sl
+Lvec8_p_ret:
+    str     s0, [x1, x17, lsl #2]
+    cbnz    w11, Lvec8_p_loop
+
+Lvec8_p_done:
+    add     sp, sp, #32
+    add     x0, x0, #32
+    add     x1, x1, #32
     sub     x2, x2, #8
     b       Lvec8
 
@@ -207,6 +343,16 @@ Ltail_ret:
     b.ne    Ltail_loop
 
 Ldone:
+    cbz     x3, Ldone_no_flags
+    tbz     x3, #0, Ldone_no_div0
+    fmov    s0, #-1.0
+    fmov    s1, wzr
+    fdiv    s0, s0, s1                  // raise deferred FE_DIVBYZERO once
+Ldone_no_div0:
+    tbz     x3, #1, Ldone_no_flags
+    fmov    s0, wzr
+    fdiv    s0, s0, s0                  // raise deferred FE_INVALID once
+Ldone_no_flags:
     ldp     d14, d15, [sp, #48]
     ldp     d12, d13, [sp, #32]
     ldp     d10, d11, [sp, #16]
@@ -297,3 +443,9 @@ Lconst:
     .long 0xbe0795d0, 0xbe0795d0, 0xbe0795d0, 0xbe0795d0   // #192: c8
     .long 0x3e043eb5, 0x3e043eb5, 0x3e043eb5, 0x3e043eb5   // #208: c9
     .long 0xbd9c7423, 0xbd9c7423, 0xbd9c7423, 0xbd9c7423   // #224: c10
+    .long 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff   // #240: ABS_MASK
+    .long 0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000   // #256: INF_BITS
+    .long 0xff800000, 0xff800000, 0xff800000, 0xff800000   // #272: NEG_INF
+    .long 0x7fc00000, 0x7fc00000, 0x7fc00000, 0x7fc00000   // #288: QNAN
+    .long 1, 2, 4, 8                                       // #304: BITW0
+    .long 16, 32, 64, 128                                  // #320: BITW1
