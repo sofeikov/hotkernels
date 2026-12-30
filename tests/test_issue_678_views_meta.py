@@ -334,15 +334,18 @@ def test_bug7_nonzero_view_no_refcount_leak(hk_installed: None) -> None:
     """
     small_mask = (np.arange(SMALL_N) % 2) == 0
     large_mask = (np.arange(MEDIUM_N) % 3) == 0
+    # Baseline refcount for a single local ndarray (2 on Python <=3.13, 1 on 3.14+).
+    sentinel = np.empty((1, 1), dtype=np.intp)
+    single_ref = sys.getrefcount(sentinel)
     for mask in (small_mask, large_mask):
         arr = np.flatnonzero(mask)
         base = arr.base
         assert base is not None
-        # Holding `arr` and local `base` gives refcount 3 (arr->base, local `base`, getrefcount arg).
-        assert sys.getrefcount(base) == 3
+        # Holding `arr` and local `base` gives exactly one extra reference (`arr->base`).
+        assert sys.getrefcount(base) == single_ref + 1
         del arr
-        # After dropping `arr`, only local `base` and getrefcount arg remain.
-        assert sys.getrefcount(base) == 2
+        # After dropping `arr`, only the local `base` binding remains.
+        assert sys.getrefcount(base) == single_ref
 
 
 # ------------------------------------------------------------------ Bug 8
