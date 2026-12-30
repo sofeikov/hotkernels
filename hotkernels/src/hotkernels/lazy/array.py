@@ -19,11 +19,13 @@ strict stand-in raises `NotGathered` there instead.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import math
 import operator
 import sys
+import threading
 import warnings
 import weakref
 from dataclasses import dataclass
@@ -2556,6 +2558,178 @@ def _probe_of(operand: Any) -> Any:
     return rules.probe(operand._node if isinstance(operand, LazyArray) else operand)
 
 
+# Inclusive `(min, max)` integer bounds for each standard NumPy integer dtype, used to
+# fast-path in-range Python `int` assignments without allocating a NumPy probe array.
+_INTEGER_BOUNDS: dict[np.dtype, tuple[int, int]] = {
+    np.dtype(kind): (int(np.iinfo(kind).min), int(np.iinfo(kind).max))
+    for kind in (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64)
+}
+# Magnitude below which a Python `int` always converts to IEEE-754 `float64` without raising
+# `OverflowError` (`2^1000` is well below `DBL_MAX ~= 1.797e308`).
+_SAFE_FLOAT_INT_BOUND = 1 << 1000
+
+
+class _ThreadIgnoreMatcher:
+    """Warning-filter matcher that matches warnings only on the thread that created it."""
+
+    __slots__ = ("_thread_id",)
+
+    def __init__(self, thread_id: int) -> None:
+        """Record the thread whose warnings should be silenced.
+
+        Args:
+            thread_id: Identifier returned by `threading.get_ident()`.
+        """
+        self._thread_id = thread_id
+
+    def match(self, _text: str) -> bool:
+        """Return whether the current thread is the one being silenced.
+
+        Args:
+            _text: Module name passed by Python's warning filter machinery (unused).
+
+        Returns:
+            True when called on `_thread_id`, False on every other thread.
+        """
+        return threading.get_ident() == self._thread_id
+
+
+@contextlib.contextmanager
+def _silent_probe() -> Iterator[None]:
+    """Silence warnings and floating-point flags on this thread during a type probe.
+
+    Delegates to `graph.suppress_warnings()` when available, or installs a
+    thread-scoped warning filter directly, avoiding `warnings.catch_warnings()`
+    so warning deduplication registries are not reset across the process.
+
+    Yields:
+        None, while probe warnings and NumPy floating-point flags are ignored
+        on the calling thread.
+    """
+    suppress = getattr(graph, "suppress_warnings", None)
+    if suppress is not None:
+        with suppress(), np.errstate(all="ignore"):
+            yield
+        return
+    getter = getattr(warnings, "_get_filters", None)
+    filters = warnings.filters if getter is None else getter()
+    entry = ("ignore", None, Warning, _ThreadIgnoreMatcher(threading.get_ident()), 0)
+    filters.insert(0, entry)
+    try:
+        with np.errstate(all="ignore"):
+            yield
+    finally:
+        try:
+            filters.remove(entry)
+        except ValueError:
+            pass
+
+
+def _probe_assignment_value(dtype: np.dtype, value: Any) -> None:
+    """Validate that `value` can be assigned into an element of `dtype` using NumPy.
+
+    Assigns `value` into a fresh 0-d probe array of `dtype` with probe warnings
+    and floating-point flags suppressed on this thread, so NumPy raises its
+    exact `OverflowError`, `ValueError`, or `TypeError` when `value` does not
+    fit while leaving any real cast warnings to the deferred execution.
+
+    Args:
+        dtype: Target array element type.
+        value: Scalar value to test against `dtype`.
+
+    Raises:
+        Exception: NumPy's exact exception when `value` cannot be assigned into `dtype`.
+    """
+    with _silent_probe():
+        probe = np.empty((), dtype)
+        probe[()] = value
+
+
+def _assignment_value_fits(dtype: np.dtype, value: Any) -> bool:
+    """Say whether `value` is valid for a deferred assignment into an array of `dtype`.
+
+    Fast-paths combinations guaranteed not to raise under NumPy's assignment
+    rules (`bool` into any numeric/bool dtype, in-range `int`, `float` into
+    bool/float/complex, `complex` into bool/complex, numeric/bool arrays),
+    and validates any remaining scalar against a 0-d probe array of `dtype` so
+    NumPy's exact exception is raised on the assignment line.
+
+    Args:
+        dtype: Target array element type.
+        value: Value being assigned (scalar, `ndarray`, or `LazyArray`).
+
+    Returns:
+        True when the assignment may be deferred; False when `dtype` or an
+        array `value` is outside `rules.DEFERRED_KINDS` so NumPy must run the
+        assignment eagerly.
+
+    Raises:
+        OverflowError: When an integer or float scalar is out of range for `dtype`.
+        ValueError: When a NaN float or invalid scalar cannot convert to `dtype`.
+        TypeError: When a complex or incompatible scalar cannot convert to `dtype`.
+    """
+    dst_kind = dtype.kind
+    if dst_kind not in rules.DEFERRED_KINDS:
+        return False
+    val_type = type(value)
+    if val_type is bool:
+        return True
+    if val_type is int:
+        if dst_kind == "b":
+            return True
+        if dst_kind in "iu":
+            bounds = _INTEGER_BOUNDS.get(dtype)
+            if bounds is not None and bounds[0] <= value <= bounds[1]:
+                return True
+        elif -_SAFE_FLOAT_INT_BOUND <= value <= _SAFE_FLOAT_INT_BOUND:
+            return True
+        _probe_assignment_value(dtype, value)
+        return True
+    if val_type is float:
+        if dst_kind in "bfc":
+            return True
+        _probe_assignment_value(dtype, value)
+        return True
+    if val_type is complex:
+        if dst_kind in "bc":
+            return True
+        _probe_assignment_value(dtype, value)
+        return True
+    if val_type is np.ndarray:
+        return value.dtype.kind in rules.DEFERRED_KINDS
+    if val_type is LazyArray:
+        node = value._node
+        if node.dtype.kind not in rules.DEFERRED_KINDS:
+            return False
+        if (node.shape == () and not node.pending and node.failure is None
+                and node.rep == compressed.RepKind.DENSE and isinstance(node.value, np.generic)):
+            if node.dtype != dtype and dst_kind in "iu":
+                _probe_assignment_value(dtype, node.value)
+        return True
+    if isinstance(value, np.generic):
+        if value.dtype == dtype:
+            return True
+        if value.dtype.kind in rules.DEFERRED_KINDS and dst_kind in "bfc":
+            return True
+        _probe_assignment_value(dtype, value)
+        return True
+    if isinstance(value, LazyArray):
+        node = value._node
+        if node.dtype.kind not in rules.DEFERRED_KINDS:
+            return False
+        if (node.shape == () and not node.pending and node.failure is None
+                and node.rep == compressed.RepKind.DENSE and isinstance(node.value, np.generic)):
+            if node.dtype != dtype and dst_kind in "iu":
+                _probe_assignment_value(dtype, node.value)
+        return True
+    if isinstance(value, np.ndarray):
+        return value.dtype.kind in rules.DEFERRED_KINDS
+    if isinstance(value, rules.PYTHON_NUMBERS):
+        _probe_assignment_value(dtype, value)
+        return True
+    return False
+
+
 def _types_fit(call: Callable[..., Any], target: "LazyArray", operands: tuple) -> None:
     """Try a write on one-element stand-ins, so that a write of the wrong types raises on its line.
 
@@ -2567,8 +2741,7 @@ def _types_fit(call: Callable[..., Any], target: "LazyArray", operands: tuple) -
     Raises:
         Exception: NumPy's, for a result that cannot be cast into the target.
     """
-    with np.errstate(all="ignore"), warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with _silent_probe():
         call(rules.probe(target._node), *(_probe_of(operand) for operand in operands))
 
 
@@ -2902,7 +3075,7 @@ def _plain_item(target: "LazyArray", index: Any, frame: FrameType) -> "LazyArray
 
 
 def _plain_assignment_fits(target: "LazyArray", index: Any, value: Any) -> bool:
-    """Say whether `x[index] = value` is known to fit without asking NumPy.
+    """Say whether `x[index] = value` is known to fit without asking NumPy for shapes.
 
     Args:
         target: The array assigned into.
@@ -2911,11 +3084,15 @@ def _plain_assignment_fits(target: "LazyArray", index: Any, value: Any) -> bool:
 
     Returns:
         True when the index is one `rules.basic_shape` is sure of, every
-        view between the cell and `target` is plain, and the value's shape
-        broadcasts to the shape selected: the cases where `_assignment_fits`
-        is certain to say yes. False for everything else, which says nothing
-        about the assignment: `_assignment_fits` then asks NumPy, and
+        view between the cell and `target` is plain, the value's shape
+        broadcasts to the shape selected, and the value fits the target's
+        element type. False for everything else, which says nothing about
+        the assignment: `_assignment_fits` or `_write` then asks NumPy, and
         NumPy raises its own error if there is one.
+
+    Raises:
+        Exception: NumPy's, when the index and shape fit but `value` cannot
+            be assigned into `target`'s element type.
     """
     kind = type(index)
     if kind is not int and kind is not slice and kind is not tuple:
@@ -2924,15 +3101,19 @@ def _plain_assignment_fits(target: "LazyArray", index: Any, value: Any) -> bool:
     if not (whole.spec or graph.spec(whole)):
         return False
     held = whole.shape
+    target_dtype = whole.dtype
     for step in target._steps:
         if not step.plain:
             return False
         held = step.shape
+        target_dtype = step.dtype
     selected = rules.basic_shape(held, index)
     if selected is None:
         return False
     shape = _shape_of(value)
-    return shape is not None and rules.broadcasts_into(shape, selected)
+    if shape is None or not rules.broadcasts_into(shape, selected):
+        return False
+    return _assignment_value_fits(target_dtype, value)
 
 
 def _same_index(first: Any, second: Any) -> bool:
@@ -3845,9 +4026,13 @@ class LazyArray:
                     self._cell.node = graph.leaf(copied_arr, "setitem", strict=self._node.strict or value._node.strict,
                                                  exposed=False)
                     return
-            if isinstance(value, (int, float, bool, np.number, np.bool_)):
+            if isinstance(value, (int, float, bool, complex, np.number, np.bool_)):
                 target_dtype = self._node.dtype
-                new_const = compressed.Constant(value, self._node.shape, target_dtype)
+                # Validate and coerce via a 0-d NumPy probe so out-of-range, NaN/Inf, and
+                # incompatible-scalar assignments raise NumPy's exact exception before mutating.
+                probe = np.empty((), target_dtype)
+                probe[()] = value
+                new_const = compressed.Constant(probe[()], self._node.shape, target_dtype)
                 self._cell.node = graph.leaf(new_const, "setitem", strict=self._node.strict, exposed=False,
                                              rep=int(compressed.RepKind.SYMBOLIC))
                 return
@@ -3862,9 +4047,11 @@ class LazyArray:
                     if len(_assignable) >= FIT_MEMORY_LIMIT:
                         _assignable.clear()
                     _assignable.add(key)
-                assign = _AssignThrough(_snapshot_bare(tuple(parts[2])), isinstance(index, tuple))
-                _defer_write(self, "setitem", assign, (value, *parts[1]), sys._getframe(1))
-                return
+                target_dtype = self._steps[-1].dtype if self._steps else self._cell.node.dtype
+                if _assignment_value_fits(target_dtype, value):
+                    assign = _AssignThrough(_snapshot_bare(tuple(parts[2])), isinstance(index, tuple))
+                    _defer_write(self, "setitem", assign, (value, *parts[1]), sys._getframe(1))
+                    return
         _write(operator.setitem, "x[index] = v", (self, index, value), {}, (self,))
 
     def _is_view_at(self, other: "LazyArray", index: Any) -> bool:
@@ -4182,6 +4369,7 @@ def use_core(core: Any) -> None:
     graph.sync_watermark_bytes = None
     graph.add_watermark_bytes = None
     graph.set_flush_armed = None
+    graph.reset_core_after_fork = None
     if _core is not None:
         at_once_below(0)
         call_loops(None)
@@ -4221,6 +4409,7 @@ def use_core(core: Any) -> None:
     graph.sync_watermark_bytes = core.sync_watermark_bytes
     graph.add_watermark_bytes = core.add_watermark_bytes
     graph.set_flush_armed = core.set_flush_armed
+    graph.reset_core_after_fork = getattr(core, "reset_after_fork", None)
     core.small_reads(_compute_for_small)
     _core = core
 
