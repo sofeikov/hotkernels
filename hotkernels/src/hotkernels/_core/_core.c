@@ -862,13 +862,13 @@ steps_now(PyObject *before, PyObject *operation, PyObject *name, PyObject *index
     return all;
 }
 
-/* A lazy array that holds a value and nothing else: the form `LazyArray._cell` describes. `at_once` and `strict`
- * choose which of `array.VALUED` it keeps, which is the kind and the strictness its node will have. It refers to
- * an array or a NumPy scalar and to two constants, so it can be part of no cycle the garbage collector could
- * find, and is not made known to it; `cell_of` does that when the array gets its cell. Steals the reference to
- * `value`. Returns a new reference. */
+/* A lazy array that holds a value and nothing else: the form `LazyArray._cell` describes. `at_once`, `strict`,
+ * and `exposed` choose which of `array.VALUED` it keeps, which is the kind, strictness, and exposed flag its
+ * node will have. It refers to an array or a NumPy scalar and to constants, so it can be part of no cycle the
+ * garbage collector could find, and is not made known to it; `cell_of` does that when the array gets its cell.
+ * Steals the reference to `value`. Returns a new reference. */
 static PyObject *
-lazy_holding(PyObject *value, int at_once, int strict)
+lazy_holding_ex(PyObject *value, int at_once, int strict, int exposed)
 {
     PyObject *lazy = pool_new(&lazy_pool);
     if (lazy == NULL) {
@@ -877,8 +877,15 @@ lazy_holding(PyObject *value, int at_once, int strict)
     }
     SLOT(lazy, lazy_at[L_HELD]) = value;
     SLOT(lazy, lazy_at[L_STEPS]) = Py_NewRef(empty_tuple);
-    SLOT(lazy, lazy_at[L_SEEN]) = Py_NewRef(PyTuple_GET_ITEM(valued, (at_once ? 2 : 0) + (strict ? 1 : 0)));
+    Py_ssize_t idx = (exposed ? 4 : 0) + (at_once ? 2 : 0) + (strict ? 1 : 0);
+    SLOT(lazy, lazy_at[L_SEEN]) = Py_NewRef(PyTuple_GET_ITEM(valued, idx));
     return lazy;
+}
+
+static PyObject *
+lazy_holding(PyObject *value, int at_once, int strict)
+{
+    return lazy_holding_ex(value, at_once, strict, 0);
 }
 
 static PyObject *value_node(PyObject *value, PyObject *name, PyObject *shape, PyObject *dtype, PyObject *strict,
@@ -894,17 +901,21 @@ cell_of(PyObject *lazy)
         return held;
     }
     PyObject *seen = SLOT(lazy, lazy_at[L_SEEN]);
-    if (held == NULL || seen == NULL || !PyTuple_CheckExact(seen) || PyTuple_GET_SIZE(seen) != 2) {
+    Py_ssize_t seen_len = (seen != NULL && PyTuple_CheckExact(seen)) ? PyTuple_GET_SIZE(seen) : -1;
+    if (held == NULL || (seen_len != 2 && seen_len != 3)) {
         PyErr_SetString(PyExc_AttributeError, "a lazy array that was not set up has no cell");
         return NULL;
     }
     PyObject *shape = PyObject_GetAttr(held, s_shape);
     PyObject *dtype = shape ? PyObject_GetAttr(held, s_dtype) : NULL;
-    /* `graph.leaf(value, kind=kind, strict=strict)`. */
+    /* `graph.leaf(value, kind=kind, strict=strict, exposed=exposed)`. */
     PyObject *node = dtype && PyTuple_CheckExact(shape)
         ? value_node(Py_NewRef(held), s_array, shape, dtype, PyTuple_GET_ITEM(seen, 1), zero, NULL, PyTuple_GET_ITEM(seen, 0)) : NULL;
     Py_XDECREF(shape);
     Py_XDECREF(dtype);
+    if (node != NULL && seen_len == 3 && PyTuple_GET_ITEM(seen, 2) == Py_True) {
+        Py_SETREF(SLOT(node, node_at[N_EXPOSED]), Py_NewRef(Py_True));
+    }
     PyObject *cell = node ? new_cell(node) : NULL;
     Py_XDECREF(node);
     if (cell == NULL) {
@@ -923,7 +934,8 @@ cell_of(PyObject *lazy)
     return cell;
 }
 
-/* Return a LazyArray holding `value`, preserving `exposed=True` when `target` is exposed.
+/* Return a bare LazyArray holding `value`, preserving `exposed=True` lazily via `L_SEEN`
+ * when `target` is exposed (without allocating a `_Cell` or `Node`).
  * Steals the reference to `value`. Returns a new reference, or NULL on error. */
 static PyObject *
 lazy_view_holding(PyObject *target, PyObject *value, int strict)
@@ -935,19 +947,14 @@ lazy_view_holding(PyObject *target, PyObject *value, int strict)
         if (t_node != NULL && Py_TYPE(t_node) == Node && SLOT(t_node, node_at[N_EXPOSED]) == Py_True) {
             target_exposed = 1;
         }
+    } else if (t_held != NULL) {
+        PyObject *t_seen = SLOT(target, lazy_at[L_SEEN]);
+        if (t_seen != NULL && PyTuple_CheckExact(t_seen) && PyTuple_GET_SIZE(t_seen) == 3
+            && PyTuple_GET_ITEM(t_seen, 2) == Py_True) {
+            target_exposed = 1;
+        }
     }
-    PyObject *lazy = lazy_holding(value, 1, strict);
-    if (lazy == NULL || !target_exposed) {
-        return lazy;
-    }
-    PyObject *cell = cell_of(lazy);
-    if (cell == NULL) {
-        Py_DECREF(lazy);
-        return NULL;
-    }
-    PyObject *node = SLOT(cell, cell_at[C_NODE]);
-    Py_SETREF(SLOT(node, node_at[N_EXPOSED]), Py_NewRef(Py_True));
-    return lazy;
+    return lazy_holding_ex(value, 1, strict, target_exposed);
 }
 
 /* `array._Step(...)`, with every field given. */
@@ -1062,7 +1069,8 @@ value_of(PyObject *lazy, int *strict)
     PyObject *held = SLOT(lazy, lazy_at[L_HELD]);
     if (held != NULL && Py_TYPE(held) != Cell) {
         PyObject *seen = SLOT(lazy, lazy_at[L_SEEN]);
-        if (seen == NULL || !PyTuple_CheckExact(seen) || PyTuple_GET_SIZE(seen) != 2) {
+        Py_ssize_t seen_len = (seen != NULL && PyTuple_CheckExact(seen)) ? PyTuple_GET_SIZE(seen) : -1;
+        if (seen_len != 2 && seen_len != 3) {
             return Miss;
         }
         *strict = *strict || PyTuple_GET_ITEM(seen, 1) == Py_True;
@@ -4077,10 +4085,12 @@ strict_now(PyObject *target, PyObject *held)
     if (held != NULL) {
         Py_SETREF(SLOT(held, node_at[N_STRICT]), Py_NewRef(Py_True));
     } else if (Py_TYPE(alone) != Cell) {
-        /* Still holding its value alone: the same kind, and strict. */
+        /* Still holding its value alone: the same kind and exposed flag, and strict. */
         PyObject *seen = SLOT(target, lazy_at[L_SEEN]);
         int at_once = PyTuple_GET_ITEM(seen, 0) == at_once_kind;
-        Py_SETREF(SLOT(target, lazy_at[L_SEEN]), Py_NewRef(PyTuple_GET_ITEM(valued, (at_once ? 2 : 0) + 1)));
+        int exposed = PyTuple_GET_SIZE(seen) == 3 && PyTuple_GET_ITEM(seen, 2) == Py_True;
+        Py_SETREF(SLOT(target, lazy_at[L_SEEN]),
+                  Py_NewRef(PyTuple_GET_ITEM(valued, (exposed ? 4 : 0) + (at_once ? 2 : 0) + 1)));
     } else {
         /* The write gave the array its cell on the way. */
         Py_SETREF(SLOT(SLOT(alone, cell_at[C_NODE]), node_at[N_STRICT]), Py_NewRef(Py_True));
@@ -5215,7 +5225,8 @@ number_held(PyObject *operand, int *lazies, int *strict)
         return NULL;
     }
     PyObject *seen = SLOT(operand, lazy_at[L_SEEN]);
-    if (seen == NULL || !PyTuple_CheckExact(seen) || PyTuple_GET_SIZE(seen) != 2) {
+    Py_ssize_t seen_len = (seen != NULL && PyTuple_CheckExact(seen)) ? PyTuple_GET_SIZE(seen) : -1;
+    if (seen_len != 2 && seen_len != 3) {
         return NULL;
     }
     *strict = *strict || PyTuple_GET_ITEM(seen, 1) == Py_True;
@@ -5504,7 +5515,8 @@ set_now(PyObject *target, PyObject *index, PyObject *value)
             /* The part, assigned to itself. Nothing to copy; and the array was told of a strict operand when the
              * part was updated, if it is of the array's own cell, or is told now. */
             PyObject *seen = SLOT(value, lazy_at[L_SEEN]);
-            if (seen != NULL && PyTuple_CheckExact(seen) && PyTuple_GET_SIZE(seen) == 2 && PyTuple_GET_ITEM(seen, 1) == Py_True
+            Py_ssize_t seen_len = (seen != NULL && PyTuple_CheckExact(seen)) ? PyTuple_GET_SIZE(seen) : -1;
+            if ((seen_len == 2 || seen_len == 3) && PyTuple_GET_ITEM(seen, 1) == Py_True
                 && strict_now(target, held) < 0) {
                 goto fail;
             }
@@ -11541,8 +11553,8 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
         return NULL;
     }
     PyObject *generic = PyDict_GetItemString(given, "generic"), *kinds = PyDict_GetItemString(given, "deferred_kinds");
-    if (generic == NULL || !PyType_Check(generic) || kinds == NULL || !PyUnicode_Check(kinds) || PyTuple_GET_SIZE(valued) != 4) {
-        PyErr_SetString(PyExc_TypeError, "setup() takes the type 'generic', the string 'deferred_kinds' and four 'valued'");
+    if (generic == NULL || !PyType_Check(generic) || kinds == NULL || !PyUnicode_Check(kinds) || PyTuple_GET_SIZE(valued) != 8) {
+        PyErr_SetString(PyExc_TypeError, "setup() takes the type 'generic', the string 'deferred_kinds' and eight 'valued'");
         return NULL;
     }
     const char *written = PyUnicode_AsUTF8(kinds);

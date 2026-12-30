@@ -217,7 +217,12 @@ OBJECT_KIND = "O"
 # What a lazy array that holds its value alone keeps where a view keeps what it has seen: the kind and the
 # strictness its node is to have, once something asks for the node. One tuple for each pair, made here once, so
 # that such an array is one object and nothing else. In the order the C core reads them: by kind, then strictness.
-VALUED = tuple((kind, strict) for kind in ("", graph.AT_ONCE) for strict in (False, True))
+# Entries `0..3` are unexposed `(kind, strict)` 2-tuples; entries `4..7` add `exposed=True`
+# as a 3-tuple so views of exposed arrays preserve `exposed=True` without eagerly allocating a `_Cell`.
+VALUED = (
+    tuple((kind, strict) for kind in ("", graph.AT_ONCE) for strict in (False, True))
+    + tuple((kind, strict, True) for kind in ("", graph.AT_ONCE) for strict in (False, True))
+)
 # The ufunc behind each in-place function of the `operator` module that `x op= y` on an array is NumPy's ufunc
 # for, with `out=x`: what `s += v` is for a number, into which nothing is written, and the loop the C core may make
 # the write by. `**=` is not among them: `ndarray.__ipow__` squares for an exponent of 2, as `**` does
@@ -3435,8 +3440,10 @@ class LazyArray:
         """
         held = self._held
         if type(held) is not _Cell:
-            kind, strict = self._seen
-            held = self._held = _Cell(graph.leaf(held, kind=kind, strict=strict))
+            seen = self._seen
+            kind, strict = seen[0], seen[1]
+            exposed = len(seen) == 3 and bool(seen[2])
+            held = self._held = _Cell(graph.leaf(held, kind=kind, strict=strict, exposed=exposed))
             self._seen = None
             _track(self)
         return held
