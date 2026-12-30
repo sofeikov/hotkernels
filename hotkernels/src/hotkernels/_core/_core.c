@@ -2896,6 +2896,12 @@ first_function(PyObject *rule, PyObject *unwrapped, PyObject *kwargs, PyObject *
         if (rule == numpy_ravel) {
             return Miss; /* Its shape is arithmetic on the lengths, which Python does. */
         }
+        if (named) {
+            PyObject *copy_kw = PyDict_GetItemString(kwargs, "copy");
+            if (copy_kw != NULL && copy_kw != Py_None) {
+                return Miss; /* `np.reshape(..., copy=True/False)` is decided by `rules._kind`. */
+            }
+        }
         PyObject *viewed = PyObject_CallFunctionObjArgs(numpy_empty, held, no_size, NULL);
         /* The call's arguments with the stand-in where the node is, in a tuple of their own. */
         PyObject *given = viewed ? PyTuple_New(count) : NULL;
@@ -7061,6 +7067,70 @@ done:
     return number;
 }
 
+static int is_multiply_op(PyObject *op);
+static int is_eq_ne_op(PyObject *op);
+
+/* True when `obj` is a built-in Python sequence that repeats on `*` with a NumPy integer scalar. */
+static int
+is_python_sequence(PyObject *obj)
+{
+    return PyList_Check(obj) || PyTuple_Check(obj) || PyUnicode_Check(obj)
+           || PyBytes_Check(obj) || PyByteArray_Check(obj);
+}
+
+/* True for `bool_array ** 2`, where `operator.pow` yields `int8` (via `np.square`)
+ * instead of `np.power`'s `int64`. Scalars (`np.bool_`) still yield `int64`. */
+static int
+is_bool_pow_two(PyObject *base, PyObject *exponent)
+{
+    if (!PyLong_CheckExact(exponent)) {
+        return 0;
+    }
+    int overflow = 0;
+    if (PyLong_AsLongAndOverflow(exponent, &overflow) != 2 || overflow != 0) {
+        return 0;
+    }
+    if (Py_TYPE(base) == Lazy) {
+        PyObject *held = SLOT(base, lazy_at[L_HELD]);
+        if (held != NULL && Py_TYPE(held) == Cell) {
+            PyObject *node = node_of(base);
+            if (node == NULL) {
+                PyErr_Clear();
+                return 0;
+            }
+            if (Py_TYPE(node) != Node) {
+                Py_DECREF(node);
+                return 0;
+            }
+            PyObject *shape = SLOT(node, node_at[N_SHAPE]);
+            if (PyTuple_CheckExact(shape) && PyTuple_GET_SIZE(shape) == 0) {
+                int is_num = lazy_number(base);
+                if (is_num < 0) {
+                    PyErr_Clear();
+                    Py_DECREF(node);
+                    return 0;
+                }
+                if (is_num == 1) {
+                    Py_DECREF(node);
+                    return 0;
+                }
+            }
+            PyObject *dtype = SLOT(node, node_at[N_DTYPE]);
+            int is_bool = dtype != NULL && PyArray_DescrCheck(dtype) && ((PyArray_Descr *)dtype)->kind == 'b';
+            Py_DECREF(node);
+            return is_bool;
+        }
+        if (held != NULL && Py_TYPE(held) == Ndarray) {
+            return PyArray_DESCR((PyArrayObject *)held)->kind == 'b';
+        }
+        return 0;
+    }
+    if (Py_TYPE(base) == Ndarray) {
+        return PyArray_DESCR((PyArrayObject *)base)->kind == 'b';
+    }
+    return 0;
+}
+
 /* Whether a binary operator's operands are two numbers, which NumPy's scalars combine by their own operator:
  * what `array._number_operands` says. The lazy array is the one whose method the operator called; the other
  * operand is a number when it is Python's, NumPy's scalar, or a lazy number. An `ndarray` or anything else is
@@ -7816,18 +7886,31 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
             }
         }
         PyObject *pair[2] = {road->reflected ? args[count - 1] : args[0], road->reflected ? args[0] : args[count - 1]};
+        if (road->kind == BINARY && is_multiply_op(road->operation)
+            && (is_python_sequence(pair[0]) || is_python_sequence(pair[1]))) {
+            goto python;
+        }
+        if (road->kind == BINARY && power_call != NULL && operation == power_call
+            && is_bool_pow_two(pair[0], pair[1])) {
+            goto python;
+        }
+        int is_eq_ne = (road->kind == BINARY && is_eq_ne_op(road->operation));
         if (small_limit != 0) {
             result = ufunc_now(operation, pair, count, 1);
+            if (result == NULL && is_eq_ne && PyErr_ExceptionMatches(PyExc_TypeError)) {
+                PyErr_Clear();
+                goto python;
+            }
             if (result != Miss) {
                 break;
             }
         }
         result = try_defer_args(operation, road->name, pair, count, NULL, no_keywords, ruled_as, frame);
-        if (result == NULL && numbers && PyErr_ExceptionMatches(PyExc_TypeError)) {
-            /* The ufunc's rule refuses the types, where NumPy's scalar raises in words of its own: Python's
-             * method makes the call at once (`array._on_numbers`). */
+        if (result == NULL && (numbers || is_eq_ne) && PyErr_ExceptionMatches(PyExc_TypeError)) {
+            /* The ufunc's rule refuses the types, where NumPy's scalar raises in words of its own,
+             * or `==`/`!=` with incompatible operands returns bools in Python: let Python handle it. */
             PyErr_Clear();
-            result = Miss;
+            goto python;
         }
         break;
     }
@@ -8200,6 +8283,19 @@ static richcmpfunc compare_before;
 static ternaryfunc power_before;
 static PyObject *power_call;
 static Road *power_road;
+
+static int
+is_multiply_op(PyObject *op)
+{
+    return binary_calls[Q_MULTIPLY] != NULL && op == binary_calls[Q_MULTIPLY];
+}
+
+static int
+is_eq_ne_op(PyObject *op)
+{
+    return (comparison_calls[Py_EQ] != NULL && op == comparison_calls[Py_EQ])
+           || (comparison_calls[Py_NE] != NULL && op == comparison_calls[Py_NE]);
+}
 static binaryfunc subscript_before;
 static objobjargproc assign_before;
 
@@ -8242,8 +8338,12 @@ defer_binary_slot(Road *road, PyObject *left, PyObject *right, int reflected)
         }
     }
     PyObject *pair[2] = {left, right};
+    if (power_call != NULL && operation == power_call && is_bool_pow_two(left, right)) {
+        return Miss;
+    }
+    int is_eq_ne = is_eq_ne_op(road->operation);
     PyObject *result = try_defer_args(operation, road->name, pair, 2, NULL, no_keywords, ruled_as, frame);
-    if (result == NULL && numbers && PyErr_ExceptionMatches(PyExc_TypeError)) {
+    if (result == NULL && (numbers || is_eq_ne) && PyErr_ExceptionMatches(PyExc_TypeError)) {
         PyErr_Clear();
         return Miss;
     }
@@ -8406,6 +8506,9 @@ static PyObject *
 quick_binary(int which, PyObject *left, PyObject *right)
 {
     if (enabled && binary_calls[which] != NULL) {
+        if (which == Q_MULTIPLY && (is_python_sequence(left) || is_python_sequence(right))) {
+            return with_own_slot(QUICK_BINARY_AT[which], (void *)QUICK_BINARY_SLOTS[which], (void *)binary_before[which], left, right, NULL);
+        }
         forget_declined();
         if (small_limit != 0) {
             PyObject *pair[2] = {left, right};
@@ -8564,9 +8667,11 @@ quick_power(PyObject *base, PyObject *exponent, PyObject *modulus)
                 Py_XDECREF(held[1]);
                 return number_made(value, strict);
             }
-            PyObject *result = ufunc_on_elide(power_call, pair, 2, 1, 0, (void **)__builtin_frame_address(0));
-            if (result != Miss) {
-                return result;
+            if (!is_bool_pow_two(base, exponent)) {
+                PyObject *result = ufunc_on_elide(power_call, pair, 2, 1, 0, (void **)__builtin_frame_address(0));
+                if (result != Miss) {
+                    return result;
+                }
             }
         }
         if (power_road != NULL) {
@@ -8610,6 +8715,11 @@ quick_compare(PyObject *left, PyObject *right, int operation)
                 return number_made(value, strict);
             }
             PyObject *result = ufunc_now(comparison_calls[operation], pair, 2, 1);
+            if (result == NULL && (operation == Py_EQ || operation == Py_NE) && PyErr_ExceptionMatches(PyExc_TypeError)) {
+                /* `array == 'text'` or `float_array == str_array` returns bools in NumPy where `np.equal` raises. */
+                PyErr_Clear();
+                return compare_before(left, right, operation);
+            }
             if (result != Miss) {
                 return result;
             }
@@ -12029,6 +12139,61 @@ module_add_watermark_bytes(PyObject *module, PyObject *const *args, Py_ssize_t c
 #define LEND_BYTES (256 * 1024)
 
 
+/* Cached result of probing whether NumPy's temporary elision preserves Fortran order
+ * (-1 = unprobed, 0 = False, 1 = True). Mirrors `evaluate._NUMPY_ELIDES_F_ORDER`. */
+static int numpy_elides_f_order = -1;
+#define ELIDE_PROBE_SIDE 200
+
+/* Detect whether NumPy's own temporary elision reuses Fortran-ordered intermediates on this runtime. */
+static int
+probe_numpy_elides_f_order(void)
+{
+    if (numpy_elides_f_order >= 0) {
+        return numpy_elides_f_order;
+    }
+    PyObject *eval_mod = PyImport_ImportModule("hotkernels.lazy.evaluate");
+    if (eval_mod != NULL) {
+        PyObject *flag = PyObject_GetAttrString(eval_mod, "_NUMPY_ELIDES_F_ORDER");
+        Py_DECREF(eval_mod);
+        if (flag != NULL) {
+            int val = PyObject_IsTrue(flag);
+            Py_DECREF(flag);
+            if (val >= 0) {
+                numpy_elides_f_order = val;
+                return numpy_elides_f_order;
+            }
+        }
+        PyErr_Clear();
+    } else {
+        PyErr_Clear();
+    }
+    npy_intp dims[2] = {ELIDE_PROBE_SIDE, ELIDE_PROBE_SIDE};
+    PyObject *a = PyArray_ZEROS(2, dims, NPY_DOUBLE, 1);
+    PyObject *b = a ? PyArray_ZEROS(2, dims, NPY_DOUBLE, 0) : NULL;
+    PyObject *ns = b ? PyDict_New() : NULL;
+    PyObject *res = NULL;
+    if (ns != NULL && PyDict_SetItemString(ns, "a", a) == 0 && PyDict_SetItemString(ns, "b", b) == 0) {
+        /* Evaluate through Python bytecode so NumPy's `temp_elide.c` sees a stack temporary. */
+        res = PyRun_String("(a * 0.5 + b).flags.f_contiguous", Py_eval_input, ns, ns);
+    }
+    Py_XDECREF(ns);
+    Py_XDECREF(b);
+    Py_XDECREF(a);
+    if (res == NULL) {
+        PyErr_Clear();
+        numpy_elides_f_order = 0;
+        return 0;
+    }
+    int elides = PyObject_IsTrue(res);
+    Py_DECREF(res);
+    if (elides < 0) {
+        PyErr_Clear();
+        elides = 0;
+    }
+    numpy_elides_f_order = elides;
+    return numpy_elides_f_order;
+}
+
 /* Whether an array operand leaves the layout of a ufunc's result as NumPy gives it out of place: it has no
  * dimensions, or its elements lie in C order. With every array operand so, NumPy's result is in C order, as the
  * operand lent is. */
@@ -12042,11 +12207,13 @@ lays_in_order(PyObject *value)
 /* The operand of a plain node whose memory its call may write its result into, as NumPy reuses a temporary's;
  * `evaluate._lendable` is the definition, and this says the same from the counts the core sees. A borrowed
  * reference, or NULL for none. The node's call is a ufunc of one output with an operand for each input and no
- * keyword, element by element; every array operand lies in C order; and the operand lent is a computed node that
- * no lazy array the user can name stands for (`exposed`), that nothing but this call reads (the only references to
- * it are the places of this node's operands, since a pending node holds its operands and a lazy array its node),
- * whose value is an `ndarray` that owns its memory, can be written, has the result's shape and element type and at
- * least `LEND_BYTES`, and that nothing but the node refers to: no view of it is alive. */
+ * keyword, element by element; when `probe_numpy_elides_f_order()` is false, every array operand lies in C order;
+ * when true (Python <= 3.13), operands may be in C, Fortran, or strided order and the lent temporary must be in
+ * C or Fortran order. The operand lent is a computed node that no lazy array the user can name stands for
+ * (`exposed`), that nothing but this call reads (the only references to it are the places of this node's operands,
+ * since a pending node holds its operands and a lazy array its node), whose value is an `ndarray` that owns its
+ * memory, can be written, has the result's shape and element type and at least `LEND_BYTES`, and that nothing
+ * but the node refers to: no view of it is alive. */
 static PyObject *
 lendable(PyObject *node, PyObject *operation, PyObject *args, Py_ssize_t count)
 {
@@ -12055,10 +12222,13 @@ lendable(PyObject *node, PyObject *operation, PyObject *args, Py_ssize_t count)
         || (kind != elementwise_kind && PyUnicode_Compare(kind, elementwise_kind) != 0)) {
         return NULL;
     }
-    for (Py_ssize_t place = 0; place < count; place++) {
-        PyObject *arg = PyTuple_GET_ITEM(args, place);
-        if (!lays_in_order(Py_TYPE(arg) == Node ? SLOT(arg, node_at[N_VALUE]) : arg)) {
-            return NULL;
+    int elides_f = probe_numpy_elides_f_order();
+    if (!elides_f) {
+        for (Py_ssize_t place = 0; place < count; place++) {
+            PyObject *arg = PyTuple_GET_ITEM(args, place);
+            if (!lays_in_order(Py_TYPE(arg) == Node ? SLOT(arg, node_at[N_VALUE]) : arg)) {
+                return NULL;
+            }
         }
     }
     PyObject *shape = SLOT(node, node_at[N_SHAPE]), *dtype = SLOT(node, node_at[N_DTYPE]);
@@ -12078,6 +12248,7 @@ lendable(PyObject *node, PyObject *operation, PyObject *args, Py_ssize_t count)
         }
         if (Py_REFCNT(arg) != places || PyArray_BASE(memory) != NULL || !PyArray_CHKFLAGS(memory, NPY_ARRAY_OWNDATA)
             || !PyArray_ISWRITEABLE(memory) || PyArray_NBYTES(memory) < LEND_BYTES
+            || (!PyArray_IS_C_CONTIGUOUS(memory) && !(elides_f && PyArray_IS_F_CONTIGUOUS(memory)))
             || PyTuple_GET_SIZE(shape) != PyArray_NDIM(memory)) {
             continue;
         }

@@ -1092,7 +1092,9 @@ def test_memory_is_not_lent_where_something_still_reads_it():
     expected = (table.T * 2) + 1
     before = lent()
     got = turned.gather()
-    assert same(expected, got) and got.strides == expected.strides and lent() == before
+    # Owned F-contiguous temporaries are lent when NumPy elides F-order (#688 Bug 11).
+    expected_lent = before + (1 if evaluate._NUMPY_ELIDES_F_ORDER else 0)
+    assert same(expected, got) and got.strides == expected.strides and lent() == expected_lent
     counts = numpy.arange(LENDING)
     before = lent()
     assert same((counts * 3) + 0.5, ((lazy.asarray(counts) * 3) + 0.5).gather()) and lent() == before

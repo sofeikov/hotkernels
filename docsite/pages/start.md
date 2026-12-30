@@ -379,7 +379,7 @@ What expression fusion gives whole programs at their large size, fused with `ins
 
 - **Two ways to use it:**
   1. **Unmodified NumPy loops (PEP 523 replay):** call `hotkernels.install(replay=True)` (or `python -m hotkernels --replay script.py`) on CPython 3.12–3.14 GIL builds. A hot function is recorded on its second call, lowered to loop IR and fused kernels, and replayed in C from the third call on, if [replay can take it](#what-replay-takes). On CPython 3.11, free-threaded builds, and unsupported platforms, `install()` keeps the single-call kernels active and records why replay is inactive in `report()`.
-  2. **Explicit lazy graphs (`get_lazy()` + `fuse.enable()`):** swap `import numpy as np` for `np = hotkernels.get_lazy()`, call `hotkernels.fuse.enable()`, and call `.gather()` (or `hotkernels.gather(...)`) when you need materialized NumPy arrays.
+  2. **Explicit lazy graphs (`get_lazy()` + `fuse.enable()`):** swap `import numpy as np` for `np = hotkernels.get_lazy()`, call `hotkernels.fuse.enable()`, and call `hotkernels.gather(w)[0]` (or real NumPy's `numpy.asarray(w)`) when you need materialized NumPy arrays. Under `fuse.enable()`, results smaller than 32,768 elements are returned directly as plain `numpy.ndarray`s with no wrapper overhead, so `w.gather()` works only on `LazyArray`s (arrays of 32,768 or more elements, calls without `fuse.enable()`, or `get_lazy(strict=True)`).
 - **What it fuses:** element-by-element arithmetic, maxima and minima, square roots, `floor`, `x % 1.0`, `np.where(a <= s, b, c)`, sums along short rows, strided and interleaved channel layouts, and compressed bitmasks, dictionary, and RLE arrays, across `float64` and `float32`. With `inexact=True`, fused expressions also run clean-room `cos`, `sin`, `exp`, `log`, `tanh`, `cbrt`, `tan`, `log1p`, `arctan2`, `pow`, and `hypot` (`float64`) and `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2` (`float32`) directly on 4,096-element L1 tile buffers, matching `install(inexact=True)` bit for bit.
 - **Where a program's gain is single calls, it is `install()`'s,** and the fused run keeps it, as for the scikit-learn metrics.
 - **On small arrays the graph costs more than it saves.** A program of many calls on small arrays, such as the character RNN, runs slower with lazy graphs than with `install()` alone. Use `hotkernels.install(replay=True)` for hot small-array loops.
@@ -394,7 +394,7 @@ np = hotkernels.get_lazy()      # stands where `import numpy as np` stood; patch
 weights = np.asarray(numpy.random.standard_normal(1_000_000))
 gradient = np.asarray(numpy.random.standard_normal(1_000_000))
 w = weights - 0.1 * gradient    # written down, not computed
-w.gather()                      # an ndarray with NumPy's bits: one kernel call, one pass
+hotkernels.gather(w)[0]         # an ndarray with NumPy's bits: works at any array size
 hotkernels.fuse.STATS           # what was planned, which kernels ran, what was left to NumPy
 hotkernels.fuse.disable()       # also takes hotkernels out again, if enable() put it in
 ```
