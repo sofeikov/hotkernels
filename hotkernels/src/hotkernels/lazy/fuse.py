@@ -67,6 +67,10 @@ from .compressed import (
 )
 from .graph import Node
 
+# Integer representation tags cached as plain ints for zero-call inline commits.
+_DENSE_REP = int(RepKind.DENSE)
+_BITMASK_REP = int(RepKind.BITMASK)
+
 # The element types every operand and result of a fused expression may have.
 FLOAT64 = np.dtype(np.float64)
 FLOAT32 = np.dtype(np.float32)
@@ -2969,7 +2973,7 @@ class _Group:
                 computed[member.number] = results
 
     def _into_new(self, operands: tuple, shape: tuple[int, ...], lent: Node | None = None,
-                  guard: int = 0) -> tuple[int | tuple, np.ndarray, bool]:
+                  guard: int = 0, node: Node | None = None) -> tuple[int | tuple, np.ndarray, bool]:
         """Run the group's program into new (or lent) memory, laid out as NumPy lays out the result.
 
         Args:
@@ -2977,6 +2981,7 @@ class _Group:
             shape: The shape of the result.
             lent: Dead operand node whose buffer may be reused in place of allocating `out`, or None.
             guard: Exception bitmask to guard per block when reusing `lent`.
+            node: Group root node to commit inline immediately after an in-place `lent` write.
 
         Returns:
             (what `_fused.program` returned, the memory it filled, whether `lent` was used).
@@ -2984,10 +2989,24 @@ class _Group:
         like = _out_of_order(operands, shape)
         used_lent = lent is not None
         out = lent.value if used_lent else (np.empty_like(like) if like is not None else np.empty(shape, dtype=self.dtype))
-        if self.compiled is not None:
-            raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
-        else:
-            raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
+        sig_token = graph.defer_signals() if used_lent and node is not None else 0
+        try:
+            if self.compiled is not None:
+                raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
+            else:
+                raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
+            if (used_lent and node is not None and raised.__class__ is int
+                    and raised != _fused.DECLINED and not (raised & self.watched)):
+                # Commit before restoring signals so a deferred KeyboardInterrupt
+                # cannot leave `node` pending after `lent.value` was overwritten in place.
+                node.value = out
+                node.rep = _DENSE_REP
+                node.operation = None
+                node.args = ()
+                node.kwargs = {}
+                lent.value = None
+        finally:
+            graph.restore_signals(sig_token)
         if raised == _fused.DECLINED and like is not None and 1 in shape:
             used_lent = False
             out = None
@@ -3020,15 +3039,27 @@ class _Group:
         """
         guard = 0 if (self.hard & self.can_raise) else (self.watched & self.can_raise)
         if write is None:
-            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard)
+            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard, node)
             if type(raised) is tuple:
                 _, order, index = raised
-                self._replay_tail(node, out, order, index, quiet)
-                if used_lent:
-                    lent.value = None
+                try:
+                    self._replay_tail(node, out, order, index, quiet)
+                    node.value = out
+                    node.rep = _DENSE_REP
+                    node.operation = None
+                    node.args = ()
+                    node.kwargs = {}
+                    if used_lent:
+                        lent.value = None
+                except BaseException as error:
+                    if used_lent and node.operation is not None:
+                        lent.value = None
+                        evaluate._fail(node, error)
+                    raise
                 return _REPLAYED, out
             if used_lent and raised != _fused.DECLINED and not (raised & self.watched):
-                lent.value = None
+                if lent.value is not None:
+                    lent.value = None
                 STATS.lent += 1
                 self.detail = DETAIL_LENT
             return raised, out
@@ -3037,15 +3068,27 @@ class _Group:
                 and any(old is member for member in self.members)):
             # What the array held is an operation this program makes itself (`e = a - b; e /= s`): there is no
             # memory of the array's yet, and the write's value is new memory, as the operation's would have been.
-            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard)
+            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard, node)
             if type(raised) is tuple:
                 _, order, index = raised
-                self._replay_tail(node, out, order, index, quiet)
-                if used_lent:
-                    lent.value = None
+                try:
+                    self._replay_tail(node, out, order, index, quiet)
+                    node.value = out
+                    node.rep = _DENSE_REP
+                    node.operation = None
+                    node.args = ()
+                    node.kwargs = {}
+                    if used_lent:
+                        lent.value = None
+                except BaseException as error:
+                    if used_lent and node.operation is not None:
+                        lent.value = None
+                        evaluate._fail(node, error)
+                    raise
                 return _REPLAYED, out
             if used_lent and raised != _fused.DECLINED and not (raised & self.watched):
-                lent.value = None
+                if lent.value is not None:
+                    lent.value = None
                 STATS.lent += 1
                 self.detail = DETAIL_LENT
             return raised, out
@@ -3053,15 +3096,27 @@ class _Group:
                 and type(old) is Node and old.failure is None and (old.operation is not None or old.value is None)):
             # An earlier `out=` write whose old contents were absorbed into another group's `plan.inner`
             # (or never materialized): compute directly into fresh/lent memory without dereferencing `old.value`.
-            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard)
+            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard, node)
             if type(raised) is tuple:
                 _, order, index = raised
-                self._replay_tail(node, out, order, index, quiet)
-                if used_lent:
-                    lent.value = None
+                try:
+                    self._replay_tail(node, out, order, index, quiet)
+                    node.value = out
+                    node.rep = _DENSE_REP
+                    node.operation = None
+                    node.args = ()
+                    node.kwargs = {}
+                    if used_lent:
+                        lent.value = None
+                except BaseException as error:
+                    if used_lent and node.operation is not None:
+                        lent.value = None
+                        evaluate._fail(node, error)
+                    raise
                 return _REPLAYED, out
             if used_lent and raised != _fused.DECLINED and not (raised & self.watched):
-                lent.value = None
+                if lent.value is not None:
+                    lent.value = None
                 STATS.lent += 1
                 self.detail = DETAIL_LENT
             return raised, out
@@ -3092,12 +3147,26 @@ class _Group:
             value = None
             made, out, _ = self._into_new(operands, self.target.of(memory).shape)
         if made is None:
-            if self.compiled is not None:
-                raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS,
-                                             guard if how == Overwrite.INTO_ARRAY else 0)
-            else:
-                raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS,
-                                        guard if how == Overwrite.INTO_ARRAY else 0)
+            sig_token = graph.defer_signals() if how == Overwrite.INTO_ARRAY else 0
+            try:
+                if self.compiled is not None:
+                    raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS,
+                                                 guard if how == Overwrite.INTO_ARRAY else 0)
+                else:
+                    raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS,
+                                            guard if how == Overwrite.INTO_ARRAY else 0)
+                if (how == Overwrite.INTO_ARRAY and raised.__class__ is int
+                        and raised != _fused.DECLINED and not (raised & self.watched)):
+                    # Commit before restoring signals so a deferred KeyboardInterrupt
+                    # cannot leave `node` pending after `memory` was overwritten.
+                    node.value = value
+                    node.rep = _DENSE_REP
+                    node.operation = None
+                    node.args = ()
+                    node.kwargs = {}
+                    old.value = None
+            finally:
+                graph.restore_signals(sig_token)
             if raised == _fused.DECLINED and how == Overwrite.INTO_ARRAY and _partially_overlaps(operands, out):
                 # Partial overlap (e.g. `u[1:-1] += 2.0 * u[:-2]` or `x += x.T`): cannot write directly into `out`,
                 # so fall back to computing into a temporary and assigning from there.
@@ -3116,8 +3185,19 @@ class _Group:
             raised = made
         if type(raised) is tuple:
             _, order, index = raised
-            self._replay_tail(node, out, order, index, quiet)
-            old.value = None
+            try:
+                self._replay_tail(node, out, order, index, quiet)
+                node.value = value
+                node.rep = _DENSE_REP
+                node.operation = None
+                node.args = ()
+                node.kwargs = {}
+                old.value = None
+            except BaseException as error:
+                if node.operation is not None:
+                    old.value = None
+                    evaluate._fail(node, error)
+                raise
             evaluate.WRITES["in_place"] += 1
             return _REPLAYED, value
         kept = raised != _fused.DECLINED and not raised & self.watched
@@ -3130,10 +3210,23 @@ class _Group:
                 self.detail = DETAIL_COPIED
                 if part.size != value.size:
                     evaluate.WRITES["copied"] += 1
-            assign_rows(part, out)
+            sig_token = graph.defer_signals() if how == Overwrite.THROUGH else 0
+            try:
+                assign_rows(part, out)
+                if how == Overwrite.THROUGH:
+                    # Commit before restoring signals right after mutating `memory` in place.
+                    node.value = value
+                    node.rep = _DENSE_REP
+                    node.operation = None
+                    node.args = ()
+                    node.kwargs = {}
+                    old.value = None
+            finally:
+                graph.restore_signals(sig_token)
         if kept and value is memory:
             # The old node's memory is this node's now.
-            old.value = None
+            if old.value is not None:
+                old.value = None
             evaluate.WRITES["in_place"] += 1
             if not self.detail:
                 self.detail = DETAIL_IN_PLACE
@@ -3210,8 +3303,11 @@ class _Group:
         else:
             raised, value = self._elementwise(node, write, operands, how, lent, node.origin, quiet)
             if raised == _REPLAYED:
-                node.value = value
-                graph.settle(node)
+                if node.operation is not None:
+                    node.value = value
+                    graph.settle(node)
+                else:
+                    graph._pending.discard(weakref.ref(node))
                 self.status, self.reason, self.detail = STATUS_REPLAYED, REASON_EXCEPTION, DETAIL_REPLAYED
                 self.sources, self.members = (), ()
                 return True
@@ -3239,8 +3335,11 @@ class _Group:
             self.status, self.reason = STATUS_GIVEN_UP, REASON_EXCEPTION
             _leave_to_numpy(node.origin)
             return False
-        node.value = value
-        graph.settle(node)
+        if node.operation is not None:
+            node.value = value
+            graph.settle(node)
+        else:
+            graph._pending.discard(weakref.ref(node))
         self.status = STATUS_RAN
         for name in self.names:
             STATS.calls[name] = STATS.calls.get(name, 0) + 1
@@ -3471,7 +3570,8 @@ def _errstate_flags(errstate: dict | None) -> tuple[int, int]:
             bits |= bit
             if action != WARNED:
                 hard |= bit
-    _watched[id(errstate)] = (errstate, bits, hard)
+    if getattr(errstate, "call", None) is None:
+        _watched[id(errstate)] = (errstate, bits, hard)
     return bits, hard
 
 
@@ -4652,8 +4752,7 @@ def _dict_apply_palette_ufunc(d: Dictionary, fn: Callable[[np.ndarray], np.ndarr
     has_side_effect_err = any(mode in _DICT_SIDE_EFFECT_ERR_MODES for mode in err.values())
     if not has_side_effect_err:
         raised = False
-        with _warnings.catch_warnings(record=True) as caught:
-            _warnings.simplefilter("always")
+        with graph.capture_warnings() as caught:
             try:
                 out_pal = fn(d.palette)
             except FloatingPointError:
@@ -4662,12 +4761,10 @@ def _dict_apply_palette_ufunc(d: Dictionary, fn: Callable[[np.ndarray], np.ndarr
             return True, out_pal
     used = d.used_mask()
     if not np.any(used):
-        with np.errstate(all="ignore"), _warnings.catch_warnings():
-            _warnings.simplefilter("ignore")
+        with np.errstate(all="ignore"), graph.suppress_warnings():
             out_pal = fn(d.palette)
         return True, out_pal
-    with _warnings.catch_warnings(record=True) as used_caught:
-        _warnings.simplefilter("always")
+    with graph.capture_warnings() as used_caught:
         used_res = fn(d.palette[used])
     out_pal = np.empty(d.palette.size, dtype=used_res.dtype)
     out_pal[used] = used_res
@@ -5391,9 +5488,21 @@ def _eval_bitmask_node(node: Node, quiet: Any = None, held: int = 0) -> bool:
                 return False
             if can_reuse and type(args[0].value) is Bitmask and args[0].value.size == src_bm.size:
                 dst_words = args[0].value.words
-                words = _fused.bitmask_not(src_bm.words, src_bm.size, dst_words)
-                args[0].value = None
-                _bm_settle(node, Bitmask(words, src_bm.shape, src_bm.size, clean=True), RepKind.BITMASK, quiet)
+                sig_mask = graph.defer_signals()
+                try:
+                    words = _fused.bitmask_not(src_bm.words, src_bm.size, dst_words)
+                    bm_out = Bitmask(words, src_bm.shape, src_bm.size, clean=True)
+                    node.value = bm_out
+                    node.rep = _BITMASK_REP
+                    node.operation = None
+                    node.args = ()
+                    node.kwargs = {}
+                    args[0].value = None
+                finally:
+                    graph.restore_signals(sig_mask)
+                graph._pending.discard(weakref.ref(node))
+                if quiet.caught:
+                    quiet.note(node.origin)
             else:
                 words = _fused.bitmask_not(src_bm.words, src_bm.size)
                 _bm_settle(node, Bitmask(words, src_bm.shape, src_bm.size, clean=True), RepKind.BITMASK, quiet)
@@ -5406,9 +5515,21 @@ def _eval_bitmask_node(node: Node, quiet: Any = None, held: int = 0) -> bool:
             if bma is None or bmb is None or bma.shape != bmb.shape:
                 return False
             if can_reuse:
-                words = _fused.bitmask_binop(bma.words, bmb.words, winfo, bma.size, bma.words)
-                args[0].value = None
-                _bm_settle(node, Bitmask(words, bma.shape, bma.size, clean=True), RepKind.BITMASK, quiet)
+                sig_mask = graph.defer_signals()
+                try:
+                    words = _fused.bitmask_binop(bma.words, bmb.words, winfo, bma.size, bma.words)
+                    bm_out = Bitmask(words, bma.shape, bma.size, clean=True)
+                    node.value = bm_out
+                    node.rep = _BITMASK_REP
+                    node.operation = None
+                    node.args = ()
+                    node.kwargs = {}
+                    args[0].value = None
+                finally:
+                    graph.restore_signals(sig_mask)
+                graph._pending.discard(weakref.ref(node))
+                if quiet.caught:
+                    quiet.note(node.origin)
             else:
                 words = _fused.bitmask_binop(bma.words, bmb.words, winfo, bma.size)
                 _bm_settle(node, Bitmask(words, bma.shape, bma.size, clean=True), RepKind.BITMASK, quiet)
@@ -5446,11 +5567,26 @@ def _eval_bitmask_node(node: Node, quiet: Any = None, held: int = 0) -> bool:
             else:
                 target = args[0].value.copy()
                 moved = None
-            if not _fused.bitmask_maskfill(target, bm.words, val_in, bm.size):
-                return False
             if moved is not None:
-                moved.value = None
-            _bm_settle(node, target, RepKind.DENSE, quiet)
+                sig_mask = graph.defer_signals()
+                try:
+                    if not _fused.bitmask_maskfill(target, bm.words, val_in, bm.size):
+                        return False
+                    node.value = target
+                    node.rep = _DENSE_REP
+                    node.operation = None
+                    node.args = ()
+                    node.kwargs = {}
+                    moved.value = None
+                finally:
+                    graph.restore_signals(sig_mask)
+                graph._pending.discard(weakref.ref(node))
+                if quiet.caught:
+                    quiet.note(node.origin)
+            else:
+                if not _fused.bitmask_maskfill(target, bm.words, val_in, bm.size):
+                    return False
+                _bm_settle(node, target, RepKind.DENSE, quiet)
             return True
 
     return False
@@ -7421,8 +7557,13 @@ class _AsyncGroup:
             old = node.args[0]
             effective_committed = bool(committed or job.direct_commit)
             if effective_committed and job.commit_base is not None:
-                old.value = None
                 node.value = job.commit_base
+                node.rep = _DENSE_REP
+                node.operation = None
+                node.args = ()
+                node.kwargs = {}
+                old.value = None
+                graph._pending.discard(weakref.ref(node))
                 evaluate.WRITES["in_place"] += 1
                 self.detail = DETAIL_IN_PLACE
             else:
@@ -7436,7 +7577,8 @@ class _AsyncGroup:
                 self.detail = DETAIL_COPIED
                 if part.size != value.size:
                     evaluate.WRITES["copied"] += 1
-        graph.settle(node)
+        if node.operation is not None:
+            graph.settle(node)
         self.status = STATUS_RAN
         ASYNC_STATS.completed += 1
         for name in job.names:
@@ -7878,10 +8020,14 @@ def _async_cancel_all() -> None:
                 root = job.root_ref() if job.root_ref is not None else None
                 if root is not None and root.pending:
                     old = root.args[0]
+                    root.value = job.commit_base
+                    root.rep = _DENSE_REP
+                    root.operation = None
+                    root.args = ()
+                    root.kwargs = {}
                     if type(old) is Node:
                         old.value = None
-                    root.value = job.commit_base
-                    graph.settle(root)
+                    graph._pending.discard(weakref.ref(root))
                 root = old = None
         job.released = True
         job.release_guards()

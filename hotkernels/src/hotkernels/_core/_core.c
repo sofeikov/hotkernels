@@ -70,6 +70,9 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
@@ -112,6 +115,8 @@ static const char *const MODULE_FIELDS[M_FIELDS] = {"_module", "_strict", "_answ
 
 static Py_ssize_t node_at[N_FIELDS], lazy_at[L_FIELDS], cell_at[C_FIELDS], step_at[S_FIELDS], write_at[W_FIELDS], assign_at[A_FIELDS],
     callable_at[F_FIELDS], module_at[M_FIELDS];
+/* Optional `Node.thread_id` slot offset (issue #686 Bug 6), or -1 when `Node` does not define it. */
+static Py_ssize_t node_thread_id_at = -1;
 
 /* What `setup()` was given. Each is held for the life of the process. */
 static PyTypeObject *Node, *Lazy, *Cell, *Step, *Ufunc, *Ndarray, *Write, *Assign, *StandInCall, *StandInModule;
@@ -242,7 +247,7 @@ static PyObject *zero, *one, *empty_tuple;
 static PyObject *s_node, *s_made, *s_deferred, *s_observer, *s_on_deferred, *s_limit, *s_memory_watermark, *s_settings, *s_last, *s_registry, *s_name,
     *s_unknown, *s_shape, *s_dtype, *s_doubt, *s_call, *s_getitem, *s_basic_shape, *s_out, *s_dunder_name, *s_kind, *s_b,
     *s_setitem, *s_plan, *s_origin_limit, *s_resolve, *s_spec_limit, *s_plan_limit, *s_type_limit, *s_nin, *s_nout, *s_signature,
-    *s_type, *s_fallback;
+    *s_type, *s_fallback, *s_call_mode, *s_log_mode, *s_in_progress;
 
 /* ---- Making and freeing the layer's objects. ---- */
 
@@ -1235,6 +1240,34 @@ errstate_now(void)
     return PyObject_CallNoArgs(python_errstate);
 }
 
+/* Last non-callback `errstate` dict checked, kept by owned reference so its address stays unique
+ * without ever retaining an `_ErrState` that holds a user callback closure. */
+static PyObject *last_non_callback_errstate = NULL;
+
+/* Return 1 when `settings` has any mode equal to `"call"` or `"log"`, 0 otherwise. */
+static int
+dict_has_callback_mode(PyObject *settings)
+{
+    if (settings == NULL || settings == Py_None || settings == last_non_callback_errstate) {
+        return 0;
+    }
+    if (!PyDict_Check(settings)) {
+        return 0;
+    }
+    Py_ssize_t pos = 0;
+    PyObject *val;
+    while (PyDict_Next(settings, &pos, NULL, &val)) {
+        if (PyUnicode_Check(val)
+            && (val == s_call_mode || val == s_log_mode
+                || PyUnicode_Compare(val, s_call_mode) == 0
+                || PyUnicode_Compare(val, s_log_mode) == 0)) {
+            return 1;
+        }
+    }
+    Py_XSETREF(last_non_callback_errstate, Py_NewRef(settings));
+    return 0;
+}
+
 /* Current value of `graph.MEMORY_WATERMARK`, cached via `PyDict_Watch` on Python 3.12+. */
 static int64_t
 memory_watermark_bytes(void)
@@ -1730,10 +1763,15 @@ value_node(PyObject *value, PyObject *name, PyObject *shape, PyObject *dtype, Py
     SLOT(node, node_at[N_EXPOSED]) = Py_NewRef(Py_False);
     SLOT(node, node_at[N_SPEC]) = Py_NewRef(spec);
     SLOT(node, node_at[N_REP]) = Py_NewRef(zero);
+    if (node_thread_id_at >= 0) {
+        SLOT(node, node_thread_id_at) = Py_NewRef(zero);
+    }
     PyObject_GC_Track(node);
     PyObject *observer = PyDict_GetItemWithError(graph_names, s_observer);
     if (observer != NULL && observer != Py_None) {
+        Py_INCREF(observer);
         PyObject *heard = PyObject_CallMethodObjArgs(observer, s_made, node, name, NULL);
+        Py_DECREF(observer);
         if (heard == NULL) {
             Py_DECREF(node);
             return NULL;
@@ -1854,7 +1892,7 @@ static PyObject *
 deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, PyObject *shape, PyObject *dtype,
          PyObject *kind, PyObject *strict, PyObject *origin, PyObject *spec, PyFrameObject *frame)
 {
-    PyObject *number = NULL, *line = NULL, *settings = NULL, *node = NULL, *reference = NULL;
+    PyObject *number = NULL, *line = NULL, *settings = NULL, *tid = NULL, *node = NULL, *reference = NULL;
     PyObject *kept_args = NULL, *kept_kwargs = NULL;
     if (ready_now(operation, args, kwargs, shape, dtype, kind)) {
         /* A view keeps the line it was written at: its step is read again whenever the array is written into. */
@@ -1921,6 +1959,12 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
     if (settings == NULL) {
         goto fail;
     }
+    if (node_thread_id_at >= 0) {
+        tid = PyLong_FromUnsignedLong((unsigned long)PyThread_get_thread_ident());
+        if (tid == NULL) {
+            goto fail;
+        }
+    }
     node = pool_new(&node_pool);
     if (node == NULL) {
         goto fail;
@@ -1944,6 +1988,10 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
     SLOT(node, node_at[N_EXPOSED]) = Py_NewRef(Py_False);
     SLOT(node, node_at[N_SPEC]) = Py_NewRef(spec);
     SLOT(node, node_at[N_REP]) = Py_NewRef(zero);
+    if (node_thread_id_at >= 0) {
+        SLOT(node, node_thread_id_at) = tid;
+        tid = NULL;
+    }
     PyObject_GC_Track(node);
     reference = PyWeakref_NewRef(node, forget);
     if (reference == NULL || PySet_Add(pending, reference) < 0) {
@@ -1976,7 +2024,9 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
     }
     PyObject *observer = graph_cache_valid ? cached_observer : PyDict_GetItemWithError(graph_names, s_observer);
     if (observer != NULL && observer != Py_None) {
+        Py_INCREF(observer);
         PyObject *heard = PyObject_CallMethodObjArgs(observer, s_made, node, name, NULL);
+        Py_DECREF(observer);
         if (heard == NULL) {
             goto fail;
         }
@@ -2005,6 +2055,7 @@ fail:
     Py_XDECREF(number);
     Py_XDECREF(line);
     Py_XDECREF(settings);
+    Py_XDECREF(tid);
     Py_XDECREF(reference);
     Py_XDECREF(node);
     return NULL;
@@ -3676,7 +3727,9 @@ writable_as(PyObject *target, int waits)
             return NULL;
         }
     } else if (!is_dense_rep(held) && SLOT(held, node_at[N_OPERATION]) == Py_None) {
+        Py_INCREF(held);
         PyObject *ro = PyObject_CallOneArg(is_read_only_fn, held);
+        Py_DECREF(held);
         if (ro == NULL) {
             PyErr_Clear();
             return NULL;
@@ -3687,6 +3740,10 @@ writable_as(PyObject *target, int waits)
             if (is_ro < 0) {
                 PyErr_Clear();
             }
+            return NULL;
+        }
+        /* Re-verify cell still holds `held` after Python call. */
+        if (SLOT(cell, cell_at[C_NODE]) != held) {
             return NULL;
         }
     }
@@ -3704,7 +3761,9 @@ writable_as(PyObject *target, int waits)
             PyObject *view_node = PyTuple_GET_ITEM(seen, 1);
             if (view_node != NULL && Py_TYPE(view_node) == Node && !is_dense_rep(view_node)
                 && SLOT(view_node, node_at[N_OPERATION]) == Py_None) {
+                Py_INCREF(view_node);
                 PyObject *ro = PyObject_CallOneArg(is_read_only_fn, view_node);
+                Py_DECREF(view_node);
                 if (ro == NULL) {
                     PyErr_Clear();
                     return NULL;
@@ -3715,6 +3774,9 @@ writable_as(PyObject *target, int waits)
                     if (is_ro < 0) {
                         PyErr_Clear();
                     }
+                    return NULL;
+                }
+                if (SLOT(cell, cell_at[C_NODE]) != held) {
                     return NULL;
                 }
             }
@@ -3761,8 +3823,9 @@ write_now(PyObject *target, PyObject *held, PyObject *perform, PyObject *reads, 
         }
     }
     int done = -1;
+    Py_INCREF(held);
     PyObject *view = Py_NewRef(SLOT(held, node_at[N_VALUE]));
-    PyObject *steps = SLOT(target, lazy_at[L_STEPS]);
+    PyObject *steps = Py_NewRef(SLOT(target, lazy_at[L_STEPS]));
     PyObject *values = NULL, *made = NULL;
     for (Py_ssize_t place = 0; place < PyTuple_GET_SIZE(steps); place++) {
         /* `step.of(view)`: the view operation on the array, then its own arguments. */
@@ -3809,7 +3872,9 @@ write_now(PyObject *target, PyObject *held, PyObject *perform, PyObject *reads, 
 out:
     Py_XDECREF(made);
     Py_XDECREF(values);
+    Py_DECREF(steps);
     Py_DECREF(view);
+    Py_DECREF(held);
     return done;
 }
 
@@ -3827,9 +3892,12 @@ defer_write(PyObject *target, PyObject *name, PyObject *perform, PyObject *reads
     if (cell == NULL) {
         return -1;
     }
-    PyObject *held = SLOT(cell, cell_at[C_NODE]);
+    Py_INCREF(cell);
+    PyObject *held = Py_NewRef(SLOT(cell, cell_at[C_NODE]));
     int now = write_now(target, held, perform, reads, direct);
     if (now != 0) {
+        Py_DECREF(held);
+        Py_DECREF(cell);
         return now < 0 ? -1 : 0;
     }
     int strict = SLOT(held, node_at[N_STRICT]) == Py_True;
@@ -3849,14 +3917,17 @@ defer_write(PyObject *target, PyObject *name, PyObject *perform, PyObject *reads
         node = deferred(run, name, args, kwargs, SLOT(held, node_at[N_SHAPE]), SLOT(held, node_at[N_DTYPE]), write_kind,
                         strict ? Py_True : Py_False, NULL, SLOT(held, node_at[N_SPEC]), frame);
     }
+    Py_DECREF(held);
     Py_XDECREF(run);
     Py_XDECREF(args);
     Py_XDECREF(kwargs);
     if (node == NULL) {
+        Py_DECREF(cell);
         return -1;
     }
     Py_INCREF(node);
     Py_SETREF(SLOT(cell, cell_at[C_NODE]), node);
+    Py_DECREF(cell);
     /* Notify after `cell.node` replaces `held` so refcount checks inside the callback see exact counts. */
     PyObject *on_def = graph_cache_valid ? cached_on_deferred : PyDict_GetItemWithError(graph_names, s_on_deferred);
     if (on_def != NULL && on_def != Py_None) {
@@ -3908,7 +3979,7 @@ memory_now(PyObject *target, PyObject **held)
         return Miss;
     }
     view = Py_NewRef(SLOT(*held, node_at[N_VALUE]));
-    PyObject *steps = SLOT(target, lazy_at[L_STEPS]);
+    PyObject *steps = Py_NewRef(SLOT(target, lazy_at[L_STEPS]));
     for (Py_ssize_t place = 0; place < PyTuple_GET_SIZE(steps); place++) {
         /* `step.of(view)`: the view operation on the array, then its own arguments. */
         PyObject *step = PyTuple_GET_ITEM(steps, place);
@@ -3918,11 +3989,13 @@ memory_now(PyObject *target, PyObject **held)
         Py_XDECREF(first);
         Py_XDECREF(all);
         if (next == NULL) {
+            Py_DECREF(steps);
             Py_DECREF(view);
             return NULL;
         }
         Py_SETREF(view, next);
     }
+    Py_DECREF(steps);
     return view;
 }
 
@@ -4022,12 +4095,14 @@ in_place_now(PyObject *target, PyObject *other, PyObject *apply)
         Py_DECREF(operand);
         return view;
     }
+    Py_XINCREF(held);
     PyObject *made = updated_by_its_loop(apply, view, operand);
     if (made == Miss) {
         made = PyObject_CallFunctionObjArgs(apply, view, operand, NULL);
     }
     Py_DECREF(operand);
     if (made == NULL) {
+        Py_XDECREF(held);
         Py_DECREF(view);
         return NULL;
     }
@@ -4035,12 +4110,15 @@ in_place_now(PyObject *target, PyObject *other, PyObject *apply)
     Py_DECREF(view);
     Py_DECREF(made);
     if (!same) {
+        Py_XDECREF(held);
         /* Never for an array with dimensions, which is all that came this far. */
         PyErr_SetString(PyExc_RuntimeError, "an in-place operator on an array gave another object");
         return NULL;
     }
     written_at_once++;
-    if (strict && strict_now(target, held) < 0) {
+    int mark_strict = strict ? strict_now(target, held) : 0;
+    Py_XDECREF(held);
+    if (mark_strict < 0) {
         return NULL;
     }
     return Py_NewRef(target);
@@ -4113,6 +4191,99 @@ fail:
     return NULL;
 }
 
+/* Whether a NumPy dtype kind is numeric or boolean (`biufc`). */
+static inline int
+is_numeric_kind(char kind)
+{
+    return kind == 'b' || kind == 'i' || kind == 'u' || kind == 'f' || kind == 'c';
+}
+
+/* Whether assigning `value` (whose node/object is `read`) into an array of `target_dtype` is guaranteed
+ * not to raise a NumPy value/type/overflow error at assignment time (issue #686 Bug 9).
+ * Returns 1 when guaranteed safe to defer, 0 to fall back to Python for exact NumPy validation. */
+static int
+assignment_value_safe(PyObject *value, PyObject *read, PyObject *target_dtype)
+{
+    if (!PyArray_DescrCheck(target_dtype)) {
+        return 0;
+    }
+    PyArray_Descr *descr = (PyArray_Descr *)target_dtype;
+    char tkind = descr->kind;
+    if (!is_numeric_kind(tkind)) {
+        return 0;
+    }
+    if (PyBool_Check(value)) {
+        return 1;
+    }
+    if (PyLong_CheckExact(value)) {
+        if (tkind == 'b') {
+            return 1;
+        }
+        if (tkind == 'i') {
+            int overflow = 0;
+            long long v = PyLong_AsLongLongAndOverflow(value, &overflow);
+            if (overflow != 0 || (v == -1 && PyErr_Occurred())) {
+                PyErr_Clear();
+                return 0;
+            }
+            switch (descr->elsize) {
+            case 1: return v >= INT8_MIN && v <= INT8_MAX;
+            case 2: return v >= INT16_MIN && v <= INT16_MAX;
+            case 4: return v >= INT32_MIN && v <= INT32_MAX;
+            case 8: return 1;
+            default: return 0;
+            }
+        }
+        if (tkind == 'u') {
+            unsigned long long v = PyLong_AsUnsignedLongLong(value);
+            if (v == (unsigned long long)-1 && PyErr_Occurred()) {
+                PyErr_Clear();
+                return 0;
+            }
+            switch (descr->elsize) {
+            case 1: return v <= UINT8_MAX;
+            case 2: return v <= UINT16_MAX;
+            case 4: return v <= UINT32_MAX;
+            case 8: return 1;
+            default: return 0;
+            }
+        }
+        /* Float or complex target: any int64 fits in double/float without OverflowError;
+         * huge ints (e.g. `1 << 2000`) fall back to Python to raise OverflowError. */
+        int overflow = 0;
+        (void)PyLong_AsLongLongAndOverflow(value, &overflow);
+        if (overflow != 0 || PyErr_Occurred()) {
+            PyErr_Clear();
+            return 0;
+        }
+        return descr->type_num != NPY_HALF;
+    }
+    if (PyFloat_CheckExact(value)) {
+        return tkind == 'b' || tkind == 'f' || tkind == 'c';
+    }
+    if (PyComplex_CheckExact(value)) {
+        return tkind == 'b' || tkind == 'c';
+    }
+    if (Py_TYPE(value) == Ndarray) {
+        return is_numeric_kind(PyArray_DESCR((PyArrayObject *)value)->kind);
+    }
+    if (Py_TYPE(value) == Lazy && read != NULL && Py_TYPE(read) == Node) {
+        PyObject *rdtype = SLOT(read, node_at[N_DTYPE]);
+        if (!PyArray_DescrCheck(rdtype)) {
+            return 0;
+        }
+        if (rdtype == target_dtype) {
+            return 1;
+        }
+        PyObject *rshape = SLOT(read, node_at[N_SHAPE]);
+        if (PyTuple_CheckExact(rshape) && PyTuple_GET_SIZE(rshape) > 0) {
+            return is_numeric_kind(((PyArray_Descr *)rdtype)->kind);
+        }
+        return 0;
+    }
+    return 0;
+}
+
 /* `x[index] = value` for an index of whole numbers and slices and a value known to fit: the quick road of
  * `LazyArray.__setitem__`, by what `array._plain_assignment_fits` vouches for. None (new reference), `Miss`, or NULL. */
 static PyObject *
@@ -4129,6 +4300,7 @@ set_item(PyObject *target, PyObject *index, PyObject *value, PyFrameObject *fram
         return Miss;
     }
     PyObject *held = SLOT(whole, node_at[N_SHAPE]);
+    PyObject *target_dtype = SLOT(whole, node_at[N_DTYPE]);
     PyObject *steps = SLOT(target, lazy_at[L_STEPS]);
     for (Py_ssize_t each = 0; each < PyTuple_GET_SIZE(steps); each++) {
         PyObject *step = PyTuple_GET_ITEM(steps, each);
@@ -4136,6 +4308,7 @@ set_item(PyObject *target, PyObject *index, PyObject *value, PyFrameObject *fram
             return Miss;
         }
         held = SLOT(step, step_at[S_SHAPE]);
+        target_dtype = SLOT(step, step_at[S_DTYPE]);
     }
     PyObject *result = Miss, *read = NULL, *shape = NULL, *assign = NULL;
     PyObject *selected = basic_shape(held, index);
@@ -4157,6 +4330,9 @@ set_item(PyObject *target, PyObject *index, PyObject *value, PyFrameObject *fram
         if (PyErr_Occurred()) {
             goto fail;
         }
+        goto done;
+    }
+    if (!assignment_value_safe(value, read, target_dtype)) {
         goto done;
     }
     /* `rules.broadcasts_into(shape, selected)`. */
@@ -4219,13 +4395,14 @@ set_through(PyObject *target, PyObject *index, PyObject *value, PyFrameObject *f
     if (aim == NULL || (Py_TYPE(value) == Lazy && SLOT(value, lazy_at[L_HELD]) == SLOT(target, lazy_at[L_HELD]))) {
         return Miss;
     }
-    PyObject *held = Py_None, *steps = SLOT(target, lazy_at[L_STEPS]);
+    PyObject *held = Py_None, *target_dtype = SLOT(aim, node_at[N_DTYPE]), *steps = SLOT(target, lazy_at[L_STEPS]);
     for (Py_ssize_t each = 0; each < PyTuple_GET_SIZE(steps); each++) {
         PyObject *step = PyTuple_GET_ITEM(steps, each);
         if (SLOT(step, step_at[S_PLAIN]) != Py_True) {
             return Miss;
         }
         held = SLOT(step, step_at[S_SHAPE]);
+        target_dtype = SLOT(step, step_at[S_DTYPE]);
     }
     PyObject *single[1] = {index};
     PyObject **items = whole ? &PyTuple_GET_ITEM(index, 0) : single;
@@ -4260,6 +4437,9 @@ set_through(PyObject *target, PyObject *index, PyObject *value, PyFrameObject *f
         if (PyErr_Occurred()) {
             goto fail;
         }
+        goto done;
+    }
+    if (!assignment_value_safe(value, read, target_dtype)) {
         goto done;
     }
     /* The key: the shape assigned into if the array is a view, the value's shape with a placeholder for a length
@@ -5247,6 +5427,7 @@ set_now(PyObject *target, PyObject *index, PyObject *value)
     if (view == NULL || view == Miss) {
         return view;
     }
+    Py_XINCREF(held);
     PyObject *result = Miss, *settled = NULL, *assigned = NULL;
     int basic = 1, plain = 1, strict = 0;
     int element = element_write(view, index, value, &strict);
@@ -5310,11 +5491,13 @@ set_now(PyObject *target, PyObject *index, PyObject *value)
 done:
     Py_XDECREF(settled);
     Py_XDECREF(assigned);
+    Py_XDECREF(held);
     Py_DECREF(view);
     return result;
 fail:
     Py_XDECREF(settled);
     Py_XDECREF(assigned);
+    Py_XDECREF(held);
     Py_DECREF(view);
     return NULL;
 }
@@ -6686,6 +6869,7 @@ ufunc_into_now(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, PyO
         view = NULL;
         goto done;
     }
+    Py_XINCREF(held);
     stack[count] = view;
     PyObject *made = PyObject_Vectorcall(ufunc, stack, (size_t)count, out_names);
     if (made == NULL) {
@@ -6696,6 +6880,7 @@ ufunc_into_now(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, PyO
     written_at_once++;
     result = strict && strict_now(target, held) < 0 ? NULL : Py_NewRef(target);
 done:
+    Py_XDECREF(held);
     Py_XDECREF(view);
     Py_XDECREF(values[0]);
     Py_XDECREF(values[1]);
@@ -6742,7 +6927,9 @@ count_at_once(PyObject *call)
         }
         return -1;
     }
+    Py_INCREF(fallback);
     PyObject *counted = PyObject_CallFunctionObjArgs(fallback, at_once_kind, call, NULL);
+    Py_DECREF(fallback);
     if (counted == NULL) {
         return -1;
     }
@@ -11329,6 +11516,16 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
         || offsets((PyTypeObject *)standin_module, MODULE_FIELDS, M_FIELDS, module_at)) {
         return NULL;
     }
+    {
+        static const char *const NODE_THREAD_ID[1] = {"thread_id"};
+        Py_ssize_t off = -1;
+        if (offsets((PyTypeObject *)node, NODE_THREAD_ID, 1, &off) == 0) {
+            node_thread_id_at = off;
+        } else {
+            PyErr_Clear();
+            node_thread_id_at = -1;
+        }
+    }
     Node = (PyTypeObject *)node;
     Lazy = (PyTypeObject *)lazy;
     Cell = (PyTypeObject *)cell;
@@ -11858,8 +12055,17 @@ plain_now(PyObject *node)
             return 0; /* Failed, or its memory taken by a write: Python says what follows. */
         }
     }
-    /* Asked before the values are taken, which are references to them. */
-    PyObject *lender = lendable(node, operation, args, count);
+    /* Asked before the values are taken, which are references to them.
+     * Never lend when the node's errstate can invoke a Python callback (`"call"` or `"log"`),
+     * because the callback could observe or re-enter after `lender`'s buffer was mutated. */
+    PyObject *lender = dict_has_callback_mode(SLOT(node, node_at[N_ERRSTATE]))
+        ? NULL : lendable(node, operation, args, count);
+    /* Hold owned references across `PyObject_Vectorcall`: a signal handler or callback
+     * running inside the NumPy call can re-enter and settle `node`, dropping `node.args`
+     * and freeing a borrowed `lender` (issue #686 Bug 1). */
+    Py_XINCREF(lender);
+    Py_INCREF(operation);
+    Py_INCREF(args);
     for (Py_ssize_t place = 0; place < count; place++) {
         PyObject *arg = PyTuple_GET_ITEM(args, place);
         values[place] = Py_NewRef(Py_TYPE(arg) == Node ? SLOT(arg, node_at[N_VALUE]) : arg);
@@ -11867,20 +12073,34 @@ plain_now(PyObject *node)
     if (lender != NULL) {
         values[count] = Py_NewRef(SLOT(lender, node_at[N_VALUE]));
     }
-    Py_INCREF(operation);
     PyObject *value = PyObject_Vectorcall(operation, values, (size_t)count, lender != NULL ? out_names : NULL);
     Py_DECREF(operation);
+    Py_DECREF(args);
     for (Py_ssize_t place = 0; place < count + (lender != NULL); place++) {
         Py_DECREF(values[place]);
     }
     if (value == NULL) {
+        /* If `lender` was mutated in place before a non-Exception BaseException (such as
+         * KeyboardInterrupt from a warning or signal handler) aborted the call, detach
+         * `lender.value` so a retry cannot silently recompute on overwritten memory (Bug 2). */
+        if (lender != NULL && !PyErr_ExceptionMatches(PyExc_Exception)) {
+            Py_SETREF(SLOT(lender, node_at[N_VALUE]), Py_NewRef(Py_None));
+        }
+        Py_XDECREF(lender);
         return -1;
+    }
+    if (SLOT(node, node_at[N_OPERATION]) == Py_None) {
+        /* A re-entrant call already settled `node` while `Vectorcall` ran. */
+        Py_DECREF(value);
+        Py_XDECREF(lender);
+        return 1;
     }
     if (lender != NULL) {
         /* The lender's memory is the node's now: as a write made in place does, the lender keeps no value. */
         Py_SETREF(SLOT(lender, node_at[N_VALUE]), Py_NewRef(Py_None));
         lent++;
     }
+    Py_XDECREF(lender);
     /* `node.value = value`, then `graph.settle(node)`. */
     Py_SETREF(SLOT(node, node_at[N_VALUE]), value);
     Py_SETREF(SLOT(node, node_at[N_OPERATION]), Py_NewRef(Py_None));
@@ -11932,11 +12152,28 @@ module_run_nodes(PyObject *module, PyObject *const *args, Py_ssize_t count)
     PyObject *slow = args[5], *failed = args[6];
     int pending_only = PyObject_IsTrue(args[7]);
     PyObject *active = PyObject_GetAttr(quiet, s_active), *caught = PyObject_GetAttr(quiet, s_caught);
+    PyObject *in_progress = NULL;
+    if (graph_names != NULL) {
+        in_progress = PyDict_GetItemWithError(graph_names, s_in_progress);
+        if (in_progress == NULL && PyErr_Occurred()) {
+            Py_XDECREF(active);
+            Py_XDECREF(caught);
+            return NULL;
+        }
+        if (in_progress != NULL && !PySet_Check(in_progress)) {
+            in_progress = NULL;
+        }
+        Py_XINCREF(in_progress);
+    }
     PyObject *node = NULL;
     if (active == NULL || caught == NULL || pending_only < 0) {
         goto fail;
     }
     while (PyList_GET_SIZE(todo) > 0) {
+        /* Deliver pending signals (e.g. Ctrl-C) at a clean boundary between settled nodes (issue #686 Bug 2). */
+        if (PyErr_CheckSignals() < 0) {
+            goto fail;
+        }
         /* `todo.pop()`: the list lets go of the node, so an intermediate is freed with its last reader. */
         Py_ssize_t last = PyList_GET_SIZE(todo) - 1;
         node = Py_NewRef(PyList_GET_ITEM(todo, last));
@@ -11946,7 +12183,8 @@ module_run_nodes(PyObject *module, PyObject *const *args, Py_ssize_t count)
         int python = 1, look = 1;
         if (Py_TYPE(node) == Node) {
             PyObject *number = SLOT(node, node_at[N_NUMBER]);
-            if (pending_only && SLOT(node, node_at[N_OPERATION]) == Py_None) {
+            /* Always skip nodes already settled (e.g. by a re-entrant callback/signal handler, issue #686 Bug 1). */
+            if (SLOT(node, node_at[N_OPERATION]) == Py_None) {
                 Py_CLEAR(node);
                 continue;
             }
@@ -11959,7 +12197,8 @@ module_run_nodes(PyObject *module, PyObject *const *args, Py_ssize_t count)
             }
             int inside = !inherited && inner != Py_None ? PySet_Contains(inner, number) : 0;
             int grouped = !inherited && inside == 0 && groups != Py_None ? PyDict_Contains(groups, number) : 0;
-            if (inside < 0 || grouped < 0) {
+            int busy = !inherited && !inside && !grouped && in_progress != NULL ? PySet_Contains(in_progress, number) : 0;
+            if (inside < 0 || grouped < 0 || busy < 0) {
                 goto fail;
             }
             if (inside) {
@@ -11968,10 +12207,39 @@ module_run_nodes(PyObject *module, PyObject *const *args, Py_ssize_t count)
                     goto fail;
                 }
                 python = look = 0;
-            } else if (!inherited && !grouped && enabled && SLOT(node, node_at[N_ERRSTATE]) == active) {
+            } else if (!inherited && !grouped && !busy && enabled
+                       && SLOT(node, node_at[N_ERRSTATE]) == active
+                       && !dict_has_callback_mode(SLOT(node, node_at[N_ERRSTATE]))) {
                 PyObject *origin = Py_NewRef(SLOT(node, node_at[N_ORIGIN]));
+                PyObject *owned_number = Py_NewRef(number);
                 Py_ssize_t noted = PyList_GET_SIZE(numbers);
-                int done = PyList_Append(numbers, number) < 0 ? -2 : plain_now(node);
+                int tracked = 0;
+                int done;
+                if (PyList_Append(numbers, owned_number) < 0) {
+                    done = -2;
+                } else if (in_progress != NULL && PySet_Add(in_progress, owned_number) < 0) {
+                    done = -2;
+                } else {
+                    tracked = (in_progress != NULL);
+                    done = plain_now(node);
+                }
+                if (tracked) {
+                    PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
+                    int had_err = PyErr_Occurred() != NULL;
+                    if (had_err) {
+                        PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
+                    }
+                    int discarded = PySet_Discard(in_progress, owned_number);
+                    if (had_err) {
+                        PyErr_Clear();
+                        PyErr_Restore(exc_t, exc_v, exc_tb);
+                    } else if (discarded < 0) {
+                        Py_DECREF(owned_number);
+                        Py_DECREF(origin);
+                        goto fail;
+                    }
+                }
+                Py_DECREF(owned_number);
                 if (done == 0) {
                     /* Python's to compute, and to note. */
                     if (PyList_SetSlice(numbers, noted, PyList_GET_SIZE(numbers), NULL) < 0) {
@@ -12050,11 +12318,13 @@ module_run_nodes(PyObject *module, PyObject *const *args, Py_ssize_t count)
             }
         }
     }
+    Py_XDECREF(in_progress);
     Py_DECREF(active);
     Py_DECREF(caught);
     Py_RETURN_NONE;
 fail:
     Py_XDECREF(node);
+    Py_XDECREF(in_progress);
     Py_XDECREF(active);
     Py_XDECREF(caught);
     return NULL;
@@ -12348,6 +12618,30 @@ module_place_leave(PyObject *module, PyObject *token)
 
 #endif
 
+/* Reset C-side transient state in a forked child process (issue #686 Bug 5).
+ * Async-signal-safe: touches only plain C scalars, never Python refcounts. */
+static void
+reset_core_state_after_fork(void)
+{
+    pending_leaf_ref_bytes = 0;
+    pending_boundary_bytes = 0;
+    watermark_cooldown_bytes = 0;
+    watermark_flush_armed = 0;
+#if CORE_ELIDE_PLATFORM
+    core_elide_calibrating = 0;
+    core_elide_probing = 0;
+    core_elide_calibrator = 0;
+#endif
+}
+
+static PyObject *
+module_reset_after_fork(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+    reset_core_state_after_fork();
+    Py_RETURN_NONE;
+}
+
 static PyObject *
 module_set_inexact(PyObject *module, PyObject *arg)
 {
@@ -12361,6 +12655,8 @@ module_set_inexact(PyObject *module, PyObject *arg)
 }
 
 static PyMethodDef methods[] = {
+    {"reset_after_fork", module_reset_after_fork, METH_NOARGS,
+     "Reset transient C-core state (watermark armed flag, elide calibration state) after fork()."},
     {"set_inexact", module_set_inexact, METH_O,
      "Enable or disable reading clean-room inexact math operations in find()."},
     {"place_enter", module_place_enter, METH_NOARGS,
@@ -12501,8 +12797,11 @@ PyInit__core(void)
     s_note = PyUnicode_InternFromString("note");
     s_issue = PyUnicode_InternFromString("issue");
     s_fallback = PyUnicode_InternFromString("fallback");
+    s_call_mode = PyUnicode_InternFromString("call");
+    s_log_mode = PyUnicode_InternFromString("log");
+    s_in_progress = PyUnicode_InternFromString("_in_progress");
     out_names = s_out ? PyTuple_Pack(1, s_out) : NULL;
-    if (!s_fallback || !out_names) {
+    if (!s_fallback || !s_call_mode || !s_log_mode || !s_in_progress || !out_names) {
         Py_DECREF(module);
         return NULL;
     }
@@ -12521,5 +12820,14 @@ PyInit__core(void)
         Py_DECREF(module);
         return NULL;
     }
+#if !defined(_WIN32)
+    {
+        static int atfork_registered = 0;
+        if (!atfork_registered) {
+            pthread_atfork(NULL, NULL, reset_core_state_after_fork);
+            atfork_registered = 1;
+        }
+    }
+#endif
     return module;
 }

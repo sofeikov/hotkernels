@@ -12,8 +12,10 @@ import itertools
 import logging
 import operator
 import os
+import signal
 import sys
 import threading
+import warnings
 import weakref
 from dataclasses import dataclass, field
 from types import CodeType, FrameType
@@ -83,6 +85,535 @@ _FUSABLE_OPERATIONS: frozenset[Any] = frozenset({
 # computes nodes one by one under the same lock. Making a node does not take
 # it: a node joins the pending set in one step, and the set is read as a whole.
 LOCK = threading.RLock()
+# Node numbers currently executing on the evaluating thread (guarded by `LOCK`).
+# Read by `evaluate.py` and `_core.c` to detect and reject re-entrant cycles
+# when a callback or signal handler evaluates a lazy array during a gather.
+_in_progress: set[int] = set()
+# `np.errstate` modes that use NumPy's `errcall` callback or logger.
+_ERR_CALL_MODES = frozenset(("call", "log"))
+# Thread identifier of the main thread, the only thread that runs Python signal handlers.
+_MAIN_THREAD_ID = threading.main_thread().ident
+# Async signals deferred across in-place buffer mutations + node settlement and `finally:` teardown.
+_DEFER_SIGNALS: tuple[int, ...] = tuple(
+    getattr(signal, name)
+    for name in ("SIGINT", "SIGALRM", "SIGVTALRM", "SIGPROF", "SIGTERM", "SIGHUP", "SIGUSR1", "SIGUSR2")
+    if hasattr(signal, name)
+)
+# Ref-counted depth of active `enter_signal_guard()` scopes on the main thread.
+_signal_guard_depth = 0
+# Ref-counted depth of active `defer_signals()` critical sections on the main thread.
+_signal_defer_depth = 0
+# Original Python signal handlers `{signum: handler}` saved while `_signal_guard_depth > 0`.
+_saved_signal_handlers: dict[int, Any] = {}
+# Signals caught by `_deferred_signal_handler` while `_signal_defer_depth > 0`.
+_deferred_signals: list[int] = []
+
+
+def _deferred_signal_handler(signum: int, frame: FrameType | None) -> None:
+    """Queue `signum` during an atomic commit or teardown, else dispatch immediately.
+
+    Unlike `signal.pthread_sigmask` (which only masks the calling thread and
+    breaks whenever any background thread exists to receive process signals),
+    intercepting at the Python signal-handler layer works with any number of
+    threads and on every platform.
+
+    Args:
+        signum: Signal number delivered by CPython.
+        frame: Interrupted Python frame.
+    """
+    if _signal_defer_depth > 0:
+        _deferred_signals.append(signum)
+        return
+    orig = _saved_signal_handlers.get(signum)
+    if callable(orig):
+        orig(signum, frame)
+
+
+def _replay_signal_pairs(pairs: list[tuple[int, Any]], frame: FrameType | None) -> None:
+    """Invoke saved signal handlers for queued signals in arrival order.
+
+    Args:
+        pairs: `(signum, handler)` entries captured while signals were deferred.
+        frame: Python frame passed to each handler.
+    """
+    for signum, handler in pairs:
+        if callable(handler):
+            handler(signum, frame)
+
+
+def _install_signal_handlers(installed: list[tuple[int, Any]]) -> None:
+    """Install `_deferred_signal_handler` for every callable signal in `_DEFER_SIGNALS`.
+
+    Kept as a helper outside `enter_signal_guard`'s `try:` so CPython 3.13/3.14
+    never emits an uncovered `JUMP_BACKWARD` inside a `try:` block.
+
+    Args:
+        installed: Output list recording each `(signum, handler)` replaced so far.
+    """
+    for sig in _DEFER_SIGNALS:
+        handler = signal.getsignal(sig)
+        if callable(handler) and handler is not _deferred_signal_handler:
+            _saved_signal_handlers[sig] = handler
+            signal.signal(sig, _deferred_signal_handler)
+            installed.append((sig, handler))
+
+
+def _unwind_signal_handlers(installed: list[tuple[int, Any]]) -> None:
+    """Restore partially installed handlers if `enter_signal_guard` was interrupted.
+
+    Args:
+        installed: `(signum, handler)` entries already replaced before unwinding.
+    """
+    for sig, handler in installed:
+        if signal.getsignal(sig) is _deferred_signal_handler:
+            signal.signal(sig, handler)
+        _saved_signal_handlers.pop(sig, None)
+
+
+def _restore_signal_handlers(saved: list[tuple[int, Any]]) -> None:
+    """Restore original handlers saved by `enter_signal_guard`.
+
+    Kept as a helper outside `leave_signal_guard`'s `try:` so CPython 3.13/3.14
+    never emits an uncovered `JUMP_BACKWARD` inside a `try:` block.
+
+    Args:
+        saved: `(signum, handler)` entries to restore when still owned by this guard.
+    """
+    for sig, handler in saved:
+        if signal.getsignal(sig) is _deferred_signal_handler:
+            signal.signal(sig, handler)
+
+
+def enter_signal_guard() -> bool:
+    """Install `_deferred_signal_handler` for callable async signals on the main thread.
+
+    Entered once per `compute()` / `compute_pending()` (ref-counted for
+    re-entrancy) so inner `defer_signals()` / `restore_signals()` pairs are
+    plain integer counter updates with zero syscalls.
+
+    Returns:
+        True when this call incremented `_signal_guard_depth`, False on worker threads.
+    """
+    global _signal_guard_depth
+    if threading.get_ident() != _MAIN_THREAD_ID:
+        return False
+    if _signal_guard_depth > 0:
+        _signal_guard_depth += 1
+        return True
+    installed: list[tuple[int, Any]] = []
+    try:
+        _install_signal_handlers(installed)
+    except BaseException:
+        _unwind_signal_handlers(installed)
+        raise
+    _signal_guard_depth = 1
+    return True
+
+
+def leave_signal_guard(suppressing_error: bool = False, *, collect: bool = False) -> list[tuple[int, Any]]:
+    """Decrement `_signal_guard_depth`, restoring original signal handlers when it reaches 0.
+
+    Args:
+        suppressing_error: When True, queued signals are not replayed as exceptions.
+        collect: When True, return queued `(signum, handler)` pairs instead of
+            replaying them immediately so the caller can finish warning reissue first.
+
+    Returns:
+        Queued `(signum, handler)` pairs when `collect=True`, else an empty list.
+    """
+    global _signal_guard_depth, _signal_defer_depth
+    if threading.get_ident() != _MAIN_THREAD_ID or _signal_guard_depth <= 0:
+        return []
+    _signal_guard_depth -= 1
+    if _signal_guard_depth > 0:
+        return []
+    saved = list(_saved_signal_handlers.items())
+    _saved_signal_handlers.clear()
+    _signal_defer_depth += 1
+    try:
+        _restore_signal_handlers(saved)
+    finally:
+        _signal_defer_depth -= 1
+    if not _deferred_signals or _signal_defer_depth > 0:
+        return []
+    queued_sigs = list(_deferred_signals)
+    _deferred_signals.clear()
+    saved_map = dict(saved)
+    pairs = [(sig, saved_map.get(sig)) for sig in queued_sigs]
+    if collect:
+        return pairs
+    if not suppressing_error:
+        _replay_signal_pairs(pairs, sys._getframe(1))
+    return []
+
+
+def finish_signal_guard(sig_token: int, guard_depth: int) -> list[tuple[int, Any]]:
+    """Atomically leave `compute()`/`compute_pending()`'s signal guard and deferral scope.
+
+    Restores original signal handlers and decrements `_signal_guard_depth`
+    BEFORE dropping `_signal_defer_depth` for `sig_token`, so a signal arriving
+    during `finally:` cannot invoke `_deferred_signal_handler` at defer depth 0
+    and abort `leave_signal_guard()`.
+
+    Args:
+        sig_token: Token returned by `defer_signals()` for the teardown section.
+        guard_depth: Value of `_signal_guard_depth` saved before entering `try:`.
+
+    Returns:
+        Queued `(signum, handler)` pairs to replay once warning reissue finishes,
+        or an empty list when nested or when no signals were queued.
+    """
+    global _signal_guard_depth, _signal_defer_depth
+    if threading.get_ident() != _MAIN_THREAD_ID:
+        return []
+    saved_map: dict[int, Any] | None = None
+    try:
+        if _signal_guard_depth > guard_depth:
+            _signal_guard_depth = guard_depth
+            if _signal_guard_depth == 0:
+                saved = list(_saved_signal_handlers.items())
+                _saved_signal_handlers.clear()
+                saved_map = dict(saved)
+                _restore_signal_handlers(saved)
+    finally:
+        if sig_token and _signal_defer_depth > 0:
+            _signal_defer_depth -= 1
+        if _signal_guard_depth == 0:
+            _signal_defer_depth = 0
+    if _signal_defer_depth > 0 or not _deferred_signals:
+        return []
+    queued_sigs = list(_deferred_signals)
+    _deferred_signals.clear()
+    lookup = saved_map if saved_map is not None else _saved_signal_handlers
+    return [(sig, lookup.get(sig)) for sig in queued_sigs]
+
+
+def defer_signals() -> int:
+    """Defer Python signal handler execution on the main thread until `restore_signals`.
+
+    Prevents a pending `KeyboardInterrupt` (or other signal handler) from firing
+    between an in-place C buffer mutation (`operator.imul`, `ufunc(..., out=...)`,
+    `_fused.run_compiled`) and settling the node, even when background threads
+    are present in the process.
+
+    Returns:
+        Token to pass to `restore_signals()`: `0` on worker threads (no-op),
+        `1` when inside an active `enter_signal_guard()`, or `2` when this call
+        installed a temporary guard.
+    """
+    global _signal_defer_depth
+    if threading.get_ident() != _MAIN_THREAD_ID:
+        return 0
+    if _signal_guard_depth == 0:
+        enter_signal_guard()
+        _signal_defer_depth += 1
+        return 2
+    _signal_defer_depth += 1
+    return 1
+
+
+def restore_signals(token: int, suppressing_error: bool = False) -> None:
+    """End a `defer_signals()` critical section and replay any queued signals at depth 0.
+
+    Args:
+        token: Token returned by `defer_signals()`.
+        suppressing_error: When True, do not replay queued signals (an exception
+            is already propagating or the caller will replay after leaving the guard).
+    """
+    global _signal_defer_depth
+    if not token:
+        return
+    if _signal_defer_depth > 0:
+        _signal_defer_depth -= 1
+    if token == 2:
+        leave_signal_guard(suppressing_error=suppressing_error)
+        return
+    if _signal_defer_depth == 0 and _deferred_signals and not suppressing_error:
+        queued_sigs = list(_deferred_signals)
+        _deferred_signals.clear()
+        pairs = [(sig, _saved_signal_handlers.get(sig)) for sig in queued_sigs]
+        _replay_signal_pairs(pairs, sys._getframe(1))
+# Optional C-core fork reset callback registered by `array.use_core`, or None.
+reset_core_after_fork: Callable[[], None] | None = None
+# Additional child-process reset hooks registered by sibling modules (e.g. `evaluate.py`).
+_after_fork_hooks: list[Callable[[], None]] = []
+# Lock guarding installation and teardown of the thread-scoped warning capture hook.
+_WARN_HOOK_LOCK = threading.Lock()
+# Per-thread stacks of active `_WarningCapture` handles.
+_WARN_CAPTURERS: dict[int, list["_WarningCapture"]] = {}
+# Original `warnings._showwarnmsg` present at import time, used as a safe fallback.
+_BASE_SHOWWARNMSG: Callable[[warnings.WarningMessage], None] = getattr(
+    warnings, "_showwarnmsg", warnings._showwarnmsg_impl
+)
+# The `warnings._showwarnmsg` active immediately before `_dispatch_warnmsg` was installed.
+_ORIG_SHOWWARNMSG: Callable[[warnings.WarningMessage], None] | None = None
+
+
+class _ErrState(dict):
+    """Cached `np.geterr()` mapping paired with its `np.geterrcall()` callback.
+
+    Subclasses `dict` so `np.seterr(**errstate)`, `errstate.get(...)`, and
+    comparisons against plain `np.geterr()` dicts keep working unchanged,
+    while two `_ErrState` instances with different callbacks compare unequal.
+    """
+
+    __slots__ = ("call", "has_call")
+
+    def __init__(self, modes: dict[str, str], call: Any = None) -> None:
+        """Store NumPy error modes and their associated `errcall` handler.
+
+        Args:
+            modes: Mapping returned by `np.geterr()`.
+            call: Callback or logger returned by `np.geterrcall()`, or None.
+        """
+        super().__init__(modes)
+        self.call = call
+        self.has_call = "call" in modes.values()
+
+    def __eq__(self, other: object) -> bool:
+        """Compare modes, plus callback identity when `other` is also an `_ErrState`.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            True when modes match (and callbacks match by identity for `_ErrState`).
+        """
+        if type(other) is _ErrState:
+            return dict.__eq__(self, other) and self.call is other.call
+        return dict.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        """Return the logical negation of `__eq__`.
+
+        Args:
+            other: Object to compare against.
+
+        Returns:
+            True when `self` and `other` are not equal.
+        """
+        return not self.__eq__(other)
+
+
+def _active_warning_filters() -> list[Any]:
+    """Return the warnings filter list active for this thread or context."""
+    getter = getattr(warnings, "_get_filters", None)
+    return warnings.filters if getter is None else getter()
+
+
+def _dispatch_warnmsg(msg: warnings.WarningMessage) -> None:
+    """Route a warning to the current thread's active capture list, or forward it.
+
+    Args:
+        msg: Recorded warning details from Python's warnings machinery.
+    """
+    stack = _WARN_CAPTURERS.get(threading.get_ident())
+    if stack:
+        top = stack[-1]
+        if top.active:
+            top.caught.append(msg)
+            return
+    orig = _ORIG_SHOWWARNMSG
+    (orig if orig is not None else _BASE_SHOWWARNMSG)(msg)
+
+
+class _ThreadWarningMatcher:
+    """Filter matcher that matches warnings emitted on one specific thread."""
+
+    __slots__ = ("thread_id", "active", "capturing")
+
+    def __init__(self, thread_id: int, capturing: bool = False) -> None:
+        """Create a thread-scoped warning matcher.
+
+        Args:
+            thread_id: `threading.get_ident()` of the owning thread.
+            capturing: When True, consults only the topmost active `_WarningCapture`
+                on `thread_id` so paused inner reissues are not recaptured by an outer one.
+        """
+        self.thread_id = thread_id
+        self.active = True
+        self.capturing = capturing
+
+    def match(self, _text: str) -> bool:
+        """Return True when this matcher should intercept the current warning.
+
+        Args:
+            _text: Warning message string supplied by Python's warnings module.
+
+        Returns:
+            True only on `self.thread_id` while active.
+        """
+        if not self.active or threading.get_ident() != self.thread_id:
+            return False
+        if self.capturing:
+            stack = _WARN_CAPTURERS.get(self.thread_id)
+            return bool(stack and stack[-1].active)
+        return True
+
+
+class suppress_warnings:
+    """Suppress warnings on the current thread without clearing warning registries.
+
+    Inserting and removing a thread-scoped `"ignore"` filter directly avoids
+    incrementing `_warnings._filters_version`, so `__warningregistry__` entries
+    throughout the process stay intact and other threads are unaffected.
+    """
+
+    __slots__ = ("_entry", "_filters", "_matcher")
+
+    def __enter__(self) -> "suppress_warnings":
+        """Install the thread-scoped ignore filter."""
+        self._matcher = _ThreadWarningMatcher(threading.get_ident(), capturing=False)
+        self._entry = ("ignore", self._matcher, Warning, None, 0)
+        self._filters = _active_warning_filters()
+        self._filters.insert(0, self._entry)
+        return self
+
+    def __exit__(self, _kind: Any, _error: Any, _traceback: Any) -> None:
+        """Deactivate and remove the thread-scoped ignore filter."""
+        self._matcher.active = False
+        try:
+            self._filters.remove(self._entry)
+        except ValueError:
+            pass
+
+
+def _remove_capturer_locked(capture: "_WarningCapture") -> None:
+    """Remove `capture` from `_WARN_CAPTURERS` and restore `_showwarnmsg` when empty.
+
+    Must be called while `_WARN_HOOK_LOCK` is held. Kept as a helper outside
+    `_WarningCapture.stop()`'s `with`/`try` blocks so CPython 3.13/3.14 never
+    emits an uncovered `JUMP_BACKWARD` inside `with`.
+
+    Args:
+        capture: The `_WarningCapture` instance being stopped.
+    """
+    global _ORIG_SHOWWARNMSG
+    stack = _WARN_CAPTURERS.get(capture._tid)
+    if stack is not None:
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx] is capture:
+                del stack[idx]
+                break
+        if not stack:
+            del _WARN_CAPTURERS[capture._tid]
+    if not _WARN_CAPTURERS and getattr(warnings, "_showwarnmsg", None) is _dispatch_warnmsg:
+        if _ORIG_SHOWWARNMSG is not None:
+            warnings._showwarnmsg = _ORIG_SHOWWARNMSG
+            _ORIG_SHOWWARNMSG = None
+
+
+class _WarningCapture:
+    """Thread-scoped warning capturer that preserves global warning deduplication.
+
+    Installs a thread-scoped `"always"` filter entry without mutating
+    `_warnings._filters_version` and routes captured warnings for this thread
+    into `caught` while forwarding all other threads' warnings unchanged.
+    """
+
+    __slots__ = ("caught", "active", "_tid", "_matcher", "_entry", "_filters", "_started")
+
+    def __init__(self, caught: list[warnings.WarningMessage] | None = None) -> None:
+        """Prepare a warning capture handle.
+
+        Args:
+            caught: Optional list to append captured `WarningMessage` objects into;
+                a new list is created when omitted.
+        """
+        self.caught: list[warnings.WarningMessage] = [] if caught is None else caught
+        self.active = False
+        self._tid = threading.get_ident()
+        self._matcher = _ThreadWarningMatcher(self._tid, capturing=True)
+        self._entry = ("always", self._matcher, Warning, None, 0)
+        self._filters: list[Any] | None = None
+        self._started = False
+
+    def start(self) -> list[warnings.WarningMessage]:
+        """Begin capturing warnings on the current thread.
+
+        Returns:
+            The list receiving captured `WarningMessage` instances.
+        """
+        global _ORIG_SHOWWARNMSG
+        if self._started:
+            self.active = True
+            return self.caught
+        sig_mask = defer_signals()
+        try:
+            self._tid = threading.get_ident()
+            self._matcher.thread_id = self._tid
+            self._matcher.active = True
+            self.active = True
+            try:
+                with _WARN_HOOK_LOCK:
+                    stack = _WARN_CAPTURERS.get(self._tid)
+                    if stack is None:
+                        _WARN_CAPTURERS[self._tid] = [self]
+                    else:
+                        stack.append(self)
+                    current = getattr(warnings, "_showwarnmsg", None)
+                    if current is not _dispatch_warnmsg:
+                        _ORIG_SHOWWARNMSG = current
+                        warnings._showwarnmsg = _dispatch_warnmsg
+                    self._started = True
+                filters = _active_warning_filters()
+                self._filters = filters
+                filters.insert(0, self._entry)
+            except BaseException:
+                self.stop()
+                raise
+        finally:
+            restore_signals(sig_mask)
+        return self.caught
+
+    def pause(self) -> None:
+        """Temporarily suspend capturing so reissued warnings use the user's filters."""
+        self.active = False
+
+    def resume(self) -> None:
+        """Resume capturing after a `pause()`."""
+        if self._started:
+            self.active = True
+
+    def stop(self) -> None:
+        """Stop capturing and uninstall the thread-scoped filter and dispatcher hook."""
+        global _ORIG_SHOWWARNMSG
+        sig_token = defer_signals()
+        try:
+            self.active = False
+            self._matcher.active = False
+            self._started = False
+            filters = self._filters
+            if filters is not None:
+                self._filters = None
+                try:
+                    filters.remove(self._entry)
+                except ValueError:
+                    pass
+            with _WARN_HOOK_LOCK:
+                _remove_capturer_locked(self)
+        finally:
+            restore_signals(sig_token)
+
+    def __enter__(self) -> list[warnings.WarningMessage]:
+        """Start capturing warnings and return the list of captured messages."""
+        return self.start()
+
+    def __exit__(self, _kind: Any, _error: Any, _traceback: Any) -> None:
+        """Stop capturing warnings on block exit."""
+        self.stop()
+
+
+def capture_warnings(caught: list[warnings.WarningMessage] | None = None) -> _WarningCapture:
+    """Create a thread-scoped warning capture context manager.
+
+    Args:
+        caught: Optional list to append captured warnings into.
+
+    Returns:
+        A `_WarningCapture` context manager that does not reset `__warningregistry__`.
+    """
+    return _WarningCapture(caught)
 
 # Lines of the user's code remembered at most, before the memory is emptied
 # and starts again. A program has as many as it has places that write an
@@ -285,6 +816,8 @@ class Node:
     # `0` (`RepKind.DENSE`) means `value` is an unwrapped `np.ndarray` or
     # `np.generic`; non-zero marks a `CompressedValue` or a pending hint.
     rep: int = 0
+    # Thread identifier (`threading.get_ident()`) that created this pending node; 0 for leaves.
+    thread_id: int = 0
 
     @property
     def pending(self) -> bool:
@@ -358,8 +891,8 @@ _audit_cooldown_bytes = 0
 # Set when a watermark check decides to flush; cleared and executed on the next
 # lazy entry so the current statement's RHS is no longer on CPython's stack.
 _flush_armed = False
-# Re-entrancy guard preventing recursive watermark flushes.
-_in_watermark_flush = False
+# Re-entrancy guard: thread IDs currently inside a watermark flush (guarded by `LOCK`).
+_in_watermark_flush: set[int] = set()
 # Lifetime counters for `watermark_stats()`.
 _watermark_flushes = 0
 _watermark_audits = 0
@@ -449,7 +982,7 @@ def leaf(value: Any, source: str = "array", kind: str = "", strict: bool = False
         A computed node with that value.
     """
     node = Node(next(_numbers), "array", None, (), {}, value.shape, value.dtype, origin, None, value, None, kind, strict,
-                exposed, 0, int(rep))
+                exposed, 0, int(rep), 0)
     if observer is not None:
         observer.made(node, source)
     return node
@@ -498,7 +1031,7 @@ def deferred(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict
     node = Node(next(_numbers), name, operation, args, kwargs, shape, dtype,
                 origin or caller(frame or sys._getframe(1)),
                 remembered[1] if remembered[0] is _error_settings.get() else errstate(),
-                None, None, kind, strict, False, spec, int(rep))
+                None, None, kind, strict, False, spec, int(rep), threading.get_ident())
     _pending.add(weakref.ref(node, _forget))
     COUNTS.deferred += 1
     if MEMORY_WATERMARK > 0:
@@ -625,20 +1158,25 @@ def shape_text(shape: tuple[int, ...]) -> str:
 
 
 def errstate() -> dict:
-    """Return the `np.errstate` in effect, as `np.geterr()` gives it.
+    """Return the `np.errstate` in effect, as `np.geterr()` plus `np.geterrcall()`.
 
     Returns:
-        A dictionary that is shared by every node written under the same
-        settings and must not be changed. NumPy replaces its record of the
-        settings whenever they change, so the dictionary made for one record
-        is right for as long as that record is the one in effect.
+        An `_ErrState` dictionary shared by every node written under the same
+        settings (must not be mutated). NumPy replaces its record of the
+        settings whenever `np.seterr`, `np.seterrcall`, or `np.errstate`
+        changes them, so the cached object stays valid for as long as that
+        record is in effect.
     """
     global _last_errstate
     settings = _error_settings.get()
     seen, found = _last_errstate
     if seen is not settings:
-        found = np.geterr()
-        _last_errstate = (settings, found)
+        modes = np.geterr()
+        call = np.geterrcall() if any(mode in _ERR_CALL_MODES for mode in modes.values()) else None
+        found = _ErrState(modes, call)
+        # Never cache callback-bearing settings globally so user closures and captured arrays can be freed.
+        if call is None:
+            _last_errstate = (settings, found)
     return found
 
 
@@ -772,12 +1310,14 @@ def pending_count() -> int:
     return len(_pending)
 
 
-def pending_nodes() -> list[Node]:
-    """Return the nodes waiting to be computed, the newest first.
+def _pending_nodes_locked(thread_id: int | None) -> list[Node]:
+    """Collect pending nodes while `LOCK` is held.
+
+    Args:
+        thread_id: Optional thread filter (`None` for all pending nodes).
 
     Returns:
-        A list in descending number, so that `pop()` yields them in the order
-        they were written.
+        Pending nodes sorted by descending `node.number`.
     """
     if not _pending:
         # Nothing to copy, and the table of a set that was large goes back.
@@ -786,7 +1326,30 @@ def pending_nodes() -> list[Node]:
     # `list()` copies the set in one step, so a node that dies or is made
     # while the copy is read changes nothing here.
     alive = (reference() for reference in list(_pending))
-    return sorted((node for node in alive if node is not None and node.pending), key=lambda node: node.number, reverse=True)
+    if thread_id is None:
+        return sorted((node for node in alive if node is not None and node.pending),
+                      key=lambda node: node.number, reverse=True)
+    return sorted(
+        (node for node in alive
+         if node is not None and node.pending and getattr(node, "thread_id", 0) in (0, thread_id)),
+        key=lambda node: node.number,
+        reverse=True,
+    )
+
+
+def pending_nodes(thread_id: int | None = None) -> list[Node]:
+    """Return the nodes waiting to be computed, the newest first.
+
+    Args:
+        thread_id: When given, return only pending nodes created by that thread
+            (or nodes with `thread_id == 0`). When None, return all pending nodes.
+
+    Returns:
+        A list in descending number, so that `pop()` yields them in the order
+        they were written.
+    """
+    with LOCK:
+        return _pending_nodes_locked(thread_id)
 
 
 def release_pending() -> None:
@@ -806,10 +1369,11 @@ def release_pending() -> None:
     compute it first. In Python they are two steps, so without the core the
     table is kept, and an empty set is still answered without a walk.
     """
-    if release is not None:
-        release()
-    if not _pending:
-        reset_pending_bytes()
+    with LOCK:
+        if release is not None:
+            release()
+        if not _pending:
+            reset_pending_bytes()
 
 
 def is_boundary_operation(operation: Any, kind: str) -> bool:
@@ -946,36 +1510,53 @@ def run_armed_flush() -> bool:
     Returns:
         True when a watermark flush ran, False otherwise.
     """
-    global _flush_armed, _in_watermark_flush, _watermark_flushes
-    if not _flush_armed or _in_watermark_flush or flush_pending is None:
+    global _flush_armed, _watermark_flushes
+    if not _flush_armed or flush_pending is None:
         return False
-    _flush_armed = False
-    arm = set_flush_armed
-    if arm is not None:
-        arm(False)
-    if len(_pending) < 2:
-        if not _pending:
+    tid = threading.get_ident()
+    with LOCK:
+        if not _flush_armed or tid in _in_watermark_flush or flush_pending is None:
+            return False
+        _flush_armed = False
+        arm = set_flush_armed
+        if arm is not None:
+            arm(False)
+        if len(_pending) < 2:
+            if not _pending:
+                reset_pending_bytes()
+            return False
+        try:
+            _in_watermark_flush.add(tid)
+            flush_pending(Trigger(LIMIT, WATERMARK_TRIGGER_CALL))
+            _watermark_flushes += 1
             reset_pending_bytes()
-        return False
-    _in_watermark_flush = True
-    try:
-        flush_pending(Trigger(LIMIT, WATERMARK_TRIGGER_CALL))
-        _watermark_flushes += 1
-        reset_pending_bytes()
-        return True
-    finally:
-        _in_watermark_flush = False
+            return True
+        finally:
+            _in_watermark_flush.discard(tid)
 
 
 def pending_memory_audit() -> tuple[int, int, int]:
     """Audit live pending nodes to measure deduplicated pinned and boundary bytes.
 
-    All temporary references are local and released when this function returns.
+    Acquires `LOCK` so concurrent evaluation on another thread cannot mutate
+    pending nodes or array references mid-audit. All temporary references are
+    local and released when this function returns.
 
     Returns:
         `(pinned_bytes, unheld_pinned_bytes, boundary_bytes)` across all live
         pending nodes, counting only arrays and boundary outputs at or above
         `WATERMARK_MIN_BYTES`.
+    """
+    with LOCK:
+        return _pending_memory_audit_locked()
+
+
+def _pending_memory_audit_locked() -> tuple[int, int, int]:
+    """Run the pending memory audit while `LOCK` is held.
+
+    Returns:
+        `(pinned_bytes, unheld_pinned_bytes, boundary_bytes)` across all live
+        pending nodes.
     """
     live = [node for ref in list(_pending) if (node := ref()) is not None and node.pending]
     audit_hook = async_audit_hook
@@ -1144,35 +1725,39 @@ def maybe_flush_watermark(is_write: bool, is_boundary: bool) -> bool:
     global _approx_leaf_bytes, _approx_boundary_bytes, _audit_cooldown_bytes
     global _flush_armed, _watermark_audits
     wm = MEMORY_WATERMARK
-    if wm <= 0 or _in_watermark_flush or _flush_armed or len(_pending) < 2 or flush_pending is None:
+    if wm <= 0 or _flush_armed or flush_pending is None:
         return False
-    _watermark_audits += 1
-    _pinned, unheld, boundary = pending_memory_audit()
-    reclaimable = unheld + boundary
-    hard = WATERMARK_HARD_MULTIPLIER * wm
-    should_flush = False
-    if is_write:
-        should_flush = reclaimable >= wm
-    elif is_boundary:
-        should_flush = reclaimable >= hard
-    else:
-        should_flush = unheld >= hard or (len(_pending) >= WATERMARK_DEPTH_CUT and reclaimable >= hard)
+    tid = threading.get_ident()
+    with LOCK:
+        if wm <= 0 or tid in _in_watermark_flush or _flush_armed or len(_pending) < 2 or flush_pending is None:
+            return False
+        _watermark_audits += 1
+        _pinned, unheld, boundary = _pending_memory_audit_locked()
+        reclaimable = unheld + boundary
+        hard = WATERMARK_HARD_MULTIPLIER * wm
+        should_flush = False
+        if is_write:
+            should_flush = reclaimable >= wm
+        elif is_boundary:
+            should_flush = reclaimable >= hard
+        else:
+            should_flush = unheld >= hard or (len(_pending) >= WATERMARK_DEPTH_CUT and reclaimable >= hard)
 
-    if not should_flush:
-        cooldown = reclaimable + max(wm // 2, WATERMARK_MIN_BYTES)
-        _approx_leaf_bytes = unheld
-        _approx_boundary_bytes = boundary
-        _audit_cooldown_bytes = cooldown
-        sync = sync_watermark_bytes
-        if sync is not None:
-            sync(unheld, boundary, cooldown)
-        return False
+        if not should_flush:
+            cooldown = reclaimable + max(wm // 2, WATERMARK_MIN_BYTES)
+            _approx_leaf_bytes = unheld
+            _approx_boundary_bytes = boundary
+            _audit_cooldown_bytes = cooldown
+            sync = sync_watermark_bytes
+            if sync is not None:
+                sync(unheld, boundary, cooldown)
+            return False
 
-    _flush_armed = True
-    arm = set_flush_armed
-    if arm is not None:
-        arm(True)
-    return True
+        _flush_armed = True
+        arm = set_flush_armed
+        if arm is not None:
+            arm(True)
+        return True
 
 
 def watermark_stats() -> dict[str, int]:
@@ -1212,3 +1797,63 @@ def settle(node: Node) -> None:
     node.operation, node.args, node.kwargs = None, (), {}
     # A reference to a living node is equal to any other reference to it.
     _pending.discard(weakref.ref(node))
+
+
+def _atfork_before() -> None:
+    """Acquire evaluation and warning locks in strict order before `fork()`."""
+    LOCK.acquire()
+    _WARN_HOOK_LOCK.acquire()
+
+
+def _atfork_parent() -> None:
+    """Release locks in reverse order in the parent after `fork()`."""
+    _WARN_HOOK_LOCK.release()
+    LOCK.release()
+
+
+def _atfork_child() -> None:
+    """Reset inherited locks and dead-thread state in the child after `fork()`."""
+    global LOCK, _WARN_HOOK_LOCK, _flush_armed, _ORIG_SHOWWARNMSG, _MAIN_THREAD_ID
+    global _signal_guard_depth, _signal_defer_depth
+    current_tid = threading.get_ident()
+    _MAIN_THREAD_ID = current_tid
+    # Restore any signal handler replaced by the parent's guard if the child is starting fresh.
+    for sig, handler in list(_saved_signal_handlers.items()):
+        if signal.getsignal(sig) is _deferred_signal_handler:
+            signal.signal(sig, handler)
+    _saved_signal_handlers.clear()
+    _deferred_signals.clear()
+    _signal_guard_depth = 0
+    _signal_defer_depth = 0
+    # Keep only any active warning capturer belonging to the surviving thread.
+    surviving = _WARN_CAPTURERS.get(current_tid)
+    _WARN_CAPTURERS.clear()
+    if surviving:
+        _WARN_CAPTURERS[current_tid] = surviving
+    elif getattr(warnings, "_showwarnmsg", None) is _dispatch_warnmsg:
+        if _ORIG_SHOWWARNMSG is not None:
+            warnings._showwarnmsg = _ORIG_SHOWWARNMSG
+            _ORIG_SHOWWARNMSG = None
+    _WARN_HOOK_LOCK = threading.Lock()
+    try:
+        LOCK.release()
+    except RuntimeError:
+        LOCK = threading.RLock()
+    _in_progress.clear()
+    _in_watermark_flush.clear()
+    _flush_armed = False
+    arm = set_flush_armed
+    if arm is not None:
+        arm(False)
+    if reset_core_after_fork is not None:
+        reset_core_after_fork()
+    for hook in _after_fork_hooks:
+        hook()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_atfork_before,
+        after_in_parent=_atfork_parent,
+        after_in_child=_atfork_child,
+    )
