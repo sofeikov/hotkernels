@@ -104,3 +104,34 @@ The recorded run was taken again when the binding was added, after the spec and 
 - **check:** verified via Linux x86-64 CI
 - **Kept:** yes
 - **Notes:** stores `*result` and tests the 11-bit exponent at `.Lreturn` / `.Lfinish` (zero inner-loop changes).
+
+## 12. Pure `vaddpd` in `.Lquad_loop` (issue 677 Bug 8, not kept)
+
+- **Idea:** replace the two `vfmadd231pd` instructions (with `ymm15 = 1.0`) in `.Lquad_loop` with `vaddpd` and remove `.Lone` / `vbroadcastsd ymm15` so denormal inputs never trigger Intel FMA microcode assists. No other loop in `kernel.s` uses `vfmadd` with `1.0`.
+- **check:** `PASS sum_f64 (x86_64): 29,817 cases` (fresh seed `174320295`).
+- **compare (`--against HEAD`, Intel Core i5-14600KF, load 4.41 -> 3.89):** `RESULT: significantly slower (0.973x, 95% interval 0.970 – 0.976)`.
+  - `n = 1,024`: `31.5 ns` vs `27.2 ns` (`0.86x`).
+  - `n = 4,096`: `125.8 ns` vs `105.5 ns` (`0.84x`).
+  - All other sizes (`16, 64, 256, 16K..16M`): `1.00x–1.01x`.
+- **Bug 8 reproducer (`x = np.random.default_rng(0).random(100_000) * 1e-310; x.sum()`):**
+  - Before (`vfmadd231pd`): NumPy `14.02 us` (min `12.73 us`) vs hotkernels `144.69 us` (min `143.46 us`) -> `0.10x` (10.3x slower).
+  - After (`vaddpd`): NumPy `12.65 us` (min `12.58 us`) vs hotkernels `5.17 us` (min `5.12 us`) -> `2.45x` (28.0x faster, `exact=True`).
+- **Kept:** no (regresses normal data at 1K–4K beyond noise floor; replaced by attempt 13).
+
+## 13. Lightweight `MXCSR.DE` guard switching to `.Lquad_loop_vadd` (issue 677 Bug 8)
+
+- **Idea:** keep `.Lquad_loop` with `vfmadd231pd` so normal data saturates ports 0/1/5 at 1K–4K, and add a sibling `.Lquad_loop_vadd` using `vaddpd` for all eight chains (jumping to shared `.Lquad_last`). Once per quad at `.Lquad_body` (shared by aligned and `.Lquad_rot` paths, outside the inner loop), inspect `MXCSR.DE` (bit 1) with `vstmxcsr [rsp - 32]; test byte ptr [rsp - 32], 2; jnz .Lquad_loop_vadd`. Never calls `ldmxcsr`, so no serialization and caller sticky FP flags are never altered. `[rsp - 32]` is unused in the red zone (`n`, `t`, `result` occupy `-8..-24`).
+- **check:** `PASS sum_f64 (x86_64): 29,817 cases` (fresh seed `2812114920`).
+- **compare (`--against HEAD`, Intel Core i5-14600KF, load 5.04 -> 4.72):** `RESULT: no significant difference (0.996x, 95% interval 0.987 – 1.006)`.
+  - `n = 16`: `1.9 ns` vs `1.9 ns` (`1.00x n.s.`).
+  - `n = 64`: `4.5 ns` vs `4.5 ns` (`1.00x n.s.`).
+  - `n = 256`: `8.8 ns` vs `8.8 ns` (`1.00x n.s.`).
+  - `n = 1,024`: `27.8 ns` vs `27.2 ns` (`0.98x [0.98 – 0.98]`).
+  - `n = 4,096`: `107.1 ns` vs `105.6 ns` (`0.98x [0.98 – 0.99]`).
+  - `n = 16,384..16,777,216`: `0.98x–1.01x` (all `n.s.`).
+  - Note: an earlier contended run (load jumping `2.90 -> 5.08`, `1,024` at `48.2 ns`) read `0.992x [0.988 – 0.997]`; a standalone `taskset -c 0` C microbenchmark confirmed the true cost is `0.31 ns` at 1,024 (`26.85 ns` vs `26.54 ns`) and `1.14 ns` at 4,096 (`106.71 ns` vs `105.57 ns`).
+- **Bug 8 reproducer (`x = np.random.default_rng(0).random(100_000) * 1e-310; x.sum()`):**
+  - Fresh Python subprocess (`hk` first, before any NumPy denormal sum): `call1 = 42.97 us`, `call2 = 6.11 us`.
+  - Fresh Python subprocess (`np` first, then `hk`): `cold: np = 43.56 us`, `hk_call1 = 56.43 us`, `exact = True`; `warm: np_med = 13.72 us (min 13.36)`, `hk_med = 5.16 us (min 4.89)` -> `2.66x` faster than NumPy (`28.0x` faster than before).
+  - C harness with `MXCSR.DE` explicitly cleared before call 1 (`n = 100,000` denormals): `DE_before=0 DE_after=1 cold_den=15.62 us warm_den=4.72 us norm_DE0=4.81 us` (cold call pays at most one quad of assists instead of ~195 quads, `9.3x` faster than before even cold).
+- **Kept:** yes (preserves normal-data speed within noise while eliminating the 10.3x denormal cliff).

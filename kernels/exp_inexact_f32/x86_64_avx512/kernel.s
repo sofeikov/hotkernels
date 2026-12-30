@@ -35,6 +35,7 @@ exp_inexact_f32:
     vbroadcastss zmm25, [rip + .Lc4]
     vbroadcastss zmm26, [rip + .Lc5]
     vbroadcastss zmm27, [rip + .Lc6]
+    xor     r11d, r11d                  # sticky deferred flags: bit0=FE_UNDERFLOW
 
     cmp     rdx, 32
     jb      .Lvec16
@@ -49,7 +50,7 @@ exp_inexact_f32:
     vpcmpud k1, zmm2, zmm17, 6          # |xA| > 87.0f (NaN > finite)
     vpcmpud k2, zmm3, zmm17, 6          # |xB| > 87.0f
     kortestw k1, k2
-    jnz     .Lvec32_slow
+    jnz     .Lvec32_patch
 
     vmovaps zmm2, zmm19
     vmovaps zmm3, zmm19
@@ -99,18 +100,113 @@ exp_inexact_f32:
     jae     .Lvec32
     jmp     .Lvec16
 
-.Lvec32_slow:
-    mov     rcx, 32
-.Lvec32_sl:
-    vmovss  xmm0, [rdi]
-    lea     r10, [rip + .Lvec32_sr]
+.Lvec32_patch:
+    # Save original inputs in free regs zmm28..zmm29 (safe even when out == x).
+    vmovaps zmm28, zmm0
+    vmovaps zmm29, zmm1
+
+    # Sanitize special lanes (k1, k2) to +0.0f so the vector fast path raises no flags.
+    knotw   k5, k1
+    knotw   k6, k2
+    vmovaps zmm0{k5}{z}, zmm0
+    vmovaps zmm1{k6}{z}, zmm1
+
+    vmovaps zmm2, zmm19
+    vmovaps zmm3, zmm19
+    vfmadd231ps zmm2, zmm0, zmm18
+    vfmadd231ps zmm3, zmm1, zmm18
+    vsubps  zmm4, zmm2, zmm19
+    vsubps  zmm5, zmm3, zmm19
+    vpslld  zmm2, zmm2, 23
+    vpslld  zmm3, zmm3, 23
+    vfnmadd231ps zmm0, zmm4, zmm20
+    vfnmadd231ps zmm1, zmm5, zmm20
+    vfnmadd231ps zmm0, zmm4, zmm21
+    vfnmadd231ps zmm1, zmm5, zmm21
+    vmulps  zmm4, zmm0, zmm0
+    vmulps  zmm5, zmm1, zmm1
+    vmovaps zmm6, zmm27
+    vmovaps zmm7, zmm27
+    vmovaps zmm8, zmm26
+    vmovaps zmm9, zmm26
+    vfmadd213ps zmm6, zmm4, zmm25
+    vfmadd213ps zmm7, zmm5, zmm25
+    vfmadd213ps zmm8, zmm4, zmm24
+    vfmadd213ps zmm9, zmm5, zmm24
+    vfmadd213ps zmm6, zmm4, zmm23
+    vfmadd213ps zmm7, zmm5, zmm23
+    vfmadd231ps zmm6, zmm8, zmm0
+    vfmadd231ps zmm7, zmm9, zmm1
+    vfmadd231ps zmm0, zmm4, zmm6
+    vfmadd231ps zmm1, zmm5, zmm7
+    vaddps  zmm0, zmm0, zmm22
+    vaddps  zmm1, zmm1, zmm22
+    vmulps  zmm0, zmm0, zmm2
+    vmulps  zmm1, zmm1, zmm3
+
+    # Handle finite pure underflow (0xc2d00001 <= bits <= 0xff7fffff) in SIMD.
+    vbroadcastss zmm30, [rip + .Luf_lo_p1]
+    vbroadcastss zmm31, [rip + .Luf_span_m1]
+    vpsubd  zmm2, zmm28, zmm30
+    vpsubd  zmm3, zmm29, zmm30
+    vpcmpud k3, zmm2, zmm31, 2          # ufA: <=u 0x3caffffe
+    vpcmpud k4, zmm3, zmm31, 2          # ufB
+    kortestw k3, k4
+    jz      .Lvec32_p_no_uf
+    or      r11d, 1                     # defer FE_UNDERFLOW
+    knotw   k5, k3
+    knotw   k6, k4
+    vmovaps zmm0{k5}{z}, zmm0           # -> +0.0f
+    vmovaps zmm1{k6}{z}, zmm1
+    kandnw  k1, k3, k1
+    kandnw  k2, k4, k2
+.Lvec32_p_no_uf:
+
+    # Handle NaNs (|x| > 0x7f800000) in SIMD via masked x + x (quiets sNaN + FE_INVALID).
+    vpandd  zmm2, zmm28, zmm16
+    vpandd  zmm3, zmm29, zmm16
+    vbroadcastss zmm30, [rip + .Linf_bits]
+    vpcmpud k3, zmm2, zmm30, 6          # nanA: >u 0x7f800000
+    vpcmpud k4, zmm3, zmm30, 6          # nanB
+    kortestw k3, k4
+    jz      .Lvec32_p_no_nan
+    vaddps  zmm0{k3}, zmm28, zmm28
+    vaddps  zmm1{k4}, zmm29, zmm29
+    kandnw  k1, k3, k1
+    kandnw  k2, k4, k2
+.Lvec32_p_no_nan:
+
+    vmovups [rsi], zmm0
+    vmovups [rsi + 64], zmm1
+
+    # Patch only remaining special lanes (±inf, transition bands, overflow).
+    kortestw k1, k2
+    jz      .Lvec32_p_done
+    kmovw   ecx, k1
+    kmovw   r8d, k2
+    shl     r8d, 16
+    or      ecx, r8d
+    sub     rsp, 136
+    vmovups [rsp], zmm28
+    vmovups [rsp + 64], zmm29
+.Lvec32_p_loop:
+    bsf     r9d, ecx
+    lea     r8d, [rcx - 1]
+    and     ecx, r8d
+    vmovss  xmm0, [rsp + r9*4]
+    mov     [rsp + 128], r9
+    lea     r10, [rip + .Lvec32_p_ret]
     jmp     .Lscalar
-.Lvec32_sr:
-    vmovss  [rsi], xmm0
-    add     rdi, 4
-    add     rsi, 4
-    dec     rcx
-    jnz     .Lvec32_sl
+.Lvec32_p_ret:
+    mov     r9, [rsp + 128]
+    vmovss  [rsi + r9*4], xmm0
+    test    ecx, ecx
+    jnz     .Lvec32_p_loop
+    add     rsp, 136
+
+.Lvec32_p_done:
+    add     rdi, 128
+    add     rsi, 128
     sub     rdx, 32
     cmp     rdx, 32
     jae     .Lvec32
@@ -161,6 +257,11 @@ exp_inexact_f32:
     jnz     .Ltail_loop
 
 .Ldone:
+    test    r11d, 1
+    jz      .Ldone_no_uf
+    vmovss  xmm0, [rip + .Lflt_min]
+    vmulss  xmm0, xmm0, xmm0            # raise deferred FE_UNDERFLOW once
+.Ldone_no_uf:
     vzeroupper
     ret
 
@@ -272,6 +373,9 @@ exp_inexact_f32:
 .Lc6:         .long 0x3ab6d9f2
 .Lflt_max:    .long 0x7f7fffff
 .Lflt_min:    .long 0x00800000
+.Luf_lo_p1:   .long 0xc2d00001
+.Luf_span_m1: .long 0x3caffffe
+.Linf_bits:   .long 0x7f800000
 .p2align 3
 .Linv_ln2_d:    .quad 0x3ff71547652b82fe
 .Lmagic_bias_d: .quad 0x43380000000003ff

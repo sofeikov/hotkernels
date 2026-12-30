@@ -62,7 +62,7 @@ Lvec8:
     orr     v4.16b, v4.16b, v5.16b
     umaxp   v4.4s, v4.4s, v4.4s
     fmov    x10, d4
-    cbnz    x10, Lvec8_slow
+    cbnz    x10, Lvec8_patch
 
     mov     v2.16b, v11.16b
     mov     v3.16b, v11.16b
@@ -113,16 +113,241 @@ Lvec8:
     sub     x2, x2, #8
     b       Lvec8
 
-Lvec8_slow:
-    mov     x11, #8
-Lvec8_sl:
-    ldr     s0, [x0], #4
-    adr     x16, Lvec8_sr
-    b       Lscalar
-Lvec8_sr:
-    str     s0, [x1], #4
+Lvec8_patch:
+    // Save original inputs in free regs v28..v29 and recompute per-lane masks.
+    mov     v28.16b, v0.16b             // orig xA
+    mov     v29.16b, v1.16b             // orig xB
+    cmhi    v30.4s, v2.4s, v9.4s        // specA: |xA| > 87.0f (incl. inf, NaN)
+    cmhi    v31.4s, v3.4s, v9.4s        // specB: |xB| > 87.0f
+
+    // Sanitize special lanes to +0.0f so the vector fast path raises no flags.
+    bic     v0.16b, v0.16b, v30.16b
+    bic     v1.16b, v1.16b, v31.16b
+
+    mov     v2.16b, v11.16b
+    mov     v3.16b, v11.16b
+    fmla    v2.4s, v0.4s, v10.4s
+    fmla    v3.4s, v1.4s, v10.4s
+    fsub    v4.4s, v2.4s, v11.4s
+    fsub    v5.4s, v3.4s, v11.4s
+    shl     v2.4s, v2.4s, #23
+    shl     v3.4s, v3.4s, #23
+    fmls    v0.4s, v4.4s, v12.4s
+    fmls    v1.4s, v5.4s, v12.4s
+    fmls    v0.4s, v4.4s, v13.4s
+    fmls    v1.4s, v5.4s, v13.4s
+    fmul    v4.4s, v0.4s, v0.4s
+    fmul    v5.4s, v1.4s, v1.4s
+    mov     v6.16b, v25.16b
+    mov     v7.16b, v25.16b
+    mov     v16.16b, v24.16b
+    mov     v17.16b, v24.16b
+    fmla    v6.4s, v27.4s, v4.4s
+    fmla    v7.4s, v27.4s, v5.4s
+    fmla    v16.4s, v26.4s, v4.4s
+    fmla    v17.4s, v26.4s, v5.4s
+    mov     v18.16b, v15.16b
+    mov     v19.16b, v15.16b
+    fmla    v18.4s, v6.4s, v4.4s
+    fmla    v19.4s, v7.4s, v5.4s
+    fmla    v18.4s, v16.4s, v0.4s
+    fmla    v19.4s, v17.4s, v1.4s
+    fmla    v0.4s, v4.4s, v18.4s
+    fmla    v1.4s, v5.4s, v19.4s
+    fadd    v0.4s, v0.4s, v14.4s
+    fadd    v1.4s, v1.4s, v14.4s
+    fmul    v0.4s, v0.4s, v2.4s
+    fmul    v1.4s, v1.4s, v3.4s
+
+    // Handle finite pure underflow (x < -104.0f, bits in [0xc2d00001, 0xff7fffff]) in SIMD.
+    ldr     q20, [x9, #288]             // UF_LO_P1 = 0xc2d00001
+    ldr     q21, [x9, #304]             // UF_SPAN  = 0x3cafffff
+    sub     v2.4s, v28.4s, v20.4s
+    sub     v3.4s, v29.4s, v20.4s
+    cmhi    v4.4s, v21.4s, v2.4s        // ufA
+    cmhi    v5.4s, v21.4s, v3.4s        // ufB
+    orr     v6.16b, v4.16b, v5.16b
+    umaxp   v6.4s, v6.4s, v6.4s
+    fmov    x10, d6
+    cbz     x10, Lvec8_p_no_uf
+    bic     v0.16b, v0.16b, v4.16b      // -> +0.0f
+    bic     v1.16b, v1.16b, v5.16b
+    bic     v30.16b, v30.16b, v4.16b
+    bic     v31.16b, v31.16b, v5.16b
+    mrs     x10, fpsr
+    tbnz    x10, #3, Lvec8_p_no_uf      // FPSR.UFC (bit 3) already set?
+    ldr     s2, [x9, #180]              // FLT_MIN
+    fmul    s2, s2, s2                  // raise FE_UNDERFLOW once
+Lvec8_p_no_uf:
+
+    // Handle NaNs (|x| > 0x7f800000) in SIMD via masked x + x (quiets sNaN + FE_INVALID).
+    ldr     q20, [x9, #320]             // INF_BITS = 0x7f800000
+    and     v2.16b, v28.16b, v8.16b
+    and     v3.16b, v29.16b, v8.16b
+    cmhi    v4.4s, v2.4s, v20.4s        // nanA
+    cmhi    v5.4s, v3.4s, v20.4s        // nanB
+    and     v6.16b, v28.16b, v4.16b     // non-NaN lanes -> +0.0f
+    and     v7.16b, v29.16b, v5.16b
+    fadd    v6.4s, v6.4s, v6.4s
+    fadd    v7.4s, v7.4s, v7.4s
+    bit     v0.16b, v6.16b, v4.16b
+    bit     v1.16b, v7.16b, v5.16b
+    bic     v30.16b, v30.16b, v4.16b
+    bic     v31.16b, v31.16b, v5.16b
+
+    stp     q0, q1, [x1]
+
+    // Patch remaining special lanes: vectorize transition bands [-104, -87) and
+    // (87, 88.72283] in float64, then scalar-patch only ±inf / overflow.
+    orr     v4.16b, v30.16b, v31.16b
+    umaxp   v4.4s, v4.4s, v4.4s
+    fmov    x10, d4
+    cbz     x10, Lvec8_p_done
+
+    // inf = (|x| == 0x7f800000), ovf = (0x42b17218 <= x <= 0x7f7fffff).
+    // band = spec & ~inf & ~ovf.
+    ldr     q20, [x9, #320]             // INF_BITS = 0x7f800000
+    and     v2.16b, v28.16b, v8.16b
+    and     v3.16b, v29.16b, v8.16b
+    cmeq    v4.4s, v2.4s, v20.4s        // infA
+    cmeq    v5.4s, v3.4s, v20.4s        // infB
+    ldr     q20, [x9, #368]             // OVF_LO   = 0x42b17218
+    ldr     q21, [x9, #384]             // OVF_SPAN = 0x3cce8de8
+    sub     v2.4s, v28.4s, v20.4s
+    sub     v3.4s, v29.4s, v20.4s
+    cmhi    v6.4s, v21.4s, v2.4s        // ovfA
+    cmhi    v7.4s, v21.4s, v3.4s        // ovfB
+    orr     v4.16b, v4.16b, v6.16b      // nonbandA
+    orr     v5.16b, v5.16b, v7.16b      // nonbandB
+    bic     v6.16b, v30.16b, v4.16b     // bandA
+    bic     v7.16b, v31.16b, v5.16b     // bandB
+
+    orr     v2.16b, v6.16b, v7.16b
+    umaxp   v2.4s, v2.4s, v2.4s
+    fmov    x10, d2
+    cbz     x10, Lvec8_p_scalar
+
+    // Save v0, v1, v30, v31? v28, v29 are orig inputs; v6, v7 are band masks.
+    // Sanitize non-band lanes to +0.0f so vector f64 exp raises no spurious flags.
+    and     v2.16b, v28.16b, v6.16b
+    and     v3.16b, v29.16b, v7.16b
+    sub     sp, sp, #64
+    stp     q0, q1, [sp]
+    stp     q6, q7, [sp, #32]
+
+    add     x10, x9, #192               // &INV_LN2_D
+    ld1r    {v16.2d}, [x10], #8         // INV_LN2_D
+    ld1r    {v17.2d}, [x10], #8         // MAGIC_BIAS_D
+    ld1r    {v18.2d}, [x10], #8         // LN2_HI_D
+    ld1r    {v19.2d}, [x10], #8         // LN2_LO_D
+    mov     x11, #2
+    mov     v20.16b, v2.16b
+Lvec8_p_f64_half:
+    fcvtl   v0.2d, v20.2s
+    fcvtl2  v1.2d, v20.4s
+    mov     v4.16b, v17.16b
+    mov     v5.16b, v17.16b
+    fmla    v4.2d, v0.2d, v16.2d        // km01
+    fmla    v5.2d, v1.2d, v16.2d        // km23
+    fsub    v6.2d, v4.2d, v17.2d        // k01
+    fsub    v7.2d, v5.2d, v17.2d        // k23
+    shl     v4.2d, v4.2d, #52           // scale01 = 2^k
+    shl     v5.2d, v5.2d, #52           // scale23
+    fmls    v0.2d, v6.2d, v18.2d
+    fmls    v1.2d, v7.2d, v18.2d
+    fmls    v0.2d, v6.2d, v19.2d        // r01
+    fmls    v1.2d, v7.2d, v19.2d        // r23
+
+    add     x10, x9, #224               // &d_c8
+    ld1r    {v21.2d}, [x10], #8         // d_c8
+    ld1r    {v22.2d}, [x10], #8         // d_c7
+    mov     v6.16b, v22.16b
+    mov     v7.16b, v22.16b
+    fmla    v6.2d, v21.2d, v0.2d
+    fmla    v7.2d, v21.2d, v1.2d
+    ld1r    {v22.2d}, [x10], #8         // d_c6
+    mov     v21.16b, v22.16b
+    fmla    v21.2d, v6.2d, v0.2d
+    fmla    v22.2d, v7.2d, v1.2d
+    ld1r    {v23.2d}, [x10], #8         // d_c5
+    mov     v6.16b, v23.16b
+    mov     v7.16b, v23.16b
+    fmla    v6.2d, v21.2d, v0.2d
+    fmla    v7.2d, v22.2d, v1.2d
+    ld1r    {v22.2d}, [x10], #8         // d_c4
+    mov     v21.16b, v22.16b
+    fmla    v21.2d, v6.2d, v0.2d
+    fmla    v22.2d, v7.2d, v1.2d
+    ld1r    {v23.2d}, [x10], #8         // d_c3
+    mov     v6.16b, v23.16b
+    mov     v7.16b, v23.16b
+    fmla    v6.2d, v21.2d, v0.2d
+    fmla    v7.2d, v22.2d, v1.2d
+    ld1r    {v22.2d}, [x10], #8         // d_c2 = 0.5
+    mov     v21.16b, v22.16b
+    fmla    v21.2d, v6.2d, v0.2d        // p01
+    fmla    v22.2d, v7.2d, v1.2d        // p23
+    fmul    v6.2d, v0.2d, v0.2d         // r2_01
+    fmul    v7.2d, v1.2d, v1.2d         // r2_23
+    fmla    v0.2d, v21.2d, v6.2d        // r + r2*p
+    fmla    v1.2d, v22.2d, v7.2d
+    fmov    v21.2d, #1.0
+    fadd    v0.2d, v0.2d, v21.2d
+    fadd    v1.2d, v1.2d, v21.2d
+    fmul    v0.2d, v0.2d, v4.2d         // exp in double
+    fmul    v1.2d, v1.2d, v5.2d
+    fcvtn   v4.2s, v0.2d
+    fcvtn2  v4.4s, v1.2d
+
     subs    x11, x11, #1
-    b.ne    Lvec8_sl
+    b.eq    Lvec8_p_f64_done
+    mov     v2.16b, v4.16b              // band result A
+    mov     v20.16b, v3.16b
+    b       Lvec8_p_f64_half
+Lvec8_p_f64_done:
+    ldp     q0, q1, [sp]
+    ldp     q6, q7, [sp, #32]
+    add     sp, sp, #64
+    bit     v0.16b, v2.16b, v6.16b
+    bit     v1.16b, v4.16b, v7.16b
+    bic     v30.16b, v30.16b, v6.16b
+    bic     v31.16b, v31.16b, v7.16b
+
+    orr     v4.16b, v30.16b, v31.16b
+    umaxp   v4.4s, v4.4s, v4.4s
+    fmov    x10, d4
+    cbnz    x10, Lvec8_p_scalar
+    stp     q0, q1, [x1]
+    b       Lvec8_p_done
+
+Lvec8_p_scalar:
+    stp     q0, q1, [x1]
+    ldr     q20, [x9, #336]             // BITW0 = {1, 2, 4, 8}
+    ldr     q21, [x9, #352]             // BITW1 = {16, 32, 64, 128}
+    and     v30.16b, v30.16b, v20.16b
+    and     v31.16b, v31.16b, v21.16b
+    orr     v30.16b, v30.16b, v31.16b
+    addv    s4, v30.4s
+    fmov    w11, s4
+
+    sub     sp, sp, #32
+    stp     q28, q29, [sp]              // safe even when out == x
+Lvec8_p_loop:
+    rbit    w17, w11
+    clz     w17, w17                    // idx = ctz(mask)
+    sub     w12, w11, #1
+    and     w11, w11, w12
+    ldr     s0, [sp, x17, lsl #2]
+    adr     x16, Lvec8_p_ret
+    b       Lscalar
+Lvec8_p_ret:
+    str     s0, [x1, x17, lsl #2]
+    cbnz    w11, Lvec8_p_loop
+    add     sp, sp, #32
+
+Lvec8_p_done:
+    add     x0, x0, #32
+    add     x1, x1, #32
     sub     x2, x2, #8
     b       Lvec8
 
@@ -312,3 +537,11 @@ Lconst:
     .quad 0x3fa5555555555555                               // d_c4 = 1/4!
     .quad 0x3fc5555555555555                               // d_c3 = 1/3!
     .quad 0x3fe0000000000000                               // d_c2 = 1/2!
+    .quad 0                                                // pad to #288
+    .long 0xc2d00001, 0xc2d00001, 0xc2d00001, 0xc2d00001   // #288: UF_LO_P1
+    .long 0x3cafffff, 0x3cafffff, 0x3cafffff, 0x3cafffff   // #304: UF_SPAN
+    .long 0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000   // #320: INF_BITS
+    .long 1, 2, 4, 8                                       // #336: BITW0
+    .long 16, 32, 64, 128                                  // #352: BITW1
+    .long 0x42b17218, 0x42b17218, 0x42b17218, 0x42b17218   // #368: OVF_LO
+    .long 0x3cce8de8, 0x3cce8de8, 0x3cce8de8, 0x3cce8de8   // #384: OVF_SPAN

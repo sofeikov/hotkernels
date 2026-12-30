@@ -64,8 +64,8 @@ const SORT_ROWS_MAX_COLS = 16;
 // Fewest elements and sampling parameters for wide-range unique radix deduplication
 // (UNIQUE_RADIX_* in hook_function.c).
 const UNIQUE_RADIX_MIN_N = 256;
-const UNIQUE_RADIX_SAMPLE = 64;
-const UNIQUE_RADIX_MIN_DISTINCT = 16;
+const UNIQUE_RADIX_SAMPLE = 256;
+const UNIQUE_RADIX_MIN_DISTINCT = 248;
 // Transform size bounds for the inexact FFT hooks (fft.c).
 const FFT_MAX_N = 1048576;
 const FFT_COLS_MAX_ROWS = 262144;
@@ -129,7 +129,7 @@ const HOOKS = {
 // Kernels written in C rather than assembly, and on which architecture.
 const C_KERNELS = {
   cast_u8_f32: "ARM64",
-  maskfill_f32: "x86-64", bincount_u8: "x86-64", count_nonzero_f64: "x86-64", clip_f64: "x86-64",
+  maskfill_f32: "x86-64", bincount_u8: "x86-64", count_nonzero_f64: "x86-64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
   argsort_f32: "both", argsort_i32: "both", argsort_u32: "both",
   unique_i32: "both", unique_counts_i32: "both", unique_inverse_i32: "both",

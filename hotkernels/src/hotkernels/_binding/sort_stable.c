@@ -95,6 +95,17 @@
 // Elements compared at a time when looking for the next fall.
 #define STABLE_SCAN_BLOCK 64
 
+// Parameters for detecting globally ascending arrays with only short-range
+// disorder (such as timestamps with small local jitter). NumPy's timsort
+// handles these in near-linear time, while the radix kernel takes full time.
+// Samples STABLE_LOCAL_WINDOWS evenly spaced windows of STABLE_LOCAL_WINDOW
+// elements (or the whole array when n <= their product). Every window must be
+// globally >= the previous window's maximum, and no pair at distance
+// STABLE_LOCAL_GAP inside a window may be inverted.
+#define STABLE_LOCAL_WINDOWS 128
+#define STABLE_LOCAL_WINDOW 32
+#define STABLE_LOCAL_GAP 12
+
 // What a look at the order of an array found.
 typedef enum {
     // Not in any order worth leaving to NumPy: the kernel's.
@@ -193,6 +204,50 @@ STABLE_ORDER_TEST(stable_next_rise_i32, stable_descending_i32, int32_t, STABLE_R
 STABLE_ORDER_TEST(stable_next_fall_u32, stable_ascending_u32, uint32_t, STABLE_FALLS_INT, STABLE_NOT_BELOW)
 STABLE_ORDER_TEST(stable_next_rise_u32, stable_descending_u32, uint32_t, STABLE_RISES_INT, STABLE_BELOW)
 
+// Defines `local_function`: true when `x[0..n)` looks globally ascending with
+// only short-range disorder inside every sampled window. Stops at the first
+// inversion at distance STABLE_LOCAL_GAP or across window boundaries, so
+// shuffled, reverse-jittered, and shuffled-run arrays reject in window 0 or 1.
+#define STABLE_LOCAL_TEST(local_function, c_type, LESS)                                         \
+    static bool local_function(const c_type *x, npy_intp n) {                                   \
+        if (n <= STABLE_LOCAL_GAP) return false;                                                \
+        const npy_intp span = STABLE_LOCAL_WINDOWS * STABLE_LOCAL_WINDOW;                       \
+        if (n <= span) {                                                                        \
+            for (npy_intp j = STABLE_LOCAL_GAP; j < n; j++) {                                   \
+                if (LESS(x[j], x[j - STABLE_LOCAL_GAP])) return false;                          \
+            }                                                                                   \
+            return true;                                                                        \
+        }                                                                                       \
+        const npy_intp step = (n - STABLE_LOCAL_WINDOW) / (STABLE_LOCAL_WINDOWS - 1);           \
+        c_type prev_max = x[0];                                                                 \
+        for (npy_intp w = 0; w < STABLE_LOCAL_WINDOWS; w++) {                                   \
+            const npy_intp start = (w == STABLE_LOCAL_WINDOWS - 1)                              \
+                                       ? (n - STABLE_LOCAL_WINDOW)                              \
+                                       : (w * step);                                            \
+            const c_type *win = x + start;                                                      \
+            for (npy_intp j = STABLE_LOCAL_GAP; j < STABLE_LOCAL_WINDOW; j++) {                 \
+                if (LESS(win[j], win[j - STABLE_LOCAL_GAP])) return false;                      \
+            }                                                                                   \
+            c_type wmin = win[0];                                                               \
+            c_type wmax = win[0];                                                               \
+            for (npy_intp j = 1; j < STABLE_LOCAL_WINDOW; j++) {                                \
+                const c_type v = win[j];                                                        \
+                if (LESS(v, wmin)) wmin = v;                                                    \
+                if (LESS(wmax, v)) wmax = v;                                                    \
+            }                                                                                   \
+            if (w > 0 && LESS(wmin, prev_max)) return false;                                    \
+            prev_max = wmax;                                                                    \
+        }                                                                                       \
+        return true;                                                                            \
+    }
+
+STABLE_LOCAL_TEST(stable_local_f64, double, STABLE_LESS_FLOAT)
+STABLE_LOCAL_TEST(stable_local_i64, int64_t, STABLE_LESS_INT)
+STABLE_LOCAL_TEST(stable_local_u64, uint64_t, STABLE_LESS_INT)
+STABLE_LOCAL_TEST(stable_local_f32, float, STABLE_LESS_FLOAT)
+STABLE_LOCAL_TEST(stable_local_i32, int32_t, STABLE_LESS_INT)
+STABLE_LOCAL_TEST(stable_local_u32, uint32_t, STABLE_LESS_INT)
+
 // Defines `spread_function`: whether an element outside the long run `run`
 // of an array nearly in order belongs far inside it, past the run's middle
 // element: an element before the run that sorts after the middle one, or one
@@ -272,6 +327,7 @@ static void time_keys(uint64_t *x, npy_intp n) {
 #define STABLE_LESS_TIME(a, b) (TIME_KEY(a) < TIME_KEY(b))
 
 STABLE_SPREAD_TEST(stable_spread_time, int64_t, STABLE_LESS_TIME)
+STABLE_LOCAL_TEST(stable_local_time, int64_t, STABLE_LESS_TIME)
 
 hk_sort_keys hk_sort_keys_of(int type_num) {
     switch (type_num) {
@@ -329,7 +385,16 @@ hk_stable_plan hk_stable_look_spread(hk_sort_keys keys, const void *data, npy_in
                 : keys == HK_KEYS_U32  ? stable_descending_u32(data, n, &run)
                                        : stable_descending_time(data, n, &run);
     }
-    if (order == STABLE_SHUFFLED) return HK_STABLE_SORT;
+    if (order == STABLE_SHUFFLED) {
+        const bool local = keys == HK_KEYS_F64    ? stable_local_f64(data, n)
+                           : keys == HK_KEYS_I64  ? stable_local_i64(data, n)
+                           : keys == HK_KEYS_U64  ? stable_local_u64(data, n)
+                           : keys == HK_KEYS_F32  ? stable_local_f32(data, n)
+                           : keys == HK_KEYS_I32  ? stable_local_i32(data, n)
+                           : keys == HK_KEYS_U32  ? stable_local_u32(data, n)
+                                                  : stable_local_time(data, n);
+        return local ? HK_STABLE_LEAVE : HK_STABLE_SORT;
+    }
     if (order == STABLE_IN_ORDER) return descending ? HK_STABLE_DESCENDING : HK_STABLE_ASCENDING;
     if (run.end > run.start) {
         *spread = keys == HK_KEYS_F64    ? stable_spread_f64(data, n, run, descending)

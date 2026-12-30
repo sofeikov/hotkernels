@@ -31,6 +31,11 @@
 // fits in L1 cache and avoids extra passes over the input for moderate widths.
 #define REDUCE_COL_TILE_F64 2048
 #define REDUCE_COL_TILE_F32 4096
+// Minimum columns per worker when splitting across `inner` (512 bytes per
+// thread). Narrower tables stay single-threaded because every worker must walk
+// all rows and shares the same cache lines and row-to-row addition latency.
+#define REDUCE_MIN_COLS_PER_THREAD_F64 64u
+#define REDUCE_MIN_COLS_PER_THREAD_F32 128u
 
 // Which reduction operation is requested.
 typedef enum {
@@ -426,6 +431,7 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
         const CTYPE mean_div_c = (CTYPE)mid;                                                   \
         const CTYPE var_div_c = (CTYPE)denom;                                                  \
         CTYPE mean_buf[TILE];                                                                  \
+        CTYPE acc_buf[TILE];                                                                   \
         bool bad = false;                                                                      \
         for (size_t o = 0; o < outer; o++) {                                                   \
             const CTYPE *slab = x + o * mid * inner;                                           \
@@ -434,7 +440,7 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
                 const size_t w = (col_end - c0 < (TILE)) ? (col_end - c0) : (TILE);            \
                 CTYPE * __restrict o_tile = out_slab + c0;                                     \
                 if (is_sum || is_mean) {                                                       \
-                    for (size_t k = 0; k < w; k++) o_tile[k] = (CTYPE)0.0;                     \
+                    for (size_t k = 0; k < w; k++) mean_buf[k] = (CTYPE)0.0;                   \
                     size_t r = 0;                                                              \
                     for (; r + 4 <= mid; r += 4) {                                             \
                         const CTYPE * __restrict row0 = slab + r * inner + c0;                 \
@@ -442,19 +448,19 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
                         const CTYPE * __restrict row2 = row1 + inner;                          \
                         const CTYPE * __restrict row3 = row2 + inner;                          \
                         for (size_t k = 0; k < w; k++) {                                       \
-                            o_tile[k] = (((o_tile[k] + row0[k]) + row1[k]) + row2[k]) + row3[k]; \
+                            mean_buf[k] = (((mean_buf[k] + row0[k]) + row1[k]) + row2[k]) + row3[k]; \
                         }                                                                      \
                     }                                                                          \
                     for (; r < mid; r++) {                                                     \
                         const CTYPE * __restrict row = slab + r * inner + c0;                  \
-                        for (size_t k = 0; k < w; k++) o_tile[k] += row[k];                    \
+                        for (size_t k = 0; k < w; k++) mean_buf[k] += row[k];                  \
                     }                                                                          \
-                    for (size_t k = 0; k < w; k++) bad |= !isfinite(o_tile[k]);                \
+                    for (size_t k = 0; k < w; k++) bad |= !isfinite(mean_buf[k]);              \
                     if (bad) return true;                                                      \
                     if (is_mean) {                                                             \
                         if (exact_mean_c) {                                                    \
                             for (size_t k = 0; k < w; k++) {                                   \
-                                const CTYPE total = o_tile[k];                                 \
+                                const CTYPE total = mean_buf[k];                               \
                                 const CTYPE m = total / mean_div_c;                            \
                                 bad |= (total != (CTYPE)0.0 &&                                 \
                                         (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));      \
@@ -462,13 +468,15 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
                             }                                                                  \
                         } else {                                                               \
                             for (size_t k = 0; k < w; k++) {                                   \
-                                const CTYPE total = o_tile[k];                                 \
+                                const CTYPE total = mean_buf[k];                               \
                                 const CTYPE m = (CTYPE)((double)total / mean_div);             \
                                 bad |= (total != (CTYPE)0.0 &&                                 \
                                         (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));      \
                                 o_tile[k] = m;                                                 \
                             }                                                                  \
                         }                                                                      \
+                    } else {                                                                   \
+                        for (size_t k = 0; k < w; k++) o_tile[k] = mean_buf[k];                \
                     }                                                                          \
                 } else {                                                                       \
                     for (size_t k = 0; k < w; k++) mean_buf[k] = (CTYPE)0.0;                   \
@@ -506,7 +514,7 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
                         }                                                                      \
                     }                                                                          \
                     if (bad) return true;                                                      \
-                    for (size_t k = 0; k < w; k++) o_tile[k] = (CTYPE)0.0;                     \
+                    for (size_t k = 0; k < w; k++) acc_buf[k] = (CTYPE)0.0;                    \
                     r = 0;                                                                     \
                     for (; r + 2 <= mid; r += 2) {                                             \
                         const CTYPE * __restrict row0 = slab + r * inner + c0;                 \
@@ -515,21 +523,21 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
                             const CTYPE m = mean_buf[k];                                       \
                             const CTYPE d0 = row0[k] - m;                                      \
                             const CTYPE d1 = row1[k] - m;                                      \
-                            o_tile[k] = (o_tile[k] + d0 * d0) + d1 * d1;                       \
+                            acc_buf[k] = (acc_buf[k] + d0 * d0) + d1 * d1;                     \
                         }                                                                      \
                     }                                                                          \
                     for (; r < mid; r++) {                                                     \
                         const CTYPE * __restrict row = slab + r * inner + c0;                  \
                         for (size_t k = 0; k < w; k++) {                                       \
                             const CTYPE d = row[k] - mean_buf[k];                              \
-                            o_tile[k] += d * d;                                                \
+                            acc_buf[k] += d * d;                                               \
                         }                                                                      \
                     }                                                                          \
-                    for (size_t k = 0; k < w; k++) bad |= !isfinite(o_tile[k]);                \
+                    for (size_t k = 0; k < w; k++) bad |= !isfinite(acc_buf[k]);               \
                     if (bad) return true;                                                      \
                     if (exact_var_c) {                                                         \
                         for (size_t k = 0; k < w; k++) {                                       \
-                            const CTYPE ss = o_tile[k];                                        \
+                            const CTYPE ss = acc_buf[k];                                       \
                             const CTYPE v = ss / var_div_c;                                    \
                             bad |= (ss != (CTYPE)0.0 &&                                        \
                                     (v < (CTYPE)0.0 ? -v : v) < (CTYPE)(MIN_NORMAL));          \
@@ -537,7 +545,7 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
                         }                                                                      \
                     } else {                                                                   \
                         for (size_t k = 0; k < w; k++) {                                       \
-                            const CTYPE ss = o_tile[k];                                        \
+                            const CTYPE ss = acc_buf[k];                                       \
                             const CTYPE v = (CTYPE)((double)ss / var_div);                     \
                             bad |= (ss != (CTYPE)0.0 &&                                        \
                                     (v < (CTYPE)0.0 ? -v : v) < (CTYPE)(MIN_NORMAL));          \
@@ -935,7 +943,8 @@ static PyObject *try_reduce_axis(PyObject *array, PyObject *axis, PyObject *ddof
     const bool is_f64 = (type_num == NPY_DOUBLE);
     const int cfg = hk_threads_configured();
     const bool split_outer = (plan.inner == 1) || (plan.outer >= (npy_intp)(cfg > 1 ? cfg : 2));
-    const size_t units = split_outer ? (size_t)plan.outer : (size_t)plan.inner;
+    const size_t min_cols = is_f64 ? REDUCE_MIN_COLS_PER_THREAD_F64 : REDUCE_MIN_COLS_PER_THREAD_F32;
+    const size_t units = split_outer ? (size_t)plan.outer : (size_t)plan.inner / min_cols;
     const int nt = hk_choose_threads((size_t)n, units, HK_PAR_MIN_REDUCE, HK_PAR_CHUNK_REDUCE);
     if (nt <= 1) {
         HK_BEGIN_NOGIL(n)

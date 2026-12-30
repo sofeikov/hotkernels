@@ -29,6 +29,7 @@ log_inexact_f32:
     vbroadcastss ymm11, [rip + .Lone]
     vbroadcastss ymm10, [rip + .Lln2_hi]
     vbroadcastss ymm9,  [rip + .Lln2_lo]
+    xor     r11d, r11d                  # sticky deferred flags: bit0=DIV0, bit1=INVALID
 
     cmp     rdx, 16
     jb      .Lvec8
@@ -48,7 +49,7 @@ log_inexact_f32:
     vpand   ymm2, ymm2, ymm4
     vmovmskps eax, ymm2
     cmp     eax, 0xff
-    jne     .Lvec16_slow
+    jne     .Lvec16_patch
 
     vpsubd  ymm2, ymm0, ymm13           # tmpA
     vpsubd  ymm3, ymm1, ymm13           # tmpB
@@ -161,21 +162,179 @@ log_inexact_f32:
     jnz     .Ltail_loop
 
 .Ldone:
+    test    r11d, 1
+    jz      .Ldone_no_div0
+    vmovss  xmm0, [rip + .Lneg_one]
+    vxorps  xmm1, xmm1, xmm1
+    vdivss  xmm0, xmm0, xmm1            # raise deferred FE_DIVBYZERO once
+.Ldone_no_div0:
+    test    r11d, 2
+    jz      .Ldone_no_inv
+    vxorps  xmm0, xmm0, xmm0
+    vdivss  xmm0, xmm0, xmm0            # raise deferred FE_INVALID once
+.Ldone_no_inv:
     vzeroupper
     ret
 
-.Lvec16_slow:
-    mov     rcx, 16
-.Lvec16_sl:
-    vmovss  xmm0, [rdi]
-    lea     r10, [rip + .Lvec16_sr]
+.Lvec16_patch:
+    # Save original inputs in SysV red zone (safe even when out == x).
+    vmovups [rsp - 64], ymm0
+    vmovups [rsp - 32], ymm1
+
+    # Recompute per-lane special masks: NOT ((bits > 0x007fffff) & (0x7f800000 > bits)).
+    vpcmpgtd ymm2, ymm0, ymm15
+    vpcmpgtd ymm3, ymm14, ymm0
+    vpand   ymm2, ymm2, ymm3
+    vpcmpgtd ymm4, ymm1, ymm15
+    vpcmpgtd ymm5, ymm14, ymm1
+    vpand   ymm4, ymm4, ymm5
+    vpcmpeqd ymm6, ymm6, ymm6
+    vpxor   ymm2, ymm2, ymm6            # specA
+    vpxor   ymm4, ymm4, ymm6            # specB
+    vmovmskps eax, ymm2
+    vmovmskps ecx, ymm4
+    shl     ecx, 8
+    or      eax, ecx
+    mov     [rsp - 68], eax             # save spec_mask
+
+    # Sanitize special lanes to +1.0f (log(1.0f) = +0.0f, zero FP flags).
+    vblendvps ymm0, ymm0, ymm11, ymm2
+    vblendvps ymm1, ymm1, ymm11, ymm4
+
+    vpsubd  ymm2, ymm0, ymm13
+    vpsubd  ymm3, ymm1, ymm13
+    vpsrad  ymm4, ymm2, 23
+    vpsrad  ymm5, ymm3, 23
+    vcvtdq2ps ymm4, ymm4
+    vcvtdq2ps ymm5, ymm5
+    vpand   ymm2, ymm2, ymm12
+    vpand   ymm3, ymm3, ymm12
+    vpaddd  ymm2, ymm2, ymm13
+    vpaddd  ymm3, ymm3, ymm13
+    vsubps  ymm0, ymm2, ymm11
+    vsubps  ymm1, ymm3, ymm11
+    vmulps  ymm2, ymm0, ymm0
+    vmulps  ymm3, ymm1, ymm1
+    vmovaps ymm6, [rip + .Lc10_v]
+    vmovaps ymm8, [rip + .Lc9_v]
+    vmovaps ymm7, ymm6
+    vmovaps ymm15, ymm8
+    vfmadd213ps ymm6, ymm2, [rip + .Lc8_v]
+    vfmadd213ps ymm7, ymm3, [rip + .Lc8_v]
+    vfmadd213ps ymm8, ymm2, [rip + .Lc7_v]
+    vfmadd213ps ymm15, ymm3, [rip + .Lc7_v]
+    vfmadd213ps ymm6, ymm2, [rip + .Lc6_v]
+    vfmadd213ps ymm7, ymm3, [rip + .Lc6_v]
+    vfmadd213ps ymm8, ymm2, [rip + .Lc5_v]
+    vfmadd213ps ymm15, ymm3, [rip + .Lc5_v]
+    vfmadd213ps ymm6, ymm2, [rip + .Lc4_v]
+    vfmadd213ps ymm7, ymm3, [rip + .Lc4_v]
+    vfmadd213ps ymm8, ymm2, [rip + .Lc3_v]
+    vfmadd213ps ymm15, ymm3, [rip + .Lc3_v]
+    vfmadd213ps ymm6, ymm2, [rip + .Lc2_v]
+    vfmadd213ps ymm7, ymm3, [rip + .Lc2_v]
+    vfmadd231ps ymm6, ymm8, ymm0
+    vfmadd231ps ymm7, ymm15, ymm1
+    vfmadd231ps ymm0, ymm2, ymm6
+    vfmadd231ps ymm1, ymm3, ymm7
+    vfmadd231ps ymm0, ymm4, ymm9
+    vfmadd231ps ymm1, ymm5, ymm9
+    vfmadd231ps ymm0, ymm4, ymm10
+    vfmadd231ps ymm1, ymm5, ymm10
+    vbroadcastss ymm15, [rip + .Lmin_norm_m1]
+
+    vmovups ymm2, [rsp - 64]            # orig xA
+    vmovups ymm3, [rsp - 32]            # orig xB
+    mov     r8d, [rsp - 68]             # remaining spec_mask
+
+    vbroadcastss ymm8, [rip + .Labs_mask]
+    vandps  ymm4, ymm2, ymm8            # |xA|
+    vandps  ymm5, ymm3, ymm8            # |xB|
+
+    # Handle ±0.0f -> -inf + deferred FE_DIVBYZERO in SIMD.
+    vxorps  ymm8, ymm8, ymm8
+    vpcmpeqd ymm6, ymm4, ymm8
+    vpcmpeqd ymm7, ymm5, ymm8
+    vmovmskps eax, ymm6
+    vmovmskps ecx, ymm7
+    shl     ecx, 8
+    or      eax, ecx
+    test    eax, eax
+    jz      .Lvec16_p_no_zero
+    or      r11d, 1                     # defer FE_DIVBYZERO
+    vbroadcastss ymm8, [rip + .Lneg_inf]
+    vblendvps ymm0, ymm0, ymm8, ymm6
+    vblendvps ymm1, ymm1, ymm8, ymm7
+    not     eax
+    and     r8d, eax
+.Lvec16_p_no_zero:
+
+    # Handle NaNs (|x| > 0x7f800000) in SIMD via masked x + x (quiets sNaN + FE_INVALID).
+    vpcmpgtd ymm6, ymm4, ymm14          # ymm14 = 0x7f800000
+    vpcmpgtd ymm7, ymm5, ymm14
+    vmovmskps eax, ymm6
+    vmovmskps ecx, ymm7
+    shl     ecx, 8
+    or      eax, ecx
+    test    eax, eax
+    jz      .Lvec16_p_no_nan
+    vandps  ymm4, ymm2, ymm6
+    vandps  ymm5, ymm3, ymm7
+    vaddps  ymm4, ymm4, ymm4
+    vaddps  ymm5, ymm5, ymm5
+    vblendvps ymm0, ymm0, ymm4, ymm6
+    vblendvps ymm1, ymm1, ymm5, ymm7
+    not     eax
+    and     r8d, eax
+.Lvec16_p_no_nan:
+
+    # Handle negative non-zero non-NaN (0x80000001 <= bits <= 0xff800000) -> qNaN + FE_INVALID.
+    vbroadcastss ymm8, [rip + .Lneg_zero_p1]
+    vpsubd  ymm4, ymm2, ymm8
+    vpsubd  ymm5, ymm3, ymm8
+    vbroadcastss ymm8, [rip + .Lneg_span_m1]
+    vpminud ymm6, ymm4, ymm8
+    vpminud ymm7, ymm5, ymm8
+    vpcmpeqd ymm6, ymm6, ymm4
+    vpcmpeqd ymm7, ymm7, ymm5
+    vmovmskps eax, ymm6
+    vmovmskps ecx, ymm7
+    shl     ecx, 8
+    or      eax, ecx
+    test    eax, eax
+    jz      .Lvec16_p_no_neg
+    or      r11d, 2                     # defer FE_INVALID
+    vbroadcastss ymm8, [rip + .Lqnan]
+    vblendvps ymm0, ymm0, ymm8, ymm6
+    vblendvps ymm1, ymm1, ymm8, ymm7
+    not     eax
+    and     r8d, eax
+.Lvec16_p_no_neg:
+
+    vmovups [rsi], ymm0
+    vmovups [rsi + 32], ymm1
+
+    # Patch only remaining special lanes (positive subnormals and +inf).
+    test    r8d, r8d
+    jz      .Lvec16_p_done
+    mov     ecx, r8d
+.Lvec16_p_loop:
+    bsf     r9d, ecx
+    lea     r8d, [rcx - 1]
+    and     ecx, r8d
+    vmovss  xmm0, [rsp - 64 + r9*4]
+    mov     [rsp - 80], r9
+    lea     r10, [rip + .Lvec16_p_ret]
     jmp     .Lscalar
-.Lvec16_sr:
-    vmovss  [rsi], xmm0
-    add     rdi, 4
-    add     rsi, 4
-    dec     rcx
-    jnz     .Lvec16_sl
+.Lvec16_p_ret:
+    mov     r9, [rsp - 80]
+    vmovss  [rsi + r9*4], xmm0
+    test    ecx, ecx
+    jnz     .Lvec16_p_loop
+
+.Lvec16_p_done:
+    add     rdi, 64
+    add     rsi, 64
     sub     rdx, 16
     cmp     rdx, 16
     jae     .Lvec16
@@ -261,6 +420,11 @@ log_inexact_f32:
 .p2align 2
 .Lmin_norm_m1: .long 0x007fffff
 .Linf_bits:    .long 0x7f800000
+.Labs_mask:    .long 0x7fffffff
+.Lneg_inf:     .long 0xff800000
+.Lqnan:        .long 0xffc00000
+.Lneg_zero_p1: .long 0x80000001
+.Lneg_span_m1: .long 0x7f7fffff
 .Loff:         .long 0x3f3504f3
 .Lmant_mask:   .long 0x007fffff
 .Lone:         .long 0x3f800000

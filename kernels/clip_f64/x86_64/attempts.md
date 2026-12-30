@@ -140,3 +140,18 @@ With the output buffer 16 bytes behind its input ("apart" is the same kernel wit
 ## Principle 4 verdict (issue 277)
 
 Re-timed with 3-round `uv run judge run clip_f64` on the Intel Core i5-14600KF (load 1.45 -> 1.20): `1.06x [1.06 – 1.07]` overall vs naive C (`1.02x n.s.` on `rounded`, `1.03x n.s.` on `rounded, zero_lo`), and `0.65x–0.78x` slower than naive C at 256K–1M on `zero_lo`, `sparse_negative_zeros`, and `rounded` (close-output `1.10x`). Below principle 4's `1.20x` bar and regresses at key L3 sizes; `x86_64/kernel.s` removed and this kernel now ships as C on x86-64 (`naive.c` updated with `aligned(1)` loads/stores for UBSan).
+
+## 2. Restore AVX2 `x86_64/kernel.s` for gcc source builds (issue 677 Bug 4)
+
+- **Idea:** shipping `naive.c` on x86-64 relies on `clang -O3 -march=native` to auto-vectorize; `gcc 15.2.0` compiles `naive.c` to scalar branching code (7.2x slower than NumPy on `rng.standard_normal(100_000); np.clip(x, 0, 1)`). Restore the AVX2 `vmaxpd`/`vminpd` kernel (with `vmovupd` in `.Llast` and explicit in-place/alignment note in header).
+- **check:** `PASS clip_f64 (x86_64): 166,472 cases` (fresh seed `2069230987`, includes exact `alias=x`, `odd`, `nan_patterns`, all 11 scalar sets, and drawn scalars).
+- **run (3 rounds, Intel Core i5-14600KF, load 6.31 -> 4.62):**
+  - All distributions: `1.10x [1.06 – 1.14]` vs clang naive C, `6.94x [6.39 – 7.53]` vs NumPy.
+  - `random`: `1.10x [1.08 – 1.13]` vs naive C, `6.93x [6.67 – 7.19]` vs NumPy (`1.32x` at 4M, `1.34x` at 16M).
+  - `random, scalars=zero_lo`: `1.09x [1.08 – 1.10]` vs naive C, `6.68x [6.47 – 6.90]` vs NumPy (`0.86x` at 256K, `0.81x` at 1M, `1.34x` at 4M, `1.38x` at 16M).
+  - `rounded, scalars=zero_lo`: `1.09x [1.07 – 1.12]` vs naive C, `6.85x [6.24 – 7.52]` vs NumPy (`0.82x` at 1M, `1.32x` at 4M, `1.34x` at 16M).
+  - Output 16 bytes behind input (`random`): `1.11x [1.11 – 1.11]` vs apart (`1.82x` at 1M: `341.5 us` vs `622.0 us`; `1.13x` at 4M; `1.04x` at 16M), `1.10x [1.10 – 1.11]` vs naive C (`0.85x` at 1M, `1.47x` at 4M, `1.44x` at 16M).
+- **Bug 4 reproducer (`CC=gcc 15.2.0` source build, `x = np.random.default_rng(0).standard_normal(100_000); np.clip(x, 0, 1)`):**
+  - Before (`C`): NumPy `39.12 us` (min `35.85 us`) vs hotkernels `281.54 us` (min `274.94 us`) -> `0.14x` (7.2x slower than NumPy).
+  - After (`assembly`): NumPy `19.70 us` (min `17.92 us`) vs hotkernels `17.22 us` (min `13.77 us`) -> `1.14x` (16.3x faster than before, `exact=True`).
+- **Kept:** yes (fixes issue 677 Bug 4 for all compilers and generic x86-64 builds with no build-system changes; `hotkernels/tools/generate.py` auto-discovers `x86_64/kernel.s`).

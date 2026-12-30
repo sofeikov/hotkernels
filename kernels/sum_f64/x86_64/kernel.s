@@ -19,11 +19,15 @@
 # elements. The combination is `vhaddpd` (r0 + r1, r4 + r5, r2 + r3, r6 + r7),
 # the high half added to the low, and the two lanes added: exactly the
 # reference's tree. Every addition is one rounded double addition; nothing
-# is reassociated. Two of a quad's eight chains (below) add with
+# is reassociated. Two of a quad's eight chains add with
 # `vfmadd231pd s, one, [x]`: x * 1.0 is x exactly, so x * 1.0 + s rounded
 # once is the addition s + x, bit for bit, signed zeros and denormals
 # included. It runs on port 0, which this core's adders (ports 1 and 5) do
-# not use.
+# not use. Because multiplying denormals by 1.0 triggers severe microcode
+# assists on Intel x86-64, `.Lquad_body` checks `MXCSR.DE` (bit 1) once per
+# quad without modifying MXCSR; once a denormal has been seen, quads switch
+# to `.Lquad_loop_vadd`, which replaces the two `vfmadd231pd` instructions
+# with `vaddpd`.
 #
 # Why this is faster than the reference. One leaf is two chains of
 # dependent additions, so the reference waits on the add's latency at every
@@ -412,6 +416,11 @@ sum_f64:
     add     rcx, 64
     add     rdx, 64
     add     rsi, 64
+    # Once MXCSR.DE (bit 1) is set, avoid vfmadd denormal assists.
+    # [rsp - 32] is unused in the red zone (n, t, result occupy -8..-24).
+    vstmxcsr [rsp - 32]
+    test    byte ptr [rsp - 32], 2
+    jnz     .Lquad_loop_vadd
 .Lquad_loop:
     vaddpd  ymm0, ymm0, [r8]
     vfmadd231pd ymm1, ymm15, [r8 + 32]
@@ -427,6 +436,23 @@ sum_f64:
     add     rsi, 64
     cmp     r8, rdi
     jne     .Lquad_loop
+    jmp     .Lquad_last
+.Lquad_loop_vadd:
+    vaddpd  ymm0, ymm0, [r8]
+    vaddpd  ymm1, ymm1, [r8 + 32]
+    vaddpd  ymm2, ymm2, [rcx]
+    vaddpd  ymm3, ymm3, [rcx + 32]
+    vaddpd  ymm4, ymm4, [rdx]
+    vaddpd  ymm5, ymm5, [rdx + 32]
+    vaddpd  ymm6, ymm6, [rsi]
+    vaddpd  ymm7, ymm7, [rsi + 32]
+    add     r8, 64
+    add     rcx, 64
+    add     rdx, 64
+    add     rsi, 64
+    cmp     r8, rdi
+    jne     .Lquad_loop_vadd
+.Lquad_last:
     # The last block of leaves 1, 2 and 3, or a block of +0.0 for a leaf of
     # q blocks. The pointers are at block q of each leaf, and a leaf has
     # q + 1 blocks when the next one starts more than q blocks after it.

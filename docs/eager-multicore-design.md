@@ -58,7 +58,7 @@ Every parallelized path keeps the same IEEE-754 output bits, FP exception flags,
 | Math ufuncs (`float64`: `cos`, `sin`, `exp`, `cbrt`, `tanh`, `log`, `log1p`, `tan`, `arctan2`, `hypot`, `power`) | `hook_loop.c` | Elementwise contiguous or strided chunks | `16,384` | `4,096` |
 | Math ufuncs (`float32`: `cos`, `sin`, `exp`, `log`, `tanh`, `arctan2`) | `hook_loop.c` | Elementwise contiguous or strided chunks | `32,768` | `8,192` |
 | 2D `bottleneck` reductions (`nanmean`, `nanstd`, `nanmin`, `nanmax`) | `hook_bottleneck.c` | Independent rows (`axis=1`) or columns (`axis=0`) | `65,536` | `16,384` |
-| Axis reductions (`sum`, `mean`, `var`, `std`) | `reduce_axis.c` | Independent outer slices (`inner == 1`) or columns (`inner > 1`) | `65,536` | `16,384` |
+| Axis reductions (`sum`, `mean`, `var`, `std`) | `reduce_axis.c` | Independent outer slices (`inner == 1`) or columns (`inner > 1`, at least `64` `float64` or `128` `float32` columns per thread) | `65,536` | `16,384` |
 | 1D whole-array reductions (`sum`, `mean`, `var`, `std`) | `reduce_axis.c` | Power-of-2 top subtrees (`P = 2/4/8`) matching `half = len/2 - (len/2)%8` | `262,144` | `16,384` |
 | Radix `argsort`, `sort`, `lexsort`, `unique` (all 6 key types + datetime/timedelta) | `sort_stable.c` | Parallel range scan, per-thread LSD histograms, prefix sum, scatter, gather, and tie check (capped at `HK_PAR_SORT_MAX_THREADS = 16`) | `262,144` | `8,192` |
 | Batched FFT (`fft`, `ifft`, `rfft`, `irfft`, `outer >= 2`) | `fft.c` | Outer slice split using each worker's `_Thread_local` scratch buffer | `32,768` | `8,192` |
