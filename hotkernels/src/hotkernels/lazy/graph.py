@@ -133,6 +133,35 @@ def restore_signals(old_mask: Any) -> None:
     """
     if old_mask is not None:
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def defer_signals_for_cleanup() -> tuple[Any, BaseException | None]:
+    """Block async signals for `finally:` teardown even if a signal is already pending.
+
+    Unlike `defer_signals()`, any `BaseException` (such as `KeyboardInterrupt`)
+    raised by an already-pending signal while blocking is captured and returned
+    so teardown always runs to completion with signals blocked. Callers must
+    pass the returned mask to `restore_signals()` and re-raise the captured
+    exception afterward when not already unwinding an exception.
+
+    Returns:
+        `(old_mask, pending_exc)` where `old_mask` is None when unavailable or
+        not on the main thread, and `pending_exc` is any captured signal exception.
+    """
+    if not _HAS_SIGMASK or threading.get_ident() != _MAIN_THREAD_ID:
+        return None, None
+    pending_exc: BaseException | None = None
+    while True:
+        try:
+            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+            break
+        except BaseException as exc:
+            pending_exc = exc
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, _DEFER_SIGNALS)
+    except BaseException as exc:
+        pending_exc = exc
+    return old_mask, pending_exc
 # Optional C-core fork reset callback registered by `array.use_core`, or None.
 reset_core_after_fork: Callable[[], None] | None = None
 # Additional child-process reset hooks registered by sibling modules (e.g. `evaluate.py`).
@@ -313,28 +342,32 @@ class _WarningCapture:
         if self._started:
             self.active = True
             return self.caught
-        self._tid = threading.get_ident()
-        self._matcher.thread_id = self._tid
-        self._matcher.active = True
-        self.active = True
+        sig_mask = defer_signals()
         try:
-            with _WARN_HOOK_LOCK:
-                stack = _WARN_CAPTURERS.get(self._tid)
-                if stack is None:
-                    _WARN_CAPTURERS[self._tid] = [self]
-                else:
-                    stack.append(self)
-                current = getattr(warnings, "_showwarnmsg", None)
-                if current is not _dispatch_warnmsg:
-                    _ORIG_SHOWWARNMSG = current
-                    warnings._showwarnmsg = _dispatch_warnmsg
-                self._started = True
-            filters = _active_warning_filters()
-            self._filters = filters
-            filters.insert(0, self._entry)
-        except BaseException:
-            self.stop()
-            raise
+            self._tid = threading.get_ident()
+            self._matcher.thread_id = self._tid
+            self._matcher.active = True
+            self.active = True
+            try:
+                with _WARN_HOOK_LOCK:
+                    stack = _WARN_CAPTURERS.get(self._tid)
+                    if stack is None:
+                        _WARN_CAPTURERS[self._tid] = [self]
+                    else:
+                        stack.append(self)
+                    current = getattr(warnings, "_showwarnmsg", None)
+                    if current is not _dispatch_warnmsg:
+                        _ORIG_SHOWWARNMSG = current
+                        warnings._showwarnmsg = _dispatch_warnmsg
+                    self._started = True
+                filters = _active_warning_filters()
+                self._filters = filters
+                filters.insert(0, self._entry)
+            except BaseException:
+                self.stop()
+                raise
+        finally:
+            restore_signals(sig_mask)
         return self.caught
 
     def pause(self) -> None:
@@ -349,29 +382,35 @@ class _WarningCapture:
     def stop(self) -> None:
         """Stop capturing and uninstall the thread-scoped filter and dispatcher hook."""
         global _ORIG_SHOWWARNMSG
-        self.active = False
-        self._matcher.active = False
-        self._started = False
-        filters = self._filters
-        if filters is not None:
-            self._filters = None
-            try:
-                filters.remove(self._entry)
-            except ValueError:
-                pass
-        with _WARN_HOOK_LOCK:
-            stack = _WARN_CAPTURERS.get(self._tid)
-            if stack is not None:
-                for idx in range(len(stack) - 1, -1, -1):
-                    if stack[idx] is self:
-                        del stack[idx]
-                        break
-                if not stack:
-                    del _WARN_CAPTURERS[self._tid]
-            if not _WARN_CAPTURERS and getattr(warnings, "_showwarnmsg", None) is _dispatch_warnmsg:
-                if _ORIG_SHOWWARNMSG is not None:
-                    warnings._showwarnmsg = _ORIG_SHOWWARNMSG
-                    _ORIG_SHOWWARNMSG = None
+        sig_mask, pending_exc = defer_signals_for_cleanup()
+        try:
+            self.active = False
+            self._matcher.active = False
+            self._started = False
+            filters = self._filters
+            if filters is not None:
+                self._filters = None
+                try:
+                    filters.remove(self._entry)
+                except ValueError:
+                    pass
+            with _WARN_HOOK_LOCK:
+                stack = _WARN_CAPTURERS.get(self._tid)
+                if stack is not None:
+                    for idx in range(len(stack) - 1, -1, -1):
+                        if stack[idx] is self:
+                            del stack[idx]
+                            break
+                    if not stack:
+                        del _WARN_CAPTURERS[self._tid]
+                if not _WARN_CAPTURERS and getattr(warnings, "_showwarnmsg", None) is _dispatch_warnmsg:
+                    if _ORIG_SHOWWARNMSG is not None:
+                        warnings._showwarnmsg = _ORIG_SHOWWARNMSG
+                        _ORIG_SHOWWARNMSG = None
+        finally:
+            restore_signals(sig_mask)
+        if pending_exc is not None:
+            raise pending_exc
 
     def __enter__(self) -> list[warnings.WarningMessage]:
         """Start capturing warnings and return the list of captured messages."""
