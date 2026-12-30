@@ -372,6 +372,7 @@ def test_bug2_no_uncovered_jump_backward_in_eval_and_graph() -> None:
         evaluate._Quiet.issue,
         graph.enter_signal_guard,
         graph.leave_signal_guard,
+        graph.finish_signal_guard,
         graph._WarningCapture.start,
         graph._WarningCapture.stop,
         graph.pending_nodes,
