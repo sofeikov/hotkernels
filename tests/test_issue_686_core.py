@@ -257,13 +257,12 @@ def test_bug1_sigalrm_handler_reading_unrelated_lazy_array(c_plain_env: Any) -> 
     other = lnp.asarray(other_ref) * 2.0 + 7.0
     want_other = float(other_ref[3] * 2.0 + 7.0)
     seen: list[float] = []
-    fired = False
+    armed = [False]
 
     def on_alarm(_signum: int, _frame: Any) -> None:
         """Read an unrelated lazy array from inside a signal handler."""
-        nonlocal fired
-        if not fired:
-            fired = True
+        if armed[0]:
+            armed[0] = False
             seen.append(float(other[3]))
 
     prev = signal.signal(signal.SIGALRM, on_alarm)
@@ -277,16 +276,20 @@ def test_bug1_sigalrm_handler_reading_unrelated_lazy_array(c_plain_env: Any) -> 
         for _ in range(CTRL_C_STEPS):
             x = x * 1.01 + 0.5
 
+        armed[0] = True
         signal.setitimer(signal.ITIMER_REAL, CTRL_C_BASE_SEC)
         try:
             got = x.gather()
         finally:
+            armed[0] = False
             signal.setitimer(signal.ITIMER_REAL, 0)
 
         assert _same_bits(want, got)
         if seen:
             assert seen == [want_other]
     finally:
+        armed[0] = False
+        signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, prev)
 
 
@@ -299,7 +302,15 @@ def test_bug2_ctrl_c_during_c_core_plain_chain_gives_exact_values(c_plain_env: A
     for _ in range(CTRL_C_STEPS):
         want = (want * 1.01 + 0.25) * 0.99 - 0.1
 
-    prev = signal.signal(signal.SIGALRM, signal.default_int_handler)
+    armed = [False]
+
+    def on_alarm(_signum: int, _frame: Any) -> None:
+        """Raise KeyboardInterrupt only while a trial's gather is armed (xdist-safe)."""
+        if armed[0]:
+            armed[0] = False
+            raise KeyboardInterrupt
+
+    prev = signal.signal(signal.SIGALRM, on_alarm)
     wrong = 0
     try:
         for trial in range(CTRL_C_TRIALS):
@@ -307,15 +318,22 @@ def test_bug2_ctrl_c_during_c_core_plain_chain_gives_exact_values(c_plain_env: A
             for _ in range(CTRL_C_STEPS):
                 cur = (cur * 1.01 + 0.25) * 0.99 - 0.1
             try:
+                armed[0] = True
                 signal.setitimer(signal.ITIMER_REAL, CTRL_C_BASE_SEC * (trial + 1))
                 got = cur.gather()
+                armed[0] = False
                 signal.setitimer(signal.ITIMER_REAL, 0)
             except KeyboardInterrupt:
+                armed[0] = False
                 signal.setitimer(signal.ITIMER_REAL, 0)
                 got = cur.gather()
+            finally:
+                armed[0] = False
+                signal.setitimer(signal.ITIMER_REAL, 0)
             if not _same_bits(want, got):
                 wrong += 1
     finally:
+        armed[0] = False
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, prev)
 
