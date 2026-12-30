@@ -113,12 +113,13 @@ class Clock:
         Returns:
             The time it started, for `leave`.
         """
+        started = time.perf_counter_ns()
         if nodes:
             self.computations += 1
             self.nodes += nodes
             self.largest = max(self.largest, nodes)
         self.depth += 1
-        return time.perf_counter_ns()
+        return started
 
     def leave(self, started: int) -> None:
         """Note that a computation is over.
@@ -244,6 +245,33 @@ class _Quiet:
         finally:
             self._capture.resume()
 
+    def stop_and_restore(self) -> list[tuple[warnings.WarningMessage, graph.Origin]]:
+        """Stop warning capture and restore NumPy's `errstate` and `errcall`.
+
+        Does not reissue pending warnings yet so callers can finish all
+        `finally:` teardown (`place_leave`, `_end`, `CLOCK.leave`) before any
+        reissued warning can raise under `warnings.simplefilter("error")`.
+
+        Returns:
+            List of `(warning, origin)` pairs waiting to be reissued.
+        """
+        capture = getattr(self, "_capture", None)
+        if capture is not None:
+            capture.stop()
+        outer = getattr(self, "outer", None)
+        active = getattr(self, "active", None)
+        if outer is not None and active is not None and not dict.__eq__(active, outer):
+            np.seterr(**outer)
+            self.active = outer
+        if getattr(self, "_errcall_changed", False):
+            np.seterrcall(self._outer_call)
+            self._errcall_changed = False
+        found = getattr(self, "found", None)
+        if found:
+            self.found = []
+            return found
+        return []
+
     def close(self, suppressing_error: bool = False) -> None:
         """Stop capturing, restore error settings and callback, and issue what was found.
 
@@ -257,25 +285,8 @@ class _Quiet:
         Raises:
             Warning: A warning the user's filters turn into an error, unless `suppressing_error` is True.
         """
-        capture = getattr(self, "_capture", None)
-        if capture is not None:
-            capture.stop()
-        outer = getattr(self, "outer", None)
-        active = getattr(self, "active", None)
-        if outer is not None and active is not None and not dict.__eq__(active, outer):
-            np.seterr(**outer)
-        if getattr(self, "_errcall_changed", False):
-            np.seterrcall(self._outer_call)
-            self._errcall_changed = False
-        found = getattr(self, "found", None)
-        if found:
-            self.found = []
-            for warning, origin in found:
-                try:
-                    _reissue(warning, origin)
-                except Warning:
-                    if not suppressing_error:
-                        raise
+        found = self.stop_and_restore()
+        _reissue_all(found, suppressing_error=suppressing_error)
 
     def __exit__(self, kind: Any, error: Any, traceback: Any) -> None:
         """Stop capturing, restore error settings and callback, and issue what was found.
@@ -284,6 +295,26 @@ class _Quiet:
             Warning: A warning the user's filters turn into an error, unless the computation is already raising.
         """
         self.close(suppressing_error=error is not None)
+
+
+def _reissue_all(found: list[tuple[warnings.WarningMessage, graph.Origin]],
+                 suppressing_error: bool = False) -> None:
+    """Reissue collected warnings at their originating lines after teardown completes.
+
+    Args:
+        found: `(warning, origin)` pairs returned by `_Quiet.stop_and_restore`.
+        suppressing_error: When True, a warning escalated to an error is suppressed
+            so it does not mask an already-active exception.
+
+    Raises:
+        Warning: A warning turned into an error by the user's filters, unless `suppressing_error` is True.
+    """
+    for warning, origin in found:
+        try:
+            _reissue(warning, origin)
+        except Warning:
+            if not suppressing_error:
+                raise
 
 
 def _propagate_failure(todo: list[Node]) -> None:
@@ -328,12 +359,14 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
             todo.clear()
             raise RuntimeError(_REENTRANT_ERROR)
         started: int | None = None
+        clock_depth = CLOCK.depth
         progress = _begin(todo)
         root_numbers = [root.number for root in roots]
         plan: Plan | None = None
         placed: Any = False
         failed_out = False
         quiet: _Quiet | None = None
+        sig_mask: Any = None
         try:
             started = CLOCK.enter(len(todo))
             placed = place_enter() if PLACE and place_enter is not None else False
@@ -362,6 +395,7 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
                 take(node)
                 if quiet.found:
                     quiet.issue()
+            sig_mask = graph.defer_signals()
         except Exception:
             failed_out = True
             _propagate_failure(todo)
@@ -370,17 +404,45 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
             failed_out = True
             raise
         finally:
-            if quiet is not None:
-                quiet.close(suppressing_error=failed_out)
-            todo.clear()
-            if failed_out:
-                roots.clear()
-            if placed is not False and place_leave is not None:
-                place_leave(placed)
-            _end(progress, root_numbers, trigger, plan)
-            plan = None
-            if started is not None:
-                CLOCK.leave(started)
+            pending_sig: BaseException | None = None
+            if sig_mask is None:
+                while True:
+                    try:
+                        sig_mask, caught_sig = graph.defer_signals_for_cleanup()
+                        if caught_sig is not None:
+                            pending_sig = caught_sig
+                        break
+                    except BaseException as exc:
+                        pending_sig = exc
+            pending_warnings: list[tuple[warnings.WarningMessage, graph.Origin]] = []
+            try:
+                try:
+                    if quiet is not None:
+                        pending_warnings = quiet.stop_and_restore()
+                finally:
+                    try:
+                        todo.clear()
+                        if failed_out:
+                            roots.clear()
+                    finally:
+                        try:
+                            if placed is not False and place_leave is not None:
+                                place_leave(placed)
+                        finally:
+                            try:
+                                _end(progress, root_numbers, trigger, plan)
+                                plan = None
+                            finally:
+                                if started is not None:
+                                    CLOCK.leave(started)
+                                elif CLOCK.depth > clock_depth:
+                                    CLOCK.depth = clock_depth
+            finally:
+                graph.restore_signals(sig_mask)
+            if pending_warnings:
+                _reissue_all(pending_warnings, suppressing_error=failed_out or pending_sig is not None)
+            if pending_sig is not None and not failed_out:
+                raise pending_sig
         for root in roots:
             if root.failure is not None:
                 raise root.failure
@@ -423,6 +485,7 @@ def compute_pending(trigger: Trigger) -> None:
             if not todo:
                 return
         started: int | None = None
+        clock_depth = CLOCK.depth
         progress = _begin(todo)
         node = None
         plan: Plan | None = None
@@ -430,6 +493,7 @@ def compute_pending(trigger: Trigger) -> None:
         placed: Any = False
         failed_out = False
         quiet: _Quiet | None = None
+        sig_mask: Any = None
         try:
             started = CLOCK.enter(len(todo))
             placed = place_enter() if PLACE and place_enter is not None else False
@@ -464,6 +528,7 @@ def compute_pending(trigger: Trigger) -> None:
             for node in pending_skipped:
                 if node.pending:
                     _compute_one(node, quiet)
+            sig_mask = graph.defer_signals()
         except Exception:
             failed_out = True
             _propagate_failure(todo)
@@ -472,17 +537,45 @@ def compute_pending(trigger: Trigger) -> None:
             failed_out = True
             raise
         finally:
-            if quiet is not None:
-                quiet.close(suppressing_error=failed_out)
-            todo.clear()
-            skipped.clear()
-            node = None
-            if placed is not False and place_leave is not None:
-                place_leave(placed)
-            _end(progress, [], trigger, plan)
-            plan = None
-            if started is not None:
-                CLOCK.leave(started)
+            pending_sig: BaseException | None = None
+            if sig_mask is None:
+                while True:
+                    try:
+                        sig_mask, caught_sig = graph.defer_signals_for_cleanup()
+                        if caught_sig is not None:
+                            pending_sig = caught_sig
+                        break
+                    except BaseException as exc:
+                        pending_sig = exc
+            pending_warnings: list[tuple[warnings.WarningMessage, graph.Origin]] = []
+            try:
+                try:
+                    if quiet is not None:
+                        pending_warnings = quiet.stop_and_restore()
+                finally:
+                    try:
+                        todo.clear()
+                        skipped.clear()
+                        node = None
+                    finally:
+                        try:
+                            if placed is not False and place_leave is not None:
+                                place_leave(placed)
+                        finally:
+                            try:
+                                _end(progress, [], trigger, plan)
+                                plan = None
+                            finally:
+                                if started is not None:
+                                    CLOCK.leave(started)
+                                elif CLOCK.depth > clock_depth:
+                                    CLOCK.depth = clock_depth
+            finally:
+                graph.restore_signals(sig_mask)
+            if pending_warnings:
+                _reissue_all(pending_warnings, suppressing_error=failed_out or pending_sig is not None)
+            if pending_sig is not None and not failed_out:
+                raise pending_sig
 
 
 def _learn_lengths(old_shape: tuple[int, ...], new_shape: tuple[int, ...],
