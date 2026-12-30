@@ -240,8 +240,7 @@ class _Quiet:
         found, self.found = self.found, []
         self._capture.pause()
         try:
-            for warning, origin in found:
-                _reissue(warning, origin)
+            _reissue_all(found, suppressing_error=False)
         finally:
             self._capture.resume()
 
@@ -334,6 +333,151 @@ def _propagate_failure(todo: list[Node]) -> None:
                 _fail(pending, inherited)
 
 
+def _raise_first_failure(roots: list[Node]) -> None:
+    """Raise the failure of the first failed root in `roots`, if any.
+
+    Args:
+        roots: Root nodes to inspect.
+
+    Raises:
+        BaseException: `root.failure` for the first root that failed.
+    """
+    for root in roots:
+        if root.failure is not None:
+            raise root.failure
+
+
+def _has_in_progress(todo: list[Node]) -> bool:
+    """Return True when any node in `todo` is currently executing on this thread.
+
+    Args:
+        todo: Pending nodes to check against `graph._in_progress`.
+
+    Returns:
+        True if a cyclic re-entrant dependency exists.
+    """
+    active = graph._in_progress
+    for node in todo:
+        if node.number in active:
+            return True
+    return False
+
+
+def _filter_in_progress(todo: list[Node]) -> list[Node]:
+    """Drop nodes in `todo` that are in progress or depend on an in-progress node.
+
+    Args:
+        todo: Pending nodes sorted newest-first.
+
+    Returns:
+        Filtered pending nodes sorted newest-first.
+    """
+    blocked: set[int] = set(graph._in_progress)
+    filtered: list[Node] = []
+    for candidate in reversed(todo):
+        if (candidate.number in blocked
+                or any(type(arg) is Node and arg.number in blocked for arg in candidate.args)):
+            blocked.add(candidate.number)
+        else:
+            filtered.append(candidate)
+    filtered.reverse()
+    return filtered
+
+
+def _collect_skipped(todo: list[Node], plan: Plan | None) -> list[weakref.ref]:
+    """Build weak references to nodes placed inside `plan.inner`.
+
+    Args:
+        todo: Pending nodes about to be computed.
+        plan: Active fusion plan, or None.
+
+    Returns:
+        List of weakrefs to inner nodes, or an empty list when `plan` is None.
+    """
+    if plan is None:
+        return []
+    return [weakref.ref(item) for item in todo if item.number in plan.inner]
+
+
+def _run_compute_loop(todo: list[Node], take: Callable[[Node], None], quiet: _Quiet) -> None:
+    """Drain `todo` in evaluation order outside `compute()`'s `try:`/`with:` blocks.
+
+    Keeping loops out of `try:`/`with:` avoids a CPython 3.13/3.14 bytecode
+    compiler bug that can drop a loop-back `JUMP_BACKWARD` out of
+    `co_exceptiontable`, bypassing `finally:` and `LOCK.__exit__` on signals.
+
+    Args:
+        todo: Pending nodes, newest first.
+        take: Per-node evaluator returned by `_taker`.
+        quiet: Active `_Quiet` warning/errstate handler.
+    """
+    while todo:
+        # pop() drops the list's reference, so an intermediate is freed as
+        # soon as its last consumer has been computed.
+        node = todo.pop()
+        if not node.pending:
+            continue
+        take(node)
+        if quiet.found:
+            quiet.issue()
+
+
+def _run_pending_loop(todo: list[Node], skipped: list[weakref.ref],
+                      take: Callable[[Node], None], quiet: _Quiet) -> None:
+    """Drain `todo` and any surviving `skipped` inner nodes outside `compute_pending()`'s `try:`.
+
+    Args:
+        todo: Pending nodes, newest first.
+        skipped: Weak references to inner nodes of planned groups.
+        take: Per-node evaluator returned by `_pending_taker`.
+        quiet: Active `_Quiet` warning/errstate handler.
+    """
+    while todo:
+        node = todo.pop()
+        if not node.pending:
+            continue
+        take(node)
+        if quiet.found:
+            quiet.issue()
+    node = None  # The loop's last node must not be kept alive by this name while the skipped ones are looked at.
+    pending_skipped = [alive for reference in skipped if (alive := reference()) is not None and alive.pending]
+    pending_skipped.sort(key=lambda item: item.number)
+    for node in pending_skipped:
+        if node.pending:
+            _compute_one(node, quiet)
+
+
+def _ensure_deferred_signals() -> tuple[int, BaseException | None]:
+    """Acquire a `graph.defer_signals()` token even if a signal is already pending.
+
+    Kept out of `finally:` so `compute()` and `compute_pending()` have no loops
+    inside `try:`/`finally:`/`with:`.
+
+    Returns:
+        `(sig_token, pending_sig)` where `pending_sig` is any signal exception
+        caught while acquiring the deferral token.
+    """
+    pending_sig: BaseException | None = None
+    while True:
+        try:
+            return graph.defer_signals(), pending_sig
+        except BaseException as exc:
+            pending_sig = exc
+
+
+def _run_planned_members(members: list[Node], quiet: _Quiet) -> None:
+    """Compute declined group members oldest-first outside `_planned()`'s `try:` block.
+
+    Args:
+        members: Group member nodes reversed (oldest at the end for `pop()`).
+        quiet: Active `_Quiet` warning/errstate handler.
+    """
+    while members:
+        member = members.pop()
+        if member.pending:
+            _measured(member, quiet)
+
+
 def compute(roots: Iterable[Node], trigger: Trigger) -> None:
     """Compute some nodes and whatever they need.
 
@@ -351,18 +495,16 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
         todo = needed(roots) if needed is not None else _needed(roots)
         if not todo:
             # Nothing to compute: the commonest case by far, a value asked for of an array that has it.
-            for root in roots:
-                if root.failure is not None:
-                    raise root.failure
+            _raise_first_failure(roots)
             return
-        if graph._in_progress and any(node.number in graph._in_progress for node in todo):
+        if graph._in_progress and _has_in_progress(todo):
             todo.clear()
             raise RuntimeError(_REENTRANT_ERROR)
         started: int | None = None
         clock_depth = CLOCK.depth
         guard_depth = graph._signal_guard_depth
         progress = _begin(todo)
-        root_numbers = [root.number for root in roots]
+        root_numbers = _node_numbers(roots)
         plan: Plan | None = None
         placed: Any = False
         failed_out = False
@@ -384,19 +526,7 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
             if run_nodes is not None and meter is None:
                 run_nodes(todo, None if plan is None else plan.inner, None if plan is None else plan.groups, quiet,
                           progress.numbers, take, _failer(progress), False)
-            # Use `while True` so CPython 3.13's `while cond:` jump-threading does not
-            # leave the loop-back `JUMP_BACKWARD` outside the try/with exception table.
-            while True:
-                if not todo:
-                    break
-                # pop() drops the list's reference, so an intermediate is freed as
-                # soon as its last consumer has been computed.
-                node = todo.pop()
-                if not node.pending:
-                    continue
-                take(node)
-                if quiet.found:
-                    quiet.issue()
+            _run_compute_loop(todo, take, quiet)
             sig_token = graph.defer_signals()
         except Exception:
             failed_out = True
@@ -408,12 +538,7 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
         finally:
             pending_sig: BaseException | None = None
             if not sig_token:
-                while True:
-                    try:
-                        sig_token = graph.defer_signals()
-                        break
-                    except BaseException as exc:
-                        pending_sig = exc
+                sig_token, pending_sig = _ensure_deferred_signals()
             pending_warnings: list[tuple[warnings.WarningMessage, graph.Origin]] = []
             queued_signals: list[tuple[int, Any]] = []
             try:
@@ -448,9 +573,19 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
                 graph._replay_signal_pairs(queued_signals, sys._getframe(0))
             if pending_sig is not None and not failed_out:
                 raise pending_sig
-        for root in roots:
-            if root.failure is not None:
-                raise root.failure
+        _raise_first_failure(roots)
+
+
+def _node_numbers(nodes: Iterable[Node]) -> list[int]:
+    """Return `[node.number for node in nodes]` outside `with`/`try` blocks.
+
+    Args:
+        nodes: Iterable of nodes.
+
+    Returns:
+        List of node numbers.
+    """
+    return [node.number for node in nodes]
 
 
 def compute_pending(trigger: Trigger) -> None:
@@ -477,23 +612,13 @@ def compute_pending(trigger: Trigger) -> None:
         if not todo:
             return
         if graph._in_progress:
-            blocked: set[int] = set(graph._in_progress)
-            filtered: list[Node] = []
-            for candidate in reversed(todo):
-                if (candidate.number in blocked
-                        or any(type(arg) is Node and arg.number in blocked for arg in candidate.args)):
-                    blocked.add(candidate.number)
-                else:
-                    filtered.append(candidate)
-            filtered.reverse()
-            todo = filtered
+            todo = _filter_in_progress(todo)
             if not todo:
                 return
         started: int | None = None
         clock_depth = CLOCK.depth
         guard_depth = graph._signal_guard_depth
         progress = _begin(todo)
-        node = None
         plan: Plan | None = None
         skipped: list[weakref.ref] = []
         placed: Any = False
@@ -510,7 +635,7 @@ def compute_pending(trigger: Trigger) -> None:
             # The nodes a plan computes inside a group have no value afterwards. Nothing should hold one, or the
             # plan would not have put it inside; if something does, it is computed below, since after this
             # function nothing may be pending.
-            skipped = [weakref.ref(item) for item in todo if item.number in plan.inner] if plan is not None else []
+            skipped = _collect_skipped(todo, plan)
             has_unknown = plan is not None and getattr(plan, "has_unknown", False)
             known: dict[int, int] | None = {} if has_unknown else None
             names: dict[str, int] | None = {} if has_unknown else None
@@ -520,21 +645,7 @@ def compute_pending(trigger: Trigger) -> None:
             if run_nodes is not None and meter is None:
                 run_nodes(todo, None if plan is None else plan.inner, None if plan is None else plan.groups, quiet,
                           progress.numbers, take, _failer(progress), True)
-            while True:
-                if not todo:
-                    break
-                node = todo.pop()
-                if not node.pending:
-                    continue
-                take(node)
-                if quiet.found:
-                    quiet.issue()
-            node = None  # The loop's last node must not be kept alive by this name while the skipped ones are looked at.
-            pending_skipped = [alive for reference in skipped if (alive := reference()) is not None and alive.pending]
-            pending_skipped.sort(key=lambda item: item.number)
-            for node in pending_skipped:
-                if node.pending:
-                    _compute_one(node, quiet)
+            _run_pending_loop(todo, skipped, take, quiet)
             sig_token = graph.defer_signals()
         except Exception:
             failed_out = True
@@ -546,12 +657,7 @@ def compute_pending(trigger: Trigger) -> None:
         finally:
             pending_sig: BaseException | None = None
             if not sig_token:
-                while True:
-                    try:
-                        sig_token = graph.defer_signals()
-                        break
-                    except BaseException as exc:
-                        pending_sig = exc
+                sig_token, pending_sig = _ensure_deferred_signals()
             pending_warnings: list[tuple[warnings.WarningMessage, graph.Origin]] = []
             queued_signals: list[tuple[int, Any]] = []
             try:
@@ -562,7 +668,6 @@ def compute_pending(trigger: Trigger) -> None:
                     try:
                         todo.clear()
                         skipped.clear()
-                        node = None
                     finally:
                         try:
                             if placed is not False and place_leave is not None:
@@ -784,12 +889,7 @@ def _planned(plan: Plan, node: Node, progress: _Progress, quiet: _Quiet) -> bool
     members = plan.members(group)
     members.reverse()
     try:
-        while True:
-            if not members:
-                break
-            member = members.pop()
-            if member.pending:
-                _measured(member, quiet)
+        _run_planned_members(members, quiet)
     except Exception as error:
         members.clear()
         if node.pending:
@@ -1150,139 +1250,126 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
                       or node.name == "getitem" or node.operation is np.repeat)
     try:
         graph._in_progress.add(node_number)
-        if has_compressed and compressed_eval is not None:
-            if node.errstate is not quiet.active:
-                quiet.under(node.errstate)
-            origin = node.origin
-            try:
-                done = compressed_eval(node, quiet)
-            except Exception as error:
-                error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
-                _fail(node, error)
-                raise
-            if done:
-                if quiet.caught:
-                    quiet.note(origin)
-                return
-        if not has_compressed and not has_call and compute_plain is not None and node.errstate is quiet.active:
-            origin = node.origin
-            try:
-                done = compute_plain(node)
-            except Exception as error:
-                error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
-                _fail(node, error)
-                raise
-            if done:
-                if quiet.caught:
-                    quiet.note(origin)
-                return
-        operation, moved, out = node.operation, None, {}
-        direct_write: tuple[Any, tuple] | None = None
-        if node.kind == rules.WRITE:
-            in_place = getattr(operation, "in_place", None)
-            if not has_call and in_place is not None and reusable(node):
-                moved = node.args[0]
-                steps = getattr(operation, "steps", None)
-                perform = getattr(operation, "perform", None)
-                if steps is not None and perform is not None:
-                    direct_write = (perform, steps)
-                else:
-                    operation = in_place
-                WRITES["in_place"] += 1
-            else:
-                WRITES["copied"] += 1
-        elif not has_call:
-            moved = _lendable(node)
-            if moved is not None:
-                out = {"out": moved.value}
-                LENT["python"] += 1
-        if (node.kind == rules.VIEW and node.operation is not operator.getitem
-                and node.operation not in rules.SURE_VIEWS
-                and node.args and type(node.args[0]) is Node and node.args[0].rep != 0):
-            # Materialize the compressed base in place for doubtful views (reshape/ravel)
-            # so NumPy's view shares memory with `base.value`.
-            compressed.materialize_node(node.args[0], expose=False)
-        values = []
-        for place, arg in enumerate(node.args):
-            if type(arg) is Node:
-                if arg.failure is not None:
-                    _fail(node, arg.failure)
-                    raise arg.failure
-                if (place == 0 and node.kind == rules.WRITE
-                        and getattr(operation, "reads_old", True) is False and arg.value is None):
-                    # A preceding `out=` write may have been fused into another group's `plan.inner`
-                    # and never stored its own value. Follow the unread chain to any live buffer, or
-                    # pass None so `_WholeCall` allocates from `(shape, dtype)`.
-                    cur: Any = arg
-                    while (type(cur) is Node and cur.value is None and cur.failure is None
-                           and getattr(cur.operation, "reads_old", True) is False and cur.args):
-                        cur = cur.args[0]
-                    arg = compressed.materialize_value(cur.value) if type(cur) is Node else None
-                else:
-                    arg = compressed.materialize_value(arg.value)
-            values.append(arg)
+        _compute_one_body(node, quiet, has_call, has_compressed)
+    finally:
+        graph._in_progress.discard(node_number)
+
+
+def _compute_one_body(node: Node, quiet: _Quiet, has_call: bool, has_compressed: bool) -> None:
+    """Execute one pending node's operation while `node.number` is in `graph._in_progress`.
+
+    Kept as a helper outside `_compute_one`'s `try: ... finally:` so its operand
+    loops cannot produce uncovered `JUMP_BACKWARD` instructions on CPython 3.13/3.14.
+
+    Args:
+        node: A pending node.
+        quiet: What the computation's calls run under.
+        has_call: Whether `node.errstate` uses `'call'` mode.
+        has_compressed: Whether `node` or an operand uses a compressed representation.
+    """
+    if has_compressed and compressed_eval is not None:
         if node.errstate is not quiet.active:
             quiet.under(node.errstate)
         origin = node.origin
-        if direct_write is not None:
-            perform, steps = direct_write
-            value = values[0]
-            view = value
-            for step in steps:
-                view = step.of(view)
-            extra = values[1:]
-            assign_index = getattr(perform, "index", None)
-            into_fn = getattr(perform, "function", None)
-            builtin_inplace = _IN_PLACE_BUILTINS.get(node.name) if len(extra) == 1 else None
-            sig_token = graph.defer_signals()
-            failed_op = False
-            try:
-                if assign_index is not None and len(extra) == 1:
-                    view[assign_index] = extra[0]
-                elif into_fn is not None:
-                    into_fn(*extra, out=view)
-                elif builtin_inplace is not None:
-                    builtin_inplace(view, extra[0])
-                else:
-                    perform(view, *extra)
-                # Commit before restoring signals so a deferred KeyboardInterrupt
-                # never leaves `node` pending over an already-mutated buffer.
-                node.value = value
-                node.rep = _DENSE_REP
-                node.operation = None
-                node.args = ()
-                node.kwargs = {}
-                moved.value = None
-            except Exception as error:
-                failed_op = True
-                error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
-                _fail(node, error)
-                raise
-            except BaseException as error:
-                failed_op = True
-                if node.operation is not None:
-                    moved.value = None
-                    _fail(node, error)
-                raise
-            finally:
-                graph.restore_signals(sig_token, suppressing_error=failed_op)
-            graph._pending.discard(weakref.ref(node))
+        try:
+            done = compressed_eval(node, quiet)
+        except Exception as error:
+            error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
+            _fail(node, error)
+            raise
+        if done:
             if quiet.caught:
                 quiet.note(origin)
             return
-        sig_token = graph.defer_signals() if moved is not None else 0
+    if not has_compressed and not has_call and compute_plain is not None and node.errstate is quiet.active:
+        origin = node.origin
+        try:
+            done = compute_plain(node)
+        except Exception as error:
+            error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
+            _fail(node, error)
+            raise
+        if done:
+            if quiet.caught:
+                quiet.note(origin)
+            return
+    operation, moved, out = node.operation, None, {}
+    direct_write: tuple[Any, tuple] | None = None
+    if node.kind == rules.WRITE:
+        in_place = getattr(operation, "in_place", None)
+        if not has_call and in_place is not None and reusable(node):
+            moved = node.args[0]
+            steps = getattr(operation, "steps", None)
+            perform = getattr(operation, "perform", None)
+            if steps is not None and perform is not None:
+                direct_write = (perform, steps)
+            else:
+                operation = in_place
+            WRITES["in_place"] += 1
+        else:
+            WRITES["copied"] += 1
+    elif not has_call:
+        moved = _lendable(node)
+        if moved is not None:
+            out = {"out": moved.value}
+            LENT["python"] += 1
+    if (node.kind == rules.VIEW and node.operation is not operator.getitem
+            and node.operation not in rules.SURE_VIEWS
+            and node.args and type(node.args[0]) is Node and node.args[0].rep != 0):
+        # Materialize the compressed base in place for doubtful views (reshape/ravel)
+        # so NumPy's view shares memory with `base.value`.
+        compressed.materialize_node(node.args[0], expose=False)
+    values = []
+    for place, arg in enumerate(node.args):
+        if type(arg) is Node:
+            if arg.failure is not None:
+                _fail(node, arg.failure)
+                raise arg.failure
+            if (place == 0 and node.kind == rules.WRITE
+                    and getattr(operation, "reads_old", True) is False and arg.value is None):
+                # A preceding `out=` write may have been fused into another group's `plan.inner`
+                # and never stored its own value. Follow the unread chain to any live buffer, or
+                # pass None so `_WholeCall` allocates from `(shape, dtype)`.
+                cur: Any = arg
+                while (type(cur) is Node and cur.value is None and cur.failure is None
+                       and getattr(cur.operation, "reads_old", True) is False and cur.args):
+                    cur = cur.args[0]
+                arg = compressed.materialize_value(cur.value) if type(cur) is Node else None
+            else:
+                arg = compressed.materialize_value(arg.value)
+        values.append(arg)
+    if node.errstate is not quiet.active:
+        quiet.under(node.errstate)
+    origin = node.origin
+    if direct_write is not None:
+        perform, steps = direct_write
+        value = values[0]
+        view = value
+        for step in steps:
+            view = step.of(view)
+        extra = values[1:]
+        assign_index = getattr(perform, "index", None)
+        into_fn = getattr(perform, "function", None)
+        builtin_inplace = _IN_PLACE_BUILTINS.get(node.name) if len(extra) == 1 else None
+        sig_token = graph.defer_signals()
         failed_op = False
         try:
-            value = operation(*values, **node.kwargs, **out)
-            if moved is not None:
-                # Commit before restoring signals so a deferred KeyboardInterrupt
-                # never leaves `node` pending over an already-mutated buffer.
-                node.value = value
-                node.rep = _DENSE_REP
-                node.operation = None
-                node.args = ()
-                node.kwargs = {}
-                moved.value = None
+            if assign_index is not None and len(extra) == 1:
+                view[assign_index] = extra[0]
+            elif into_fn is not None:
+                into_fn(*extra, out=view)
+            elif builtin_inplace is not None:
+                builtin_inplace(view, extra[0])
+            else:
+                perform(view, *extra)
+            # Commit before restoring signals so a deferred KeyboardInterrupt
+            # never leaves `node` pending over an already-mutated buffer.
+            node.value = value
+            node.rep = _DENSE_REP
+            node.operation = None
+            node.args = ()
+            node.kwargs = {}
+            moved.value = None
         except Exception as error:
             failed_op = True
             error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
@@ -1290,26 +1377,54 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
             raise
         except BaseException as error:
             failed_op = True
-            if moved is not None and node.operation is not None:
+            if node.operation is not None:
                 moved.value = None
                 _fail(node, error)
             raise
         finally:
             graph.restore_signals(sig_token, suppressing_error=failed_op)
-        if moved is not None:
-            if not graph.is_known(node.shape):
-                node.shape = np.shape(value)
-            graph._pending.discard(weakref.ref(node))
-        else:
-            node.value = value
-            node.rep = _DENSE_REP
-            if not graph.is_known(node.shape):
-                node.shape = np.shape(value)  # The length a mask selected is known now.
-            graph.settle(node)
+        graph._pending.discard(weakref.ref(node))
         if quiet.caught:
             quiet.note(origin)
+        return
+    sig_token = graph.defer_signals() if moved is not None else 0
+    failed_op = False
+    try:
+        value = operation(*values, **node.kwargs, **out)
+        if moved is not None:
+            # Commit before restoring signals so a deferred KeyboardInterrupt
+            # never leaves `node` pending over an already-mutated buffer.
+            node.value = value
+            node.rep = _DENSE_REP
+            node.operation = None
+            node.args = ()
+            node.kwargs = {}
+            moved.value = None
+    except Exception as error:
+        failed_op = True
+        error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
+        _fail(node, error)
+        raise
+    except BaseException as error:
+        failed_op = True
+        if moved is not None and node.operation is not None:
+            moved.value = None
+            _fail(node, error)
+        raise
     finally:
-        graph._in_progress.discard(node_number)
+        graph.restore_signals(sig_token, suppressing_error=failed_op)
+    if moved is not None:
+        if not graph.is_known(node.shape):
+            node.shape = np.shape(value)
+        graph._pending.discard(weakref.ref(node))
+    else:
+        node.value = value
+        node.rep = _DENSE_REP
+        if not graph.is_known(node.shape):
+            node.shape = np.shape(value)  # The length a mask selected is known now.
+        graph.settle(node)
+    if quiet.caught:
+        quiet.note(origin)
 
 
 def _reissue(warning: warnings.WarningMessage, origin: graph.Origin) -> None:

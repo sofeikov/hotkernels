@@ -141,6 +141,49 @@ def _replay_signal_pairs(pairs: list[tuple[int, Any]], frame: FrameType | None) 
             handler(signum, frame)
 
 
+def _install_signal_handlers(installed: list[tuple[int, Any]]) -> None:
+    """Install `_deferred_signal_handler` for every callable signal in `_DEFER_SIGNALS`.
+
+    Kept as a helper outside `enter_signal_guard`'s `try:` so CPython 3.13/3.14
+    never emits an uncovered `JUMP_BACKWARD` inside a `try:` block.
+
+    Args:
+        installed: Output list recording each `(signum, handler)` replaced so far.
+    """
+    for sig in _DEFER_SIGNALS:
+        handler = signal.getsignal(sig)
+        if callable(handler) and handler is not _deferred_signal_handler:
+            _saved_signal_handlers[sig] = handler
+            signal.signal(sig, _deferred_signal_handler)
+            installed.append((sig, handler))
+
+
+def _unwind_signal_handlers(installed: list[tuple[int, Any]]) -> None:
+    """Restore partially installed handlers if `enter_signal_guard` was interrupted.
+
+    Args:
+        installed: `(signum, handler)` entries already replaced before unwinding.
+    """
+    for sig, handler in installed:
+        if signal.getsignal(sig) is _deferred_signal_handler:
+            signal.signal(sig, handler)
+        _saved_signal_handlers.pop(sig, None)
+
+
+def _restore_signal_handlers(saved: list[tuple[int, Any]]) -> None:
+    """Restore original handlers saved by `enter_signal_guard`.
+
+    Kept as a helper outside `leave_signal_guard`'s `try:` so CPython 3.13/3.14
+    never emits an uncovered `JUMP_BACKWARD` inside a `try:` block.
+
+    Args:
+        saved: `(signum, handler)` entries to restore when still owned by this guard.
+    """
+    for sig, handler in saved:
+        if signal.getsignal(sig) is _deferred_signal_handler:
+            signal.signal(sig, handler)
+
+
 def enter_signal_guard() -> bool:
     """Install `_deferred_signal_handler` for callable async signals on the main thread.
 
@@ -159,17 +202,9 @@ def enter_signal_guard() -> bool:
         return True
     installed: list[tuple[int, Any]] = []
     try:
-        for sig in _DEFER_SIGNALS:
-            handler = signal.getsignal(sig)
-            if callable(handler) and handler is not _deferred_signal_handler:
-                _saved_signal_handlers[sig] = handler
-                signal.signal(sig, _deferred_signal_handler)
-                installed.append((sig, handler))
+        _install_signal_handlers(installed)
     except BaseException:
-        for sig, handler in installed:
-            if signal.getsignal(sig) is _deferred_signal_handler:
-                signal.signal(sig, handler)
-            _saved_signal_handlers.pop(sig, None)
+        _unwind_signal_handlers(installed)
         raise
     _signal_guard_depth = 1
     return True
@@ -196,9 +231,7 @@ def leave_signal_guard(suppressing_error: bool = False, *, collect: bool = False
     _saved_signal_handlers.clear()
     _signal_defer_depth += 1
     try:
-        for sig, handler in saved:
-            if signal.getsignal(sig) is _deferred_signal_handler:
-                signal.signal(sig, handler)
+        _restore_signal_handlers(saved)
     finally:
         _signal_defer_depth -= 1
     if not _deferred_signals or _signal_defer_depth > 0:
@@ -404,6 +437,31 @@ class suppress_warnings:
             pass
 
 
+def _remove_capturer_locked(capture: "_WarningCapture") -> None:
+    """Remove `capture` from `_WARN_CAPTURERS` and restore `_showwarnmsg` when empty.
+
+    Must be called while `_WARN_HOOK_LOCK` is held. Kept as a helper outside
+    `_WarningCapture.stop()`'s `with`/`try` blocks so CPython 3.13/3.14 never
+    emits an uncovered `JUMP_BACKWARD` inside `with`.
+
+    Args:
+        capture: The `_WarningCapture` instance being stopped.
+    """
+    global _ORIG_SHOWWARNMSG
+    stack = _WARN_CAPTURERS.get(capture._tid)
+    if stack is not None:
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx] is capture:
+                del stack[idx]
+                break
+        if not stack:
+            del _WARN_CAPTURERS[capture._tid]
+    if not _WARN_CAPTURERS and getattr(warnings, "_showwarnmsg", None) is _dispatch_warnmsg:
+        if _ORIG_SHOWWARNMSG is not None:
+            warnings._showwarnmsg = _ORIG_SHOWWARNMSG
+            _ORIG_SHOWWARNMSG = None
+
+
 class _WarningCapture:
     """Thread-scoped warning capturer that preserves global warning deduplication.
 
@@ -492,18 +550,7 @@ class _WarningCapture:
                 except ValueError:
                     pass
             with _WARN_HOOK_LOCK:
-                stack = _WARN_CAPTURERS.get(self._tid)
-                if stack is not None:
-                    for idx in range(len(stack) - 1, -1, -1):
-                        if stack[idx] is self:
-                            del stack[idx]
-                            break
-                    if not stack:
-                        del _WARN_CAPTURERS[self._tid]
-                if not _WARN_CAPTURERS and getattr(warnings, "_showwarnmsg", None) is _dispatch_warnmsg:
-                    if _ORIG_SHOWWARNMSG is not None:
-                        warnings._showwarnmsg = _ORIG_SHOWWARNMSG
-                        _ORIG_SHOWWARNMSG = None
+                _remove_capturer_locked(self)
         finally:
             restore_signals(sig_token)
 
@@ -1220,6 +1267,33 @@ def pending_count() -> int:
     return len(_pending)
 
 
+def _pending_nodes_locked(thread_id: int | None) -> list[Node]:
+    """Collect pending nodes while `LOCK` is held.
+
+    Args:
+        thread_id: Optional thread filter (`None` for all pending nodes).
+
+    Returns:
+        Pending nodes sorted by descending `node.number`.
+    """
+    if not _pending:
+        # Nothing to copy, and the table of a set that was large goes back.
+        release_pending()
+        return []
+    # `list()` copies the set in one step, so a node that dies or is made
+    # while the copy is read changes nothing here.
+    alive = (reference() for reference in list(_pending))
+    if thread_id is None:
+        return sorted((node for node in alive if node is not None and node.pending),
+                      key=lambda node: node.number, reverse=True)
+    return sorted(
+        (node for node in alive
+         if node is not None and node.pending and getattr(node, "thread_id", 0) in (0, thread_id)),
+        key=lambda node: node.number,
+        reverse=True,
+    )
+
+
 def pending_nodes(thread_id: int | None = None) -> list[Node]:
     """Return the nodes waiting to be computed, the newest first.
 
@@ -1232,22 +1306,7 @@ def pending_nodes(thread_id: int | None = None) -> list[Node]:
         they were written.
     """
     with LOCK:
-        if not _pending:
-            # Nothing to copy, and the table of a set that was large goes back.
-            release_pending()
-            return []
-        # `list()` copies the set in one step, so a node that dies or is made
-        # while the copy is read changes nothing here.
-        alive = (reference() for reference in list(_pending))
-        if thread_id is None:
-            return sorted((node for node in alive if node is not None and node.pending),
-                          key=lambda node: node.number, reverse=True)
-        return sorted(
-            (node for node in alive
-             if node is not None and node.pending and getattr(node, "thread_id", 0) in (0, thread_id)),
-            key=lambda node: node.number,
-            reverse=True,
-        )
+        return _pending_nodes_locked(thread_id)
 
 
 def release_pending() -> None:
