@@ -12,6 +12,7 @@ Parametrized over both `"python"` and `"c"` cores with sizes `>= fuse.MIN_ELEMEN
 """
 from __future__ import annotations
 
+import dis
 import gc
 import logging
 import multiprocessing as mp
@@ -283,8 +284,8 @@ def _run_interrupt_trials(lnp: Any, seed: int) -> tuple[int, int]:
     try:
         for trial in range(INTERRUPT_TRIALS):
             w = _run_momentum(lnp, start)
-            armed[0] = True
             try:
+                armed[0] = True
                 signal.setitimer(signal.ITIMER_REAL, INTERRUPT_STEP_S * (trial + 1))
                 got = w.gather()
                 armed[0] = False
@@ -351,6 +352,40 @@ def test_bug2_keyboard_interrupt_with_background_thread(fused_env: tuple[Any, st
         bg.join(timeout=5.0)
     assert wrong == 0, f"{wrong} of {interrupted} interrupted gathers returned silently wrong values"
     assert interrupted > 0
+
+
+def test_bug2_no_uncovered_jump_backward_in_eval_and_graph() -> None:
+    """Critical `try:`/`with:` functions contain zero `JUMP_BACKWARD` instructions outside `co_exceptiontable`.
+
+    Guards against CPython 3.13/3.14 jump-threading dropping loop-back
+    `JUMP_BACKWARD` instructions out of `co_exceptiontable`, which would skip
+    `finally:` and `LOCK.__exit__` when a signal fires there.
+    """
+    parse_table = getattr(dis, "_parse_exception_table", None)
+    if parse_table is None:
+        pytest.skip("dis._parse_exception_table unavailable on this Python version")
+    targets = (
+        evaluate.compute,
+        evaluate.compute_pending,
+        evaluate._planned,
+        evaluate._compute_one,
+        evaluate._Quiet.issue,
+        graph.enter_signal_guard,
+        graph.leave_signal_guard,
+        graph._WarningCapture.start,
+        graph._WarningCapture.stop,
+        graph.pending_nodes,
+    )
+    uncovered: list[tuple[str, int, str]] = []
+    for fn in targets:
+        code = fn.__code__
+        entries = parse_table(code)
+        for instr in dis.get_instructions(code):
+            if instr.opname.startswith("JUMP_BACKWARD"):
+                covered = any(entry.start <= instr.offset < entry.end for entry in entries)
+                if not covered:
+                    uncovered.append((fn.__qualname__, instr.offset, instr.opname))
+    assert uncovered == [], f"uncovered JUMP_BACKWARD instructions: {uncovered}"
 
 
 # ---------------------------------------------------------------------------
