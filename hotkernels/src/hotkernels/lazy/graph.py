@@ -247,6 +247,43 @@ def leave_signal_guard(suppressing_error: bool = False, *, collect: bool = False
     return []
 
 
+def finish_signal_guard(sig_token: int, guard_depth: int) -> list[tuple[int, Any]]:
+    """Atomically leave `compute()`/`compute_pending()`'s signal guard and deferral scope.
+
+    Restores original signal handlers and decrements `_signal_guard_depth`
+    BEFORE dropping `_signal_defer_depth` for `sig_token`, so a signal arriving
+    during `finally:` cannot invoke `_deferred_signal_handler` at defer depth 0
+    and abort `leave_signal_guard()`.
+
+    Args:
+        sig_token: Token returned by `defer_signals()` for the teardown section.
+        guard_depth: Value of `_signal_guard_depth` saved before entering `try:`.
+
+    Returns:
+        Queued `(signum, handler)` pairs to replay once warning reissue finishes,
+        or an empty list when nested or when no signals were queued.
+    """
+    global _signal_guard_depth, _signal_defer_depth
+    if threading.get_ident() != _MAIN_THREAD_ID:
+        return []
+    saved_map: dict[int, Any] | None = None
+    if _signal_guard_depth > guard_depth:
+        _signal_guard_depth = guard_depth
+        if _signal_guard_depth == 0:
+            saved = list(_saved_signal_handlers.items())
+            _saved_signal_handlers.clear()
+            _restore_signal_handlers(saved)
+            saved_map = dict(saved)
+    if sig_token and _signal_defer_depth > 0:
+        _signal_defer_depth -= 1
+    if _signal_defer_depth > 0 or not _deferred_signals:
+        return []
+    queued_sigs = list(_deferred_signals)
+    _deferred_signals.clear()
+    lookup = saved_map if saved_map is not None else _saved_signal_handlers
+    return [(sig, lookup.get(sig)) for sig in queued_sigs]
+
+
 def defer_signals() -> int:
     """Defer Python signal handler execution on the main thread until `restore_signals`.
 

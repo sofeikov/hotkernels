@@ -564,9 +564,7 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
                                 elif CLOCK.depth > clock_depth:
                                     CLOCK.depth = clock_depth
             finally:
-                graph.restore_signals(sig_token, suppressing_error=True)
-                if graph._signal_guard_depth > guard_depth:
-                    queued_signals = graph.leave_signal_guard(suppressing_error=True, collect=True)
+                queued_signals = graph.finish_signal_guard(sig_token, guard_depth)
             if pending_warnings:
                 _reissue_all(pending_warnings, suppressing_error=failed_out or pending_sig is not None)
             if queued_signals and not failed_out and pending_sig is None:
@@ -682,9 +680,7 @@ def compute_pending(trigger: Trigger) -> None:
                                 elif CLOCK.depth > clock_depth:
                                     CLOCK.depth = clock_depth
             finally:
-                graph.restore_signals(sig_token, suppressing_error=True)
-                if graph._signal_guard_depth > guard_depth:
-                    queued_signals = graph.leave_signal_guard(suppressing_error=True, collect=True)
+                queued_signals = graph.finish_signal_guard(sig_token, guard_depth)
             if pending_warnings:
                 _reissue_all(pending_warnings, suppressing_error=failed_out or pending_sig is not None)
             if queued_signals and not failed_out and pending_sig is None:
