@@ -27,7 +27,7 @@ from __future__ import annotations
 import copy
 import importlib
 from types import ModuleType
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
@@ -476,6 +476,30 @@ def get_lazy(strict: bool = False) -> "LazyNumPy":
     return LazyNumPy(np, strict)
 
 
+def _rebuild_sequence(seq: list | tuple, items: Iterable[Any]) -> list | tuple:
+    """Rebuild a list, tuple, or `NamedTuple` with transformed items.
+
+    Args:
+        seq: Original sequence container whose type should be preserved.
+        items: Transformed elements matching the length and order of `seq`.
+
+    Returns:
+        A `list` for exact lists, a `tuple` for exact tuples, a reconstructed
+        `NamedTuple` via `_make` when `seq` is a tuple subclass exposing
+        `_fields` and `_make`, `type(seq)(items)` for list subclasses, or a
+        plain `tuple` for other tuple subclasses.
+    """
+    if type(seq) is list:
+        return list(items)
+    if type(seq) is tuple:
+        return tuple(items)
+    if isinstance(seq, tuple) and hasattr(type(seq), "_fields") and hasattr(type(seq), "_make"):
+        return type(seq)._make(items)
+    if isinstance(seq, list):
+        return type(seq)(items)
+    return tuple(items)
+
+
 def _lifted(arg: Any, strict: bool, source: str = "array") -> Any:
     """Make the `ndarray`s of an argument lazy.
 
@@ -485,17 +509,20 @@ def _lifted(arg: Any, strict: bool, source: str = "array") -> Any:
         source: Source tag passed to `wrap` (use `array._BARE_INPUT` for bare inputs).
 
     Returns:
-        A lazy array for an exact `ndarray`; a list or tuple with its
-        `ndarray`s made lazy; anything else unchanged. A subclass of `ndarray`
-        is left alone: what NumPy does with it is NumPy's business.
+        A lazy array for an exact `ndarray`; a list, tuple, or `NamedTuple`
+        with its `ndarray`s made lazy at any nesting depth; anything else
+        unchanged. A subclass of `ndarray` is left alone: what NumPy does with
+        it is NumPy's business.
     """
     if type(arg) is np.ndarray:
         wrapped = wrap(arg, strict=strict)
         if source is array._BARE_INPUT:
             wrapped._node.name = array._BARE_INPUT
         return wrapped
-    if isinstance(arg, (list, tuple)) and any(type(item) is np.ndarray for item in arg):
-        return type(arg)(_lifted(item, strict, source) for item in arg)
+    if isinstance(arg, (list, tuple)):
+        items = [_lifted(item, strict, source) for item in arg]
+        if any(new is not old for new, old in zip(items, arg)):
+            return _rebuild_sequence(arg, items)
     return arg
 
 
@@ -537,10 +564,10 @@ def _made_lazy(result: Any, source: str, strict: bool, owned: bool = False) -> A
         if array._hand_bare_array(result, strict):
             return result
         return wrap(result, source, strict, owned)
-    if type(result) in (list, tuple) and any(
-        type(item) is np.ndarray or isinstance(item, RANDOM_GENERATORS) for item in result
-    ):
-        return type(result)(_made_lazy(item, source, strict, owned) for item in result)
+    if isinstance(result, (list, tuple)):
+        items = [_made_lazy(item, source, strict, owned) for item in result]
+        if any(new is not old for new, old in zip(items, result)):
+            return _rebuild_sequence(result, items)
     if isinstance(result, LazyGenerator):
         if strict and not object.__getattribute__(result, "_strict"):
             return LazyGenerator(result.bit_generator, strict=True)

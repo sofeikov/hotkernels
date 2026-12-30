@@ -1139,6 +1139,27 @@ def _calibrated_lending() -> tuple[int, int]:
 _LENT_ALONE = _calibrated_lending()
 
 
+# Side length of the square float64 probe array (200 * 200 * 8 = 320 KiB > `LEND_BYTES`).
+_ELIDE_PROBE_SIDE = 200
+
+
+def _probe_numpy_elides_f_order() -> bool:
+    """Detect whether NumPy's temporary elision preserves Fortran order on this runtime.
+
+    Returns:
+        True when NumPy reuses a large Fortran-ordered temporary combined with
+        a C-ordered operand (as on Python <= 3.13); False when it allocates a
+        C-ordered output instead (as on Python 3.14).
+    """
+    a = np.zeros((_ELIDE_PROBE_SIDE, _ELIDE_PROBE_SIDE), dtype=np.float64, order="F")
+    b = np.zeros((_ELIDE_PROBE_SIDE, _ELIDE_PROBE_SIDE), dtype=np.float64, order="C")
+    return bool((a * 0.5 + b).flags.f_contiguous)
+
+
+# Whether NumPy's own temporary elision reuses Fortran-ordered intermediates on this runtime.
+_NUMPY_ELIDES_F_ORDER = _probe_numpy_elides_f_order()
+
+
 def _lendable(node: Node) -> Node | None:
     """Return the operand whose memory a node's call may write its result into, as NumPy reuses a temporary's.
 
@@ -1154,10 +1175,15 @@ def _lendable(node: Node) -> Node | None:
 
     - the call is a ufunc of one output, with an operand for each input and
       no keyword, element by element;
-    - every array operand lies in C order or has no dimensions, so that
-      NumPy's result out of place is in C order, as the operand lent is;
+    - when `_NUMPY_ELIDES_F_ORDER` is False (as on Python 3.14), every array
+      operand lies in C order or has no dimensions, so that NumPy's result
+      out of place is in C order, as the operand lent is;
+    - when `_NUMPY_ELIDES_F_ORDER` is True (matching NumPy's `temp_elide.c`
+      on Python <= 3.13), operands may be in C, Fortran, or strided order,
+      and the lent temporary itself must be in C or Fortran order;
     - the operand lent is a computed node, its value an `ndarray` that owns
-      its memory and can be written, of the result's shape and element
+      its memory and can be written, in C order (or Fortran order when
+      `_NUMPY_ELIDES_F_ORDER` is True), of the result's shape and element
       type, of `LEND_BYTES` or more, and not exposed;
     - nothing else reads it: a pending node holds its operands and a lazy
       array its node, so a reference to it beyond this node's is a reader
@@ -1177,11 +1203,12 @@ def _lendable(node: Node) -> Node | None:
     if (type(operation) is not np.ufunc or node.kwargs or operation.nout != 1 or operation.nin != len(args)
             or node.kind != rules.ELEMENTWISE):
         return None
-    for arg in args:
-        value = arg.value if type(arg) is Node else arg
-        if type(value) is np.ndarray and value.ndim and not value.flags.c_contiguous:
-            return None
-    value = None
+    if not _NUMPY_ELIDES_F_ORDER:
+        for arg in args:
+            value = arg.value if type(arg) is Node else arg
+            if type(value) is np.ndarray and value.ndim and not value.flags.c_contiguous:
+                return None
+        value = None
     for place in range(len(args)):
         arg = args[place]
         if type(arg) is not Node or arg.operation is not None or arg.failure is not None or arg.exposed or arg.rep != 0:
@@ -1189,6 +1216,8 @@ def _lendable(node: Node) -> Node | None:
         memory = arg.value
         if (type(memory) is not np.ndarray or memory.base is not None or not memory.flags.writeable
                 or memory.dtype != node.dtype or memory.shape != node.shape or memory.nbytes < LEND_BYTES):
+            continue
+        if not memory.flags.c_contiguous and not (_NUMPY_ELIDES_F_ORDER and memory.flags.f_contiguous):
             continue
         memory = arg = None
         if _lend_counts(node, place) == _LENT_ALONE:

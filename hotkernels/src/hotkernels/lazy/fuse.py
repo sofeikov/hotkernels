@@ -4320,22 +4320,25 @@ def _bm_is_mask_consumer(node: Node, mask_id: int) -> bool:
                 and a.dtype == BOOLEAN and b.dtype == BOOLEAN and a.shape == b.shape)
     if op in _BM_NOT_OPS and not node.kwargs and len(node.args) == 1:
         return True
-    if op in _BM_REDUCE_OPS and len(node.args) == 1 and node.args[0].number == mask_id:
+    if op in _BM_REDUCE_OPS and len(node.args) == 1 and type(node.args[0]) is Node and node.args[0].number == mask_id:
         if not node.kwargs or (len(node.kwargs) == 1 and "keepdims" in node.kwargs):
             return True
     if node.kind == rules.NONZERO and not node.kwargs and len(node.args) == 1:
-        if op is np.flatnonzero:
-            return True
-        if node.name == "nonzero[0]" and len(node.args[0].shape) == 1:
-            return True
+        if type(node.args[0]) is Node and node.args[0].number == mask_id:
+            if op is np.flatnonzero:
+                return True
+            if node.name == "nonzero[0]" and len(node.args[0].shape) == 1:
+                return True
     if type(op) is array._Select and len(node.args) == 2:
         sel = op
-        if len(sel.template) == 1 and isinstance(sel.template[0], array._Slot) and node.args[1].number == mask_id:
+        if (len(sel.template) == 1 and isinstance(sel.template[0], array._Slot)
+                and type(node.args[1]) is Node and node.args[1].number == mask_id):
             base = node.args[0]
             if type(base) in (Node, np.ndarray) and base.dtype in _BM_COMPRESS_DTYPES:
                 if graph.is_known(base.shape) and base.shape == node.args[1].shape:
                     return True
-    if op is np.where and len(node.args) == 3 and not node.kwargs and node.args[0].number == mask_id:
+    if (op is np.where and len(node.args) == 3 and not node.kwargs
+            and type(node.args[0]) is Node and node.args[0].number == mask_id):
         if node.dtype in _BM_IN_DTYPES and graph.is_known(node.shape):
             return True
     wmatch = _bm_match_write_op(node)
@@ -4344,7 +4347,9 @@ def _bm_is_mask_consumer(node: Node, mask_id: int) -> bool:
         if wkind == "maskfill":
             template, _ = winfo
             if (len(template) == 1 and isinstance(template[0], array._Slot)
-                    and len(node.args) == 3 and node.args[2].number == mask_id
+                    and len(node.args) == 3
+                    and type(node.args[0]) in (Node, np.ndarray)
+                    and type(node.args[2]) is Node and node.args[2].number == mask_id
                     and node.dtype in _BM_IN_DTYPES and graph.is_known(node.shape)
                     and node.args[0].shape == node.args[2].shape):
                 return True
@@ -5593,7 +5598,7 @@ def _eval_bitmask_node(node: Node, quiet: Any = None, held: int = 0) -> bool:
                 return False
             can_reuse = _bm_reusable_mask(node, held=held)
             src_bm = _bm_extract_mask(args[1])
-            if src_bm is None or args[0].shape != src_bm.shape:
+            if src_bm is None or type(args[0]) is not Node or args[0].shape != src_bm.shape:
                 return False
             if can_reuse and type(args[0].value) is Bitmask and args[0].value.size == src_bm.size:
                 dst_words = args[0].value.words
@@ -5648,7 +5653,7 @@ def _eval_bitmask_node(node: Node, quiet: Any = None, held: int = 0) -> bool:
             if len(template) != 1 or not isinstance(template[0], array._Slot) or len(args) != 3:
                 return False
             bm = _bm_extract_mask(args[2])
-            if bm is None:
+            if bm is None or type(args[0]) is not Node:
                 return False
             old_meta = args[0].value
             if type(old_meta) is not np.ndarray or old_meta.shape != bm.shape or old_meta.dtype not in _BM_IN_DTYPES:
