@@ -35,21 +35,10 @@ from typing import Iterator
 
 import numpy as np
 
-from . import replay
 from ._runtime import RUNTIME as _runtime, _Config, _EnabledScope, _State
 from ._threads import DEFAULT_THREADS, THREADS_ENV, resolve_threads as _resolve_threads
 from .environment import BINDING_MODULE, unsupported_reason
 from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, SCIPY_HOOKS, SCIPY_SPECIAL_MODULE, Hook, Probe, describe
-from .lazy import (
-    LazyArray,
-    NotGathered,
-    explain,
-    fuse,
-    gather,
-    get_lazy,
-    lazy_report,
-    record_graphs,
-)
 from .usage import Profile, Usage
 
 # Import the submodule via importlib so `importlib.reload(hotkernels)` does not
@@ -82,10 +71,93 @@ _HOOK_APPLY_ERRORS = (AttributeError, ImportError, KeyError, RuntimeError, TypeE
 # custom time-limit exceptions).
 _PROBE_ERRORS = (ArithmeticError, AttributeError, LookupError, RuntimeError, TypeError, ValueError)
 
+# Submodule names loaded on demand so plain `import hotkernels` stays fast.
+_REPLAY_MODULE = f"{__name__}.replay"
+_LAZY_MODULE = f"{__name__}.lazy"
+# Public symbols re-exported lazily from `hotkernels.lazy`.
+_LAZY_EXPORTS = frozenset({
+    "LazyArray",
+    "NotGathered",
+    "explain",
+    "fuse",
+    "gather",
+    "get_lazy",
+    "lazy_report",
+    "record_graphs",
+})
+# All attributes resolved through PEP 562 `__getattr__` and advertised by `__dir__`.
+_DEFERRED_ATTRS = frozenset({"replay", "lazy"}) | _LAZY_EXPORTS
+
 # Persistent installation state shared across reloads. Never rebind `_state`;
 # mutate it in place so callers holding a reference see updates. Always read
 # `_runtime.lock` dynamically so forked children use the reset lock.
 _state: _State = _runtime.state
+
+
+def _loaded_replay():
+    """Return the `hotkernels.replay` module if already loaded, else None.
+
+    Checks the module dict first so tests that monkeypatch `hotkernels.replay`
+    are respected, then falls back to `sys.modules` so direct
+    `import hotkernels.replay` is also seen without triggering a new import.
+
+    Returns:
+        The loaded `replay` module object, or None when it is not yet loaded.
+    """
+    mod = globals().get("replay")
+    if mod is not None:
+        return mod
+    return sys.modules.get(_REPLAY_MODULE)
+
+
+def _load_replay():
+    """Import and cache `hotkernels.replay` on demand.
+
+    Returns:
+        The loaded `hotkernels.replay` module (or a monkeypatched replacement).
+    """
+    mod = _loaded_replay()
+    if mod is None:
+        mod = importlib.import_module(_REPLAY_MODULE)
+        globals()["replay"] = mod
+    return mod
+
+
+def __getattr__(name: str):
+    """Lazily import `replay`, `lazy`, and public lazy exports (PEP 562).
+
+    Args:
+        name: Attribute name requested on the `hotkernels` package module.
+
+    Returns:
+        The requested submodule or re-exported symbol.
+
+    Raises:
+        AttributeError: When `name` is not a deferred attribute of `hotkernels`.
+    """
+    if name == "replay":
+        return _load_replay()
+    if name == "lazy":
+        mod = sys.modules.get(_LAZY_MODULE)
+        if mod is None:
+            mod = importlib.import_module(_LAZY_MODULE)
+        globals()["lazy"] = mod
+        return mod
+    if name in _LAZY_EXPORTS:
+        lazy_mod = importlib.import_module(_LAZY_MODULE)
+        value = getattr(lazy_mod, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Return module attributes including deferred `replay` and `lazy` exports.
+
+    Returns:
+        Sorted list of attribute names available on `hotkernels`.
+    """
+    return sorted(set(globals()) | _DEFERRED_ATTRS)
 
 
 def _load_binding():
@@ -735,7 +807,6 @@ def _apply_install(inexact: bool, bottleneck: bool, replay: bool, resolved_threa
         replay: Whether PEP 523 replay is requested.
         resolved_threads: Resolved positive worker thread count.
     """
-    replay_mod = globals()["replay"]
     if (_state.installed and _state.inexact == inexact and _state.bottleneck == bottleneck
             and _state.replay == replay):
         if _state.threads != resolved_threads:
@@ -747,11 +818,12 @@ def _apply_install(inexact: bool, bottleneck: bool, replay: bool, resolved_threa
         return
     reason = unsupported_reason()
     if reason:
-        replay_reason = replay_mod.unsupported_reason() if replay else None
+        replay_reason = _load_replay().unsupported_reason() if replay else None
         _state.reset(replay=replay, replay_unsupported=replay_reason, unsupported=reason)
         log.info("hotkernels is not installed: %s", reason)
         return
     binding = _load_binding()
+    replay_mod = _loaded_replay()
     replay_owned = _state.replay_owned
     replay_prev_fused_threads = _state.replay_prev_fused_threads
     prev_inexact = _state.inexact
@@ -774,6 +846,7 @@ def _apply_install(inexact: bool, bottleneck: bool, replay: bool, resolved_threa
         if waiting_targets:
             _add_finder(waiting_targets)
         if replay:
+            replay_mod = _load_replay()
             if replay_mod.supported():
                 if not replay_mod.is_enabled():
                     replay_prev_fused_threads = _get_fused_threads()
@@ -784,13 +857,15 @@ def _apply_install(inexact: bool, bottleneck: bool, replay: bool, resolved_threa
             else:
                 replay_reason = replay_mod.unsupported_reason()
         elif replay_owned:
+            if replay_mod is None:
+                replay_mod = _load_replay()
             replay_mod.disable()
             if replay_prev_fused_threads is not None:
                 _set_fused_threads(replay_prev_fused_threads)
             replay_owned = False
             replay_prev_fused_threads = None
         _set_fused_inexact(inexact)
-        if prev_inexact != inexact and (replay_owned or replay_mod.is_enabled()):
+        if prev_inexact != inexact and replay_mod is not None and (replay_owned or replay_mod.is_enabled()):
             replay_mod.clear()
         binding.reset_counters()
         _state.set_installed(
@@ -809,7 +884,7 @@ def _apply_install(inexact: bool, bottleneck: bool, replay: bool, resolved_threa
         binding.set_inexact(False)
         _set_fused_inexact(False)
         binding.set_threads(DEFAULT_THREADS)
-        if replay_owned:
+        if replay_owned and replay_mod is not None:
             replay_mod.disable()
             if replay_prev_fused_threads is not None:
                 _set_fused_threads(replay_prev_fused_threads)
@@ -822,7 +897,7 @@ def _apply_install(inexact: bool, bottleneck: bool, replay: bool, resolved_threa
 
 def _apply_uninstall() -> None:
     """Remove all applied hooks and reset state to uninstalled (caller holds `_runtime.lock`)."""
-    replay_mod = globals()["replay"]
+    replay_mod = _loaded_replay()
     binding = sys.modules.get(BINDING_MODULE)
     if not _state.installed and (binding is None or not any(binding.applied(hook.name) for hook in HOOKS)):
         return
@@ -833,12 +908,13 @@ def _apply_uninstall() -> None:
     binding.set_inexact(False)
     _set_fused_inexact(False)
     binding.set_threads(DEFAULT_THREADS)
-    if _state.inexact and (_state.replay_owned or replay_mod.is_enabled()):
-        replay_mod.clear()
-    if _state.replay_owned:
-        replay_mod.disable()
-        if _state.replay_prev_fused_threads is not None:
-            _set_fused_threads(_state.replay_prev_fused_threads)
+    if replay_mod is not None:
+        if _state.inexact and (_state.replay_owned or replay_mod.is_enabled()):
+            replay_mod.clear()
+        if _state.replay_owned:
+            replay_mod.disable()
+            if _state.replay_prev_fused_threads is not None:
+                _set_fused_threads(_state.replay_prev_fused_threads)
     _state.reset(problems=problems)
     for problem in problems:
         log.warning("hotkernels: %s", problem)
@@ -1075,7 +1151,7 @@ def report() -> Report:
         bit-identical to NumPy, how many calls it took, and how many calls
         reached its hook and were left to NumPy.
     """
-    replay_mod = globals()["replay"]
+    replay_mod = _loaded_replay()
     with _runtime.lock:
         taken: dict[str, int] = {}
         passed: dict[str, int] = {}
@@ -1091,8 +1167,8 @@ def report() -> Report:
                 if info.get("arch") == "x86_64":
                     isa = info.get("label") or None
                     isa_note = info.get("note") or None
-        replay_active = replay_mod.is_enabled()
-        replay_stats = replay_mod.stats() if replay_active else None
+        replay_active = replay_mod.is_enabled() if replay_mod is not None else False
+        replay_stats = replay_mod.stats() if replay_active and replay_mod is not None else None
         return _report.build(__version__, _state.installed, _state.unsupported, _state.inexact, np.__version__,
                              applied, taken, passed, tuple(_state.problems), _pending_hooks(),
                              replay=replay_active, replay_unsupported=_state.replay_unsupported,
