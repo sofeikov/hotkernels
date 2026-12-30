@@ -959,13 +959,18 @@ def _fuse_configure_install(
             if _state.installed:
                 if not _runtime.scopes:
                     _runtime.base = _Config(_state.inexact, _state.bottleneck, _state.replay, _state.threads)
-                return gen, True, None
+                    return gen, True, None
+                return gen, False, None
             if not _runtime.scopes:
                 _runtime.base = None
             return None, False, None
         if still_owned:
             next_installed_here = installed_here
             next_prev = prev_config
+        elif _runtime.scopes:
+            # Inside an active `with hotkernels.enabled():` scope: do not modify or capture `_runtime.base`.
+            next_installed_here = False
+            next_prev = None
         else:
             next_installed_here = False
             next_prev = (
@@ -1002,17 +1007,9 @@ def _fuse_release_install(
             return
         if installed_here:
             _runtime.base = None
-            if not _runtime.scopes:
-                _apply_uninstall()
         elif prev_config is not None:
             _runtime.base = prev_config
-            if not _runtime.scopes:
-                _apply_install(
-                    prev_config.inexact,
-                    prev_config.bottleneck,
-                    prev_config.replay,
-                    prev_config.threads,
-                )
+        _reconcile()
 
 
 def _fuse_record_unsupported() -> None:

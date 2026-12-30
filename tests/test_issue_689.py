@@ -389,3 +389,30 @@ def test_bug5_fuse_disable_preserves_user_install_and_survives_reload() -> None:
     hotkernels.uninstall()
     fuse.disable()
     assert hotkernels.report().installed is False
+
+    # 6. `fuse.enable()` / `fuse.disable()` inside `with hotkernels.enabled(inexact=True):`
+    # restores the active scope immediately and does not leak into `_runtime.base`.
+    with hotkernels.enabled(inexact=True):
+        assert hotkernels.report().inexact is True
+        assert fuse.enable(inexact=False)
+        assert hotkernels.report().inexact is False
+        fuse.disable()
+        rep_in_scope = hotkernels.report()
+        assert rep_in_scope.installed is True
+        assert rep_in_scope.inexact is True
+    assert hotkernels.report().installed is False
+
+    # 7. Pre-existing `install()` + `with hotkernels.enabled(inexact=True):` + `fuse.enable/disable`.
+    hotkernels.install(inexact=False)
+    with hotkernels.enabled(inexact=True):
+        assert hotkernels.report().inexact is True
+        assert fuse.enable(inexact=False)
+        assert hotkernels.report().inexact is False
+        fuse.disable()
+        rep_in_scope2 = hotkernels.report()
+        assert rep_in_scope2.installed is True
+        assert rep_in_scope2.inexact is True
+    rep_outside = hotkernels.report()
+    assert rep_outside.installed is True
+    assert rep_outside.inexact is False
+    hotkernels.uninstall()
