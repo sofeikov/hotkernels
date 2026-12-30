@@ -3380,8 +3380,16 @@ bm_compress(const void *data, const uint64_t *mask, void *dst, size_t n, size_t 
         const T *a = (const T *)ap;                                                                           \
         const T *b = (const T *)bp;                                                                           \
         T *dst = (T *)dp;                                                                                     \
-        T a0 = *a;                                                                                            \
-        T b0 = *b;                                                                                            \
+        T a0;                                                                                                 \
+        T b0;                                                                                                 \
+        memset(&a0, 0, sizeof(a0));                                                                           \
+        memset(&b0, 0, sizeof(b0));                                                                           \
+        if (a_sc) {                                                                                           \
+            a0 = *a;                                                                                          \
+        }                                                                                                     \
+        if (b_sc) {                                                                                           \
+            b0 = *b;                                                                                          \
+        }                                                                                                     \
         size_t full = n >> 6;                                                                                 \
         for (size_t i = 0; i < full; i++) {                                                                   \
             uint64_t bits = mask[i];                                                                          \
@@ -3433,10 +3441,18 @@ bm_where_1_avx512(const uint64_t *mask, const void *ap, int a_sc, const void *bp
     const uint8_t *a = (const uint8_t *)ap;
     const uint8_t *b = (const uint8_t *)bp;
     uint8_t *dst = (uint8_t *)dp;
-    uint8_t a0 = *a;
-    uint8_t b0 = *b;
-    __m512i va0 = _mm512_set1_epi8((char)a0);
-    __m512i vb0 = _mm512_set1_epi8((char)b0);
+    uint8_t a0 = 0;
+    uint8_t b0 = 0;
+    __m512i va0 = _mm512_setzero_si512();
+    __m512i vb0 = _mm512_setzero_si512();
+    if (a_sc) {
+        a0 = *a;
+        va0 = _mm512_set1_epi8((char)a0);
+    }
+    if (b_sc) {
+        b0 = *b;
+        vb0 = _mm512_set1_epi8((char)b0);
+    }
     size_t full = n >> 6;
     for (size_t i = 0; i < full; i++) {
         uint64_t bits = mask[i];
@@ -3464,10 +3480,18 @@ bm_where_4_avx512(const uint64_t *mask, const void *ap, int a_sc, const void *bp
     const uint32_t *a = (const uint32_t *)ap;
     const uint32_t *b = (const uint32_t *)bp;
     uint32_t *dst = (uint32_t *)dp;
-    uint32_t a0 = *a;
-    uint32_t b0 = *b;
-    __m512i va0 = _mm512_set1_epi32((int)a0);
-    __m512i vb0 = _mm512_set1_epi32((int)b0);
+    uint32_t a0 = 0;
+    uint32_t b0 = 0;
+    __m512i va0 = _mm512_setzero_si512();
+    __m512i vb0 = _mm512_setzero_si512();
+    if (a_sc) {
+        a0 = *a;
+        va0 = _mm512_set1_epi32((int)a0);
+    }
+    if (b_sc) {
+        b0 = *b;
+        vb0 = _mm512_set1_epi32((int)b0);
+    }
     size_t full = n >> 6;
     for (size_t i = 0; i < full; i++) {
         uint64_t bits = mask[i];
@@ -3498,10 +3522,18 @@ bm_where_8_avx512(const uint64_t *mask, const void *ap, int a_sc, const void *bp
     const uint64_t *a = (const uint64_t *)ap;
     const uint64_t *b = (const uint64_t *)bp;
     uint64_t *dst = (uint64_t *)dp;
-    uint64_t a0 = *a;
-    uint64_t b0 = *b;
-    __m512i va0 = _mm512_set1_epi64((long long)a0);
-    __m512i vb0 = _mm512_set1_epi64((long long)b0);
+    uint64_t a0 = 0;
+    uint64_t b0 = 0;
+    __m512i va0 = _mm512_setzero_si512();
+    __m512i vb0 = _mm512_setzero_si512();
+    if (a_sc) {
+        a0 = *a;
+        va0 = _mm512_set1_epi64((long long)a0);
+    }
+    if (b_sc) {
+        b0 = *b;
+        vb0 = _mm512_set1_epi64((long long)b0);
+    }
     size_t full = n >> 6;
     for (size_t i = 0; i < full; i++) {
         uint64_t bits = mask[i];
@@ -3563,7 +3595,11 @@ bm_where(const uint64_t *mask, const void *a, int a_is_scalar, const void *b, in
     {                                                                                                         \
         T *dst = (T *)tp;                                                                                     \
         const T *val = (const T *)vp;                                                                         \
-        T v0 = *val;                                                                                          \
+        T v0;                                                                                                 \
+        memset(&v0, 0, sizeof(v0));                                                                           \
+        if (mode == BM_VAL_SCALAR) {                                                                          \
+            v0 = *val;                                                                                        \
+        }                                                                                                     \
         size_t nwords = bm_word_count(n);                                                                     \
         size_t cpos = 0;                                                                                      \
         for (size_t i = 0; i < nwords; i++) {                                                                 \
@@ -3617,8 +3653,12 @@ bm_maskfill_1_avx512(void *tp, const uint64_t *mask, const void *vp, int mode, s
 {
     uint8_t *dst = (uint8_t *)tp;
     const uint8_t *val = (const uint8_t *)vp;
-    uint8_t v0 = *val;
-    __m512i vv0 = _mm512_set1_epi8((char)v0);
+    uint8_t v0 = 0;
+    __m512i vv0 = _mm512_setzero_si512();
+    if (mode == BM_VAL_SCALAR) {
+        v0 = *val;
+        vv0 = _mm512_set1_epi8((char)v0);
+    }
     size_t full = n >> 6;
     size_t cpos = 0;
     for (size_t i = 0; i < full; i++) {
@@ -3661,8 +3701,12 @@ bm_maskfill_4_avx512(void *tp, const uint64_t *mask, const void *vp, int mode, s
 {
     uint32_t *dst = (uint32_t *)tp;
     const uint32_t *val = (const uint32_t *)vp;
-    uint32_t v0 = *val;
-    __m512i vv0 = _mm512_set1_epi32((int)v0);
+    uint32_t v0 = 0;
+    __m512i vv0 = _mm512_setzero_si512();
+    if (mode == BM_VAL_SCALAR) {
+        v0 = *val;
+        vv0 = _mm512_set1_epi32((int)v0);
+    }
     size_t full = n >> 6;
     size_t cpos = 0;
     for (size_t i = 0; i < full; i++) {
@@ -3712,8 +3756,12 @@ bm_maskfill_8_avx512(void *tp, const uint64_t *mask, const void *vp, int mode, s
 {
     uint64_t *dst = (uint64_t *)tp;
     const uint64_t *val = (const uint64_t *)vp;
-    uint64_t v0 = *val;
-    __m512i vv0 = _mm512_set1_epi64((long long)v0);
+    uint64_t v0 = 0;
+    __m512i vv0 = _mm512_setzero_si512();
+    if (mode == BM_VAL_SCALAR) {
+        v0 = *val;
+        vv0 = _mm512_set1_epi64((long long)v0);
+    }
     size_t full = n >> 6;
     size_t cpos = 0;
     for (size_t i = 0; i < full; i++) {

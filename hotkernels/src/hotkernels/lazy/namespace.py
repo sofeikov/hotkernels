@@ -49,6 +49,8 @@ _ARANGE_DTYPES = frozenset({
     np.dtype(np.int64), np.dtype(np.int32), np.dtype(np.uint64), np.dtype(np.uint32),
     np.dtype(np.float64), np.dtype(np.float32),
 })
+# Largest integer magnitude representable exactly in IEEE-754 float64.
+_F64_EXACT_INT = 1 << 53
 
 
 def set_symbolic(enabled: bool, min_bytes: int = SYMBOLIC_MIN_BYTES) -> None:
@@ -249,11 +251,16 @@ def _try_make_symbolic_arange(args: tuple, kwargs: dict, strict: bool) -> LazyAr
     if isinstance(step, (float, np.floating)) and not np.isfinite(step):
         return None
     if dtype_arg is None:
-        # Match NumPy's arange dtype resolution on a tiny probe without allocating the range.
-        if all(isinstance(v, (int, np.integer)) for v in (start, stop, step)):
-            dtype = np.dtype(np.int64)
-        else:
-            dtype = np.result_type(start, stop, step)
+        # Match NumPy's arange dtype resolution across all scalar kinds without allocating.
+        try:
+            dtype = np.result_type(start, stop, step, np.dtype(np.int_))
+        except (TypeError, OverflowError, ValueError):
+            return None
+        # NumPy subtracts uint64 endpoints with wrapping before dividing by a negative step.
+        if (step < 0
+                and any(isinstance(v, np.unsignedinteger) and v.dtype == np.dtype(np.uint64)
+                        for v in (start, stop, step))):
+            return None
     else:
         dtype = np.dtype(dtype_arg)
     if dtype not in _ARANGE_DTYPES:
@@ -284,6 +291,14 @@ def _try_make_symbolic_arange(args: tuple, kwargs: dict, strict: bool) -> LazyAr
             if s_i < info.min or s_i > info.max or last < info.min or last > info.max:
                 return None
     else:
+        # Fall back when any scalar arg has a different floating dtype (e.g. float16,
+        # float32, longdouble) or an integer outside exact float64 precision so NumPy
+        # computes the exact progression length.
+        for v in (start, stop, step):
+            if isinstance(v, np.floating) and v.dtype != dtype:
+                return None
+            if isinstance(v, (int, np.integer)) and abs(int(v)) > _F64_EXACT_INT:
+                return None
         try:
             f_start = float(start)
             f_stop = float(stop)

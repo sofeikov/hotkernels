@@ -76,6 +76,7 @@ _BITMASK_REP = int(RepKind.BITMASK)
 # The element types every operand and result of a fused expression may have.
 FLOAT64 = np.dtype(np.float64)
 FLOAT32 = np.dtype(np.float32)
+FLOAT16 = np.dtype(np.float16)
 FUSIBLE_DTYPES = frozenset({FLOAT64, FLOAT32})
 # The element type a comparison inside an expression has.
 BOOLEAN = np.dtype(np.bool_)
@@ -167,11 +168,23 @@ _BM_CMP_OR_PRED: frozenset[Any] = frozenset(_BM_CMP_CODES) | frozenset(_BM_PRED_
 _BM_CMP_LABELS: tuple[str, ...] = ("gt", "ge", "lt", "le", "eq", "ne")
 _BM_BINOP_LABELS: tuple[str, ...] = ("and", "or", "xor")
 _BM_PRED_LABELS: tuple[str, ...] = ("isfinite", "isnan", "isinf")
-# Maximum float-exact integer magnitude for lossless Python int -> float64 conversion.
+# Maximum float-exact integer magnitude for lossless integer/float constant sums and comparisons.
 _BM_F64_EXACT_INT = 1 << 53
 _BM_F32_EXACT_INT = 1 << 24
+_BM_F16_EXACT_INT = 1 << 11
 _BM_I64_MIN, _BM_I64_MAX = -(1 << 63), (1 << 63) - 1
 _BM_I32_MIN, _BM_I32_MAX = -(1 << 31), (1 << 31) - 1
+# Binary ufuncs whose NumPy array-vs-scalar loop can differ from array-vs-array (e.g. pow fast-paths).
+_SYM_NO_SCALAR_SUBST_OPS: frozenset[Any] = frozenset({np.power, np.float_power})
+# Unsigned integer views used to inspect distinct NaN bit patterns in float RLE arrays.
+_FLOAT_UINT_DTYPES: dict[int, np.dtype] = {
+    2: np.dtype(np.uint16),
+    4: np.dtype(np.uint32),
+    8: np.dtype(np.uint64),
+}
+# Real numeric scalar types accepted by `_async_resolve_source` when converting to C float64.
+_ASYNC_REAL_SCALARS = (int, float, bool, np.integer, np.floating, np.bool_)
+_ASYNC_REAL_KINDS = ("f", "i", "u", "b")
 
 # Reasons a planned group was given up at runtime (or tail-replayed).
 REASON_LAYOUT = "array layout"
@@ -2618,13 +2631,22 @@ def _slice_operand(value: Any, slab: tuple[slice, ...], ndim: int) -> Any:
     """Slice an operand to match one slab of an `ndim`-dimensional expression, preserving broadcasting.
 
     Args:
-        value: An `ndarray` or scalar operand.
+        value: An `ndarray`, compressed descriptor, or scalar operand.
         slab: The slice tuple for the full expression's dimensions.
         ndim: The dimensionality of the expression.
 
     Returns:
-        A view of `value` covering `slab` (leaving length-1 broadcast axes and scalars untouched).
+        A view or materialized slice covering `slab` (leaving length-1 broadcast axes and scalars untouched).
     """
+    if compressed.is_compressed(value):
+        if type(value) is Constant:
+            offset = ndim - len(value.shape)
+            sliced_shape = tuple(
+                1 if dim == 1 else len(range(*slab[offset + axis].indices(dim)))
+                for axis, dim in enumerate(value.shape)
+            )
+            return np.full(sliced_shape, value.fill_value, dtype=value.dtype)
+        value = compressed.materialize_value(value)
     if type(value) is not np.ndarray or value.ndim == 0:
         return value
     offset = ndim - value.ndim
@@ -4425,9 +4447,18 @@ def _sym_exact_const_sum(const: Constant, node_dtype: np.dtype) -> tuple[bool, A
             # NumPy's pairwise sum of all `-0.0` stays `-0.0` when non-empty.
             return True, node_dtype.type(fill)
         if const.dtype.kind == "f":
-            limit = _BM_F64_EXACT_INT if node_dtype == FLOAT64 else _BM_F32_EXACT_INT
-            if val.is_integer() and abs(n * int(val)) <= limit:
-                return True, node_dtype.type(n * int(val))
+            if node_dtype == FLOAT64:
+                limit = _BM_F64_EXACT_INT
+            elif node_dtype == FLOAT32:
+                limit = _BM_F32_EXACT_INT
+            elif node_dtype == FLOAT16:
+                limit = _BM_F16_EXACT_INT
+            else:
+                return False, None
+            if val.is_integer():
+                ival = int(val)
+                if abs(ival) <= limit and abs(n * ival) <= limit:
+                    return True, node_dtype.type(n * ival)
     return False, None
 
 
@@ -4608,7 +4639,8 @@ def _eval_symbolic_node(node: Node, quiet: Any = None) -> bool:
                 _bm_settle(node, val, RepKind.DENSE, quiet)
                 return True
             return False
-        if isinstance(op, np.ufunc) and op.nin == 1 and op.nout == 1 and not node.kwargs and const.size >= 1:
+        if (isinstance(op, np.ufunc) and op.signature is None
+                and op.nin == 1 and op.nout == 1 and not node.kwargs and const.size >= 1):
             # Constant folding on a 1-element array preserves warnings, FP flags, NaN payloads, and -0.0.
             probe = np.array([const.fill_value], dtype=const.dtype)
             res = op(probe)
@@ -4688,7 +4720,8 @@ def _eval_symbolic_node(node: Node, quiet: Any = None) -> bool:
             return True
 
     # 4. Binary elementwise ufuncs involving `Constant`, `Arange`, or `Repeat`.
-    if isinstance(op, np.ufunc) and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2:
+    if (isinstance(op, np.ufunc) and op.signature is None
+            and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2):
         a, b = sym_vals
         ta, tb = sym_types
         # Constant + Constant (same shape) or Constant + scalar -> Constant in O(1).
@@ -4697,28 +4730,27 @@ def _eval_symbolic_node(node: Node, quiet: Any = None) -> bool:
             _bm_settle(node, Constant(res[0], a.shape, res.dtype, a.size), RepKind.SYMBOLIC, quiet)
             return True
         if ta is Constant and (np.isscalar(b) or (tb is np.ndarray and b.ndim == 0)):
-            b_arr = np.array([b.item() if tb is np.ndarray else b])
-            res = op(np.array([a.fill_value], dtype=a.dtype), b_arr)
-            if res.dtype == node.dtype:
+            res = op(np.array([a.fill_value], dtype=a.dtype), b)
+            if type(res) is np.ndarray and res.shape == (1,) and res.dtype == node.dtype:
                 _bm_settle(node, Constant(res[0], a.shape, res.dtype, a.size), RepKind.SYMBOLIC, quiet)
                 return True
         if tb is Constant and (np.isscalar(a) or (ta is np.ndarray and a.ndim == 0)):
-            a_arr = np.array([a.item() if ta is np.ndarray else a])
-            res = op(a_arr, np.array([b.fill_value], dtype=b.dtype))
-            if res.dtype == node.dtype:
+            res = op(a, np.array([b.fill_value], dtype=b.dtype))
+            if type(res) is np.ndarray and res.shape == (1,) and res.dtype == node.dtype:
                 _bm_settle(node, Constant(res[0], b.shape, res.dtype, b.size), RepKind.SYMBOLIC, quiet)
                 return True
         # Dense + Constant or Constant + Dense -> substitute scalar when NEP-50 promotion matches.
-        if tb is Constant and ta is np.ndarray and a.shape == b.shape:
-            if _sym_matches_dtype(a, b.fill_value, node.dtype):
-                res = op(a, b.fill_value)
-                _bm_settle(node, res, RepKind.DENSE, quiet)
-                return True
-        if ta is Constant and tb is np.ndarray and a.shape == b.shape:
-            if _sym_matches_dtype(b, a.fill_value, node.dtype):
-                res = op(a.fill_value, b)
-                _bm_settle(node, res, RepKind.DENSE, quiet)
-                return True
+        if op not in _SYM_NO_SCALAR_SUBST_OPS:
+            if tb is Constant and ta is np.ndarray and a.shape == b.shape:
+                if _sym_matches_dtype(a, b.fill_value, node.dtype):
+                    res = op(a, b.fill_value)
+                    _bm_settle(node, res, RepKind.DENSE, quiet)
+                    return True
+            if ta is Constant and tb is np.ndarray and a.shape == b.shape:
+                if _sym_matches_dtype(b, a.fill_value, node.dtype):
+                    res = op(a.fill_value, b)
+                    _bm_settle(node, res, RepKind.DENSE, quiet)
+                    return True
         # Dense + Arange (or Arange + Dense) via zero-alloc SIMD kernels.
         if _fused is not None and hasattr(_fused, "symbolic_arange_binop"):
             sym_code = _SYM_OP_CODES.get(op)
@@ -4892,7 +4924,7 @@ def _eval_dict_node(node: Node, quiet: Any = None) -> bool:
     if len(args) == 1 and types[0] is Dictionary:
         d: Dictionary = vals[0]
         # Unary ufuncs -> apply to palette in O(|D|).
-        if isinstance(op, np.ufunc) and op.nin == 1 and op.nout == 1 and not node.kwargs:
+        if isinstance(op, np.ufunc) and op.signature is None and op.nin == 1 and op.nout == 1 and not node.kwargs:
             ok, out_pal = _dict_apply_palette_ufunc(d, op, node, quiet)
             if ok and out_pal is not None and out_pal.dtype == node.dtype:
                 _bm_settle(node, d.with_palette(out_pal), RepKind.DICTIONARY, quiet)
@@ -5000,7 +5032,8 @@ def _eval_dict_node(node: Node, quiet: Any = None) -> bool:
         return False
 
     # Binary scalar ufuncs `(Dictionary, scalar)` or `(scalar, Dictionary)` -> O(|D|).
-    if isinstance(op, np.ufunc) and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2:
+    if (isinstance(op, np.ufunc) and op.signature is None
+            and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2):
         a, b = vals
         ta, tb = types
         if ta is Dictionary and (np.isscalar(b) or (tb is np.ndarray and b.ndim == 0)):
@@ -5031,6 +5064,32 @@ def _eval_dict_node(node: Node, quiet: Any = None) -> bool:
     return False
 
 
+def _rle_has_signed_zero_or_multi_nan(values: np.ndarray) -> bool:
+    """Return True when float run values mix `-0.0` and `+0.0` or distinct NaN bit patterns.
+
+    `np.unique` on the shortened run-value array can pick a different zero sign
+    or NaN payload than `np.unique` on the expanded array because sort order
+    depends on element multiplicity.
+
+    Args:
+        values: Float `RLE.values` array.
+
+    Returns:
+        True when dense `np.unique` must run to match NumPy's exact bits.
+    """
+    zeros = values == 0
+    if np.any(zeros):
+        signs = np.signbit(values[zeros])
+        if np.any(signs) and not np.all(signs):
+            return True
+    nans = values[np.isnan(values)]
+    if nans.size > 1:
+        uint_dt = _FLOAT_UINT_DTYPES.get(values.dtype.itemsize)
+        if uint_dt is None or np.unique(nans.view(uint_dt)).size > 1:
+            return True
+    return False
+
+
 def _eval_rle_node(node: Node, quiet: Any = None) -> bool:
     """Execute a node with `RLE` or `RLELinear` operand(s) in O(R) without expanding."""
     op = node.operation
@@ -5041,7 +5100,7 @@ def _eval_rle_node(node: Node, quiet: Any = None) -> bool:
     # Single-operand RLE ops.
     if len(args) == 1 and types[0] is RLE:
         r: RLE = vals[0]
-        if isinstance(op, np.ufunc) and op.nin == 1 and op.nout == 1 and not node.kwargs:
+        if isinstance(op, np.ufunc) and op.signature is None and op.nin == 1 and op.nout == 1 and not node.kwargs:
             out_vals = op(r.values)
             if out_vals.dtype == node.dtype:
                 _bm_settle(node, r.with_values(out_vals), RepKind.RLE, quiet)
@@ -5067,6 +5126,8 @@ def _eval_rle_node(node: Node, quiet: Any = None) -> bool:
                 _bm_settle(node, res, RepKind.DENSE, quiet)
                 return True
             if op is np.unique:
+                if r.dtype.kind == "f" and _rle_has_signed_zero_or_multi_nan(r.values):
+                    return False
                 _bm_settle(node, np.unique(r.values), RepKind.DENSE, quiet)
                 return True
             if op in _SYM_SUM_OPS:
@@ -5091,6 +5152,8 @@ def _eval_rle_node(node: Node, quiet: Any = None) -> bool:
                 _bm_settle(node, RLELinear(bases, steps, ends_i64, r.shape, node.dtype, r.size), RepKind.RLE, quiet)
                 return True
         if op is np.unique and set(node.kwargs) == {"return_counts"} and node.kwargs["return_counts"]:
+            if r.dtype.kind == "f" and _rle_has_signed_zero_or_multi_nan(r.values):
+                return False
             lengths = r.run_lengths()
             u_vals, inv = np.unique(r.values, return_inverse=True)
             agg = np.zeros(u_vals.size, dtype=np.int64)
@@ -5111,7 +5174,8 @@ def _eval_rle_node(node: Node, quiet: Any = None) -> bool:
         return False
 
     # Binary scalar ufuncs `(RLE, scalar)` or `(scalar, RLE)` -> O(R).
-    if isinstance(op, np.ufunc) and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2:
+    if (isinstance(op, np.ufunc) and op.signature is None
+            and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2):
         a, b = vals
         ta, tb = types
         if ta is RLE and (np.isscalar(b) or (tb is np.ndarray and b.ndim == 0)):
@@ -5678,6 +5742,8 @@ class _BitmaskRangeGroup:
             words = _fused.decimal_cmp_range_f64(*val.buffers, val.size, self.op1, c1, self.op2, c2, self.combine)
             _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
             self.status = STATUS_RAN
+            self.sources, self.members = (), ()
+            self.arr_arg = self.c1 = self.c2 = None
             return True
         arr = _bm_extract_array(self.arr_arg)
         if arr is None or arr.shape != self.shape or arr.dtype not in _BM_IN_DTYPES:
@@ -5700,6 +5766,8 @@ class _BitmaskRangeGroup:
             return False
         _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
         self.status = STATUS_RAN
+        self.sources, self.members = (), ()
+        self.arr_arg = self.c1 = self.c2 = None
         return True
 
 
@@ -5745,11 +5813,15 @@ class _BitmaskCmpGroup:
                 words = _fused.decimal_cmp_bitmask_f64(*val_a.buffers, val_a.size, self.code, sc)
                 _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
                 self.status = STATUS_RAN
+                self.sources, self.members = (), ()
+                self.a = self.b = None
                 return True
             if self.mode == "pred" and hasattr(_fused, "decimal_unary_pred_f64"):
                 words = _fused.decimal_unary_pred_f64(*val_a.buffers, val_a.size, self.code)
                 _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
                 self.status = STATUS_RAN
+                self.sources, self.members = (), ()
+                self.a = self.b = None
                 return True
         arr_a = _bm_extract_array(self.a)
         if arr_a is None or arr_a.shape != self.shape:
@@ -5776,6 +5848,8 @@ class _BitmaskCmpGroup:
             return False
         _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
         self.status = STATUS_RAN
+        self.sources, self.members = (), ()
+        self.a = self.b = None
         return True
 
 
@@ -5799,7 +5873,9 @@ class _BitmaskOpGroup:
         held = sum(1 for source in self.sources if source is node.args[0]) if node.args else 0
         ok = _eval_bitmask_node(node, quiet, held=held)
         self.status = STATUS_RAN if ok else STATUS_GIVEN_UP
-        if not ok:
+        if ok:
+            self.sources, self.members = (), ()
+        else:
             self.reason = REASON_LAYOUT
         return ok
 
@@ -7861,7 +7937,7 @@ def _async_resolve_source(source: Any, deps: dict[int, Any]) -> tuple[Any, bool,
                     if type(view) is np.ndarray:
                         return view, True, base_exposed
             return None, False, False
-        if source.failure is not None:
+        if source.failure is not None or source.rep != _DENSE_REP or compressed.is_compressed(source.value):
             return None, False, False
         val = source.value
         exposed = bool(source.exposed)
@@ -7869,12 +7945,13 @@ def _async_resolve_source(source: Any, deps: dict[int, Any]) -> tuple[Any, bool,
         old = source.old
         if old.operation is not None:
             dep_job = _async_inflight.get(old.number)
-            if dep_job is None or dep_job.released or dep_job.capsule is None or dep_job.result_array is None:
+            if (dep_job is None or dep_job.released or dep_job.capsule is None
+                    or type(dep_job.result_array) is not np.ndarray):
                 return None, False, False
             deps[dep_job.node_number] = dep_job.capsule
             val = source.of(dep_job.result_array)
             exposed = False
-        elif old.failure is not None:
+        elif old.failure is not None or old.rep != _DENSE_REP or type(old.value) is not np.ndarray:
             return None, False, False
         else:
             val = source.of(old.value)
@@ -7882,7 +7959,12 @@ def _async_resolve_source(source: Any, deps: dict[int, Any]) -> tuple[Any, bool,
     else:
         val = source
     if type(val) is not np.ndarray or not val.ndim:
-        val = float(val)
+        if isinstance(val, _ASYNC_REAL_SCALARS):
+            val = float(val)
+        elif type(val) is np.ndarray and val.dtype.kind in _ASYNC_REAL_KINDS:
+            val = float(val)
+        else:
+            return None, False, False
         exposed = False
     return val, True, exposed
 
@@ -7899,7 +7981,9 @@ def _async_check_commit(root: Node, group: _Group) -> tuple[np.ndarray | None, n
         job reads `commit_base`, otherwise `(None, None)`.
     """
     old = root.args[0]
-    if type(old) is not Node or old.operation is not None or old.failure is not None or old.exposed or group.target is None:
+    if (type(old) is not Node or old.operation is not None or old.failure is not None
+            or old.exposed or old.rep != _DENSE_REP or type(old.value) is not np.ndarray
+            or group.target is None):
         return None, None
     held = group._held(root)
     apart = group._apart(root)
@@ -7907,7 +7991,7 @@ def _async_check_commit(root: Node, group: _Group) -> tuple[np.ndarray | None, n
     if not evaluate.reusable(root, held, apart):
         return None, None
     base = root.args[0].value
-    if _has_async_reader(base):
+    if type(base) is not np.ndarray or _has_async_reader(base):
         return None, None
     return group.target.of(base), base
 
@@ -8092,6 +8176,8 @@ def _try_submit_async(root: Node) -> bool:
             if type(root.args[0]) is not Node or root.args[0].failure is not None:
                 return False
             if root.args[0].operation is None:
+                if root.args[0].rep != _DENSE_REP or type(root.args[0].value) is not np.ndarray:
+                    return False
                 target_shape = group.target.of(root.args[0].value).shape
                 commit_view, commit_base = _async_check_commit(root, group)
             else:

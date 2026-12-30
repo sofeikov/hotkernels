@@ -959,6 +959,9 @@ def gather(*arrays: Any) -> tuple:
     for array in arrays:
         if isinstance(array, LazyArray):
             array._expose()
+    rebuilt = [node for array in arrays if isinstance(array, LazyArray) and (node := array._node).pending]
+    if rebuilt:
+        evaluate.compute(rebuilt, trigger)
     return tuple(compressed.materialize_node(array._node, expose=True) if isinstance(array, LazyArray) else array
                  for array in arrays)
 
@@ -1591,8 +1594,8 @@ def _shares_memory(result: Any, lazies: list["LazyArray"],
         if isinstance(value, np.ndarray) and any(np.may_share_memory(array, value) for array in arrays):
             cell_node = lazy._cell.node
             if materialized_cells and id(lazy._cell) in materialized_cells and cell_node.rep != compressed.RepKind.DENSE:
-                cell_node.value = materialized_cells[id(lazy._cell)]
-                cell_node.rep = int(compressed.RepKind.DENSE)
+                lazy._cell.node = graph.leaf(materialized_cells[id(lazy._cell)], cell_node.name, cell_node.kind,
+                                             strict=cell_node.strict, exposed=True)
                 compressed.MATERIALIZATIONS["count"] += 1
             lazy._expose()
             shared = True
@@ -1900,6 +1903,9 @@ def _leaving(what: str, convert: Callable[..., Any], everything: bool = False,
                   f"{what} needs the values of a lazy array: call .gather() first")
         if everything:
             self._expose()
+            node = self._node
+            if node.pending:
+                evaluate.compute([node], Trigger(graph.NEEDED, what))
         return convert(compressed.materialize_node(self._node, expose=everything), *args, **kwargs)
     # The C core's road converts an array that has its value with `convert` itself, which raises the same
     # `TypeError` for an array with a dimension, so it needs no word of `shaped`.
@@ -2125,7 +2131,10 @@ def _foreign_binary(op: Callable[[Any, Any], Any], call: str, lazy: "LazyArray",
     _hand_out(call, lazy._node.strict, True, [lazy._node],
               f"{call} hands a lazy array to another library's operator: call .gather() on it first")
     lazy._expose()
-    val = compressed.materialize_node(lazy._node, expose=True)
+    node = lazy._node
+    if node.pending:
+        evaluate.compute([node], Trigger(graph.NEEDED, call))
+    val = compressed.materialize_node(node, expose=True)
     return op(other, val) if reflected else op(val, other)
 
 
@@ -2156,8 +2165,14 @@ def _foreign_ufunc(ufunc: np.ufunc, method: str, inputs: tuple, out: tuple | Non
     lazies = _lazies_in((inputs, out, kwargs))
     _hand_out(call, _strict(inputs, out, kwargs), True, [lazy._node for lazy in lazies],
               f"{call} hands a lazy array to another library's ufunc: call .gather() on it first")
+    rebuilt = []
     for lazy in lazies:
         lazy._expose()
+        node = lazy._node
+        if node.pending:
+            rebuilt.append(node)
+    if rebuilt:
+        evaluate.compute(rebuilt, Trigger(graph.NEEDED, call))
     val_inputs = _valued(inputs)
     val_kwargs = _valued(kwargs)
     val_out = None
@@ -2188,8 +2203,14 @@ def _foreign_array_function(func: Callable[..., Any], args: tuple, kwargs: dict)
     lazies = _lazies_in((args, kwargs))
     _hand_out(call, _strict(args, kwargs), True, [lazy._node for lazy in lazies],
               f"{call} hands a lazy array to another library's function: call .gather() on it first")
+    rebuilt = []
     for lazy in lazies:
         lazy._expose()
+        node = lazy._node
+        if node.pending:
+            rebuilt.append(node)
+    if rebuilt:
+        evaluate.compute(rebuilt, Trigger(graph.NEEDED, call))
     return func(*_valued(args), **_valued(kwargs))
 
 
@@ -3238,8 +3259,10 @@ def _in_place(apply: Callable[[Any, Any], Any], symbol: str, ufunc: np.ufunc) ->
             made = _defer_or_call(ufunc, ufunc.__name__, f"np.{ufunc.__name__}", (self, other), sys._getframe(1))
             evaluate.compute_pending(trigger)
             result = _valued(made)
-            if type(result) is np.ndarray and result.shape == node.value.shape and result.dtype == node.value.dtype:
-                assign_rows(node.value, result)
+            target_val = self._node.value
+            if (type(target_val) is np.ndarray and type(result) is np.ndarray
+                    and result.shape == target_val.shape and result.dtype == target_val.dtype):
+                assign_rows(target_val, result)
                 return self
         return _in_place_now(apply, symbol, self, other, trigger)
     write.road = ("inplace", apply, symbol, perform)
@@ -3476,9 +3499,18 @@ class LazyArray:
         cell_node = self._cell.node
         if evaluate.before_expose is not None and cell_node.operation is None and cell_node.failure is None:
             evaluate.before_expose(cell_node.value)
+        if (self._steps and cell_node.rep != compressed.RepKind.DENSE
+                and cell_node.operation is None and cell_node.failure is None):
+            _replace_compressed_cell(self._cell, expose=True)
+            return
         compressed.materialize_node(cell_node, expose=True)
         seen = self._seen
         if type(seen) is tuple and seen[1] is not cell_node:
+            if (self._steps and seen[1].rep != compressed.RepKind.DENSE
+                    and cell_node.rep == compressed.RepKind.DENSE
+                    and type(seen[1].value) is not compressed.Broadcast):
+                # Do not materialize a stale symbolic view node into a disjoint buffer.
+                return
             if evaluate.before_expose is not None and seen[1].operation is None and seen[1].failure is None:
                 evaluate.before_expose(seen[1].value)
             compressed.materialize_node(seen[1], expose=True)
@@ -3692,6 +3724,9 @@ class LazyArray:
                   f"{PICKLING} needs the values of a lazy array: call .gather() first")
         if everything:
             self._expose()
+            node = self._node
+            if node.pending:
+                evaluate.compute([node], Trigger(graph.NEEDED, PICKLING))
         return _unpickled, (compressed.materialize_node(self._node, expose=everything),)
 
     def __reduce__(self) -> tuple:
@@ -3798,7 +3833,10 @@ class LazyArray:
             what = f"The attribute .{name}"
             _hand_out(what, self._node.strict, True, [self._node], f"{what} needs the values of a lazy array: call .gather() first")
             self._expose()
-            return getattr(compressed.materialize_node(self._node, expose=True), name)
+            node = self._node
+            if node.pending:
+                evaluate.compute([node], Trigger(graph.NEEDED, what))
+            return getattr(compressed.materialize_node(node, expose=True), name)
         method, call = _method(name), f"ndarray.{name}"
         if name in WRITING_METHODS:
             return lambda *args, **kwargs: _write(method, call, (self,) + args, kwargs, (self,))

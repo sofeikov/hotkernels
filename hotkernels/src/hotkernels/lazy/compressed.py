@@ -275,10 +275,22 @@ class Constant:
         """
         resolved_dtype = np.dtype(dtype)
         resolved_shape = tuple(int(dim) for dim in shape)
-        self.fill_value = resolved_dtype.type(fill_value) if not isinstance(fill_value, np.generic) or fill_value.dtype != resolved_dtype else fill_value
+        resolved_size = int(size) if size is not None else _shape_size(resolved_shape)
+        if isinstance(fill_value, np.generic) and fill_value.dtype == resolved_dtype:
+            coerced = fill_value
+        elif resolved_size == 0:
+            # Match NumPy's empty `np.full((0,), fill_value, dtype)`: raises on
+            # out-of-range integer literals without casting or warning for nan/inf.
+            np.full((0,), fill_value, dtype=resolved_dtype)
+            coerced = resolved_dtype.type(0)
+        else:
+            # Match NumPy's exact `np.full` casting, warnings (emitted once here),
+            # exceptions, `-0.0` sign bit, and NaN payloads.
+            coerced = np.full((1,), fill_value, dtype=resolved_dtype)[0]
+        self.fill_value = coerced
         self.shape = resolved_shape
         self.dtype = resolved_dtype
-        self.size = int(size) if size is not None else _shape_size(resolved_shape)
+        self.size = resolved_size
         self.read_only = bool(read_only)
 
     @property
@@ -347,7 +359,11 @@ class Arange:
         self.dtype = resolved_dtype
         self.size = resolved_shape[0]
         self.start_val = resolved_dtype.type(start)
-        self.step_val = resolved_dtype.type(step)
+        if resolved_dtype.kind == "u" and not isinstance(step, (float, np.floating)) and int(step) < 0:
+            # Unsigned dtypes cannot represent a negative step scalar; store Python int.
+            self.step_val = int(step)
+        else:
+            self.step_val = resolved_dtype.type(step)
         if resolved_dtype == np.dtype(np.float64):
             f_start = float(self.start_val)
             f_step = float(self.step_val)
